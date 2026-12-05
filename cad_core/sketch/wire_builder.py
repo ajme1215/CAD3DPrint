@@ -1,0 +1,326 @@
+"""Convert solved 2D sketches into OpenCascade TopoDS_Wire and planar TopoDS_Face."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+from OCP.BRepBuilderAPI import (
+    BRepBuilderAPI_MakeEdge,
+    BRepBuilderAPI_MakeFace,
+    BRepBuilderAPI_MakeWire,
+)
+from OCP.GC import GC_MakeArcOfCircle
+from OCP.GeomAPI import GeomAPI_PointsToBSpline
+from OCP.GeomAbs import GeomAbs_C2
+from OCP.ShapeFix import ShapeFix_Face
+from OCP.TColgp import TColgp_Array1OfPnt
+from OCP.TopAbs import TopAbs_REVERSED
+from OCP.TopoDS import TopoDS, TopoDS_Edge, TopoDS_Face, TopoDS_Wire
+from OCP.gp import gp_Circ, gp_Pln, gp_Pnt
+
+from cad_core.sketch.entities import SketchArc, SketchCircle, SketchLine, SketchSpline
+from cad_core.sketch.solver import Sketch, SolveStatus
+
+if TYPE_CHECKING:
+    from cad_core.modeling.planes import SketchPlane
+
+
+@dataclass(slots=True)
+class _2DEdgeSegment:
+    """2D representation of an entity for loop chaining and area classification."""
+
+    edge_3d: TopoDS_Edge
+    start_2d: tuple[float, float]
+    end_2d: tuple[float, float]
+    sample_2d: list[tuple[float, float]]
+    closed_single: bool = False
+
+
+def _dist2d(a: tuple[float, float], b: tuple[float, float]) -> float:
+    return math.hypot(a[0] - b[0], a[1] - b[1])
+
+
+def _polygon_signed_area(pts: list[tuple[float, float]]) -> float:
+    if len(pts) < 3:
+        return 0.0
+    area = 0.0
+    n = len(pts)
+    for i in range(n):
+        x1, y1 = pts[i]
+        x2, y2 = pts[(i + 1) % n]
+        area += x1 * y2 - x2 * y1
+    return 0.5 * area
+
+
+def _point_in_polygon(pt: tuple[float, float], poly: list[tuple[float, float]]) -> bool:
+    x, y = pt
+    inside = False
+    n = len(poly)
+    for i in range(n):
+        x1, y1 = poly[i]
+        x2, y2 = poly[(i + 1) % n]
+        if ((y1 > y) != (y2 > y)) and (x < (x2 - x1) * (y - y1) / ((y2 - y1) + 1e-18) + x1):
+            inside = not inside
+    return inside
+
+
+def _sample_arc_2d(
+    cx: float, cy: float, sx: float, sy: float, ex: float, ey: float, ccw: bool, steps: int = 24
+) -> tuple[list[tuple[float, float]], tuple[float, float]]:
+    r = math.hypot(sx - cx, sy - cy)
+    a0 = math.atan2(sy - cy, sx - cx)
+    a1 = math.atan2(ey - cy, ex - cx)
+    if ccw:
+        sweep = (a1 - a0) % (2.0 * math.pi)
+        if sweep < 1e-9:
+            sweep = 2.0 * math.pi
+    else:
+        sweep = -((a0 - a1) % (2.0 * math.pi))
+        if abs(sweep) < 1e-9:
+            sweep = -2.0 * math.pi
+    mid_angle = a0 + 0.5 * sweep
+    mid_pt = (cx + r * math.cos(mid_angle), cy + r * math.sin(mid_angle))
+    pts = [
+        (cx + r * math.cos(a0 + sweep * (i / steps)), cy + r * math.sin(a0 + sweep * (i / steps)))
+        for i in range(steps + 1)
+    ]
+    return pts, mid_pt
+
+
+def _build_edge_segments(sketch: Sketch, plane: SketchPlane) -> list[_2DEdgeSegment]:
+    segments: list[_2DEdgeSegment] = []
+
+    for ent in sketch.entities.values():
+        if ent.construction:
+            continue
+
+        if isinstance(ent, SketchLine):
+            ps = sketch.points[ent.start_id]
+            pe = sketch.points[ent.end_id]
+            if _dist2d((ps.x, ps.y), (pe.x, pe.y)) < 1e-6:
+                continue
+            p3s = plane.to_3d(ps.x, ps.y)
+            p3e = plane.to_3d(pe.x, pe.y)
+            edge = BRepBuilderAPI_MakeEdge(p3s, p3e).Edge()
+            segments.append(
+                _2DEdgeSegment(
+                    edge_3d=edge,
+                    start_2d=(ps.x, ps.y),
+                    end_2d=(pe.x, pe.y),
+                    sample_2d=[(ps.x, ps.y), (pe.x, pe.y)],
+                )
+            )
+
+        elif isinstance(ent, SketchCircle):
+            pc = sketch.points[ent.center_id]
+            if ent.radius <= 1e-5:
+                continue
+            ax2 = plane.to_gp_ax2_at(pc.x, pc.y)
+            circ = gp_Circ(ax2, ent.radius)
+            edge = BRepBuilderAPI_MakeEdge(circ).Edge()
+            pts = [
+                (pc.x + ent.radius * math.cos(2.0 * math.pi * i / 32), pc.y + ent.radius * math.sin(2.0 * math.pi * i / 32))
+                for i in range(32)
+            ]
+            segments.append(
+                _2DEdgeSegment(
+                    edge_3d=edge,
+                    start_2d=pts[0],
+                    end_2d=pts[0],
+                    sample_2d=pts,
+                    closed_single=True,
+                )
+            )
+
+        elif isinstance(ent, SketchArc):
+            pc = sketch.points[ent.center_id]
+            ps = sketch.points[ent.start_id]
+            pe = sketch.points[ent.end_id]
+            pts_2d, mid_2d = _sample_arc_2d(pc.x, pc.y, ps.x, ps.y, pe.x, pe.y, ent.ccw)
+            p3s = plane.to_3d(ps.x, ps.y)
+            p3m = plane.to_3d(mid_2d[0], mid_2d[1])
+            p3e = plane.to_3d(pe.x, pe.y)
+            arc_curve = GC_MakeArcOfCircle(p3s, p3m, p3e).Value()
+            edge = BRepBuilderAPI_MakeEdge(arc_curve).Edge()
+            segments.append(
+                _2DEdgeSegment(
+                    edge_3d=edge,
+                    start_2d=(ps.x, ps.y),
+                    end_2d=(pe.x, pe.y),
+                    sample_2d=pts_2d,
+                )
+            )
+
+        elif isinstance(ent, SketchSpline):
+            ctrl_pts = [sketch.points[pid] for pid in ent.control_point_ids]
+            if len(ctrl_pts) < 2:
+                continue
+            pts_2d = [(p.x, p.y) for p in ctrl_pts]
+            if ent.closed and _dist2d(pts_2d[0], pts_2d[-1]) > 1e-5:
+                pts_2d = pts_2d + [pts_2d[0]]
+            arr = TColgp_Array1OfPnt(1, len(pts_2d))
+            for idx, (x2d, y2d) in enumerate(pts_2d, start=1):
+                arr.SetValue(idx, plane.to_3d(x2d, y2d))
+            deg_min = min(ent.degree, max(1, len(pts_2d) - 1))
+            deg_max = max(deg_min, min(8, len(pts_2d) - 1))
+            bspline = GeomAPI_PointsToBSpline(arr, deg_min, deg_max, GeomAbs_C2, 1e-4).Curve()
+            edge = BRepBuilderAPI_MakeEdge(bspline).Edge()
+            is_closed = _dist2d(pts_2d[0], pts_2d[-1]) < 1e-4
+            # Sample densely for polygon containment/area tests
+            u0 = bspline.FirstParameter()
+            u1 = bspline.LastParameter()
+            sampled_2d: list[tuple[float, float]] = []
+            for k in range(33):
+                u = u0 + (u1 - u0) * (k / 32.0)
+                p3 = gp_Pnt()
+                bspline.D0(u, p3)
+                sampled_2d.append(plane.project_3d(p3))
+            segments.append(
+                _2DEdgeSegment(
+                    edge_3d=edge,
+                    start_2d=pts_2d[0],
+                    end_2d=pts_2d[-1],
+                    sample_2d=sampled_2d,
+                    closed_single=is_closed,
+                )
+            )
+
+    return segments
+
+
+def _chain_loops(segments: list[_2DEdgeSegment], tol: float = 1e-3) -> list[tuple[TopoDS_Wire, list[tuple[float, float]]]]:
+    """Chain 2D segments into closed TopoDS_Wires and their 2D boundary polygons."""
+    loops: list[tuple[TopoDS_Wire, list[tuple[float, float]]]] = []
+    remaining: list[_2DEdgeSegment] = []
+
+    for seg in segments:
+        if seg.closed_single:
+            wb = BRepBuilderAPI_MakeWire()
+            wb.Add(seg.edge_3d)
+            if not wb.IsDone():
+                raise ValueError("Failed to build closed single-edge wire")
+            loops.append((wb.Wire(), seg.sample_2d))
+        else:
+            remaining.append(seg)
+
+    while remaining:
+        seed = remaining.pop(0)
+        chain: list[tuple[_2DEdgeSegment, bool]] = [(seed, False)]  # (seg, reversed)
+        start_pt = seed.start_2d
+        curr_pt = seed.end_2d
+
+        progressed = True
+        while _dist2d(curr_pt, start_pt) > tol and progressed:
+            progressed = False
+            best_idx = -1
+            best_rev = False
+            best_d = tol
+            for i, cand in enumerate(remaining):
+                d_fwd = _dist2d(curr_pt, cand.start_2d)
+                d_rev = _dist2d(curr_pt, cand.end_2d)
+                if d_fwd <= best_d:
+                    best_d = d_fwd
+                    best_idx = i
+                    best_rev = False
+                if d_rev <= best_d:
+                    best_d = d_rev
+                    best_idx = i
+                    best_rev = True
+            if best_idx >= 0:
+                chosen = remaining.pop(best_idx)
+                chain.append((chosen, best_rev))
+                curr_pt = chosen.start_2d if best_rev else chosen.end_2d
+                progressed = True
+
+        if _dist2d(curr_pt, start_pt) > tol:
+            raise ValueError(
+                f"Sketch profile is not closed (gap of {_dist2d(curr_pt, start_pt):.4f} mm "
+                f"between {curr_pt} and {start_pt})"
+            )
+
+        wb = BRepBuilderAPI_MakeWire()
+        poly: list[tuple[float, float]] = []
+        for seg, rev in chain:
+            edge = TopoDS.Edge_s(seg.edge_3d.Reversed()) if rev else seg.edge_3d
+            pts = list(reversed(seg.sample_2d)) if rev else seg.sample_2d
+            wb.Add(edge)
+            if not poly:
+                poly.extend(pts)
+            else:
+                poly.extend(pts[1:])
+
+        if not wb.IsDone():
+            raise ValueError("Failed to assemble closed TopoDS_Wire from sketch edges")
+        loops.append((wb.Wire(), poly))
+
+    return loops
+
+
+def sketch_to_faces(sketch: Sketch, plane: SketchPlane) -> list[TopoDS_Face]:
+    """Solve a 2D sketch and construct planar OCCT TopoDS_Faces with inner holes."""
+    solve_res = sketch.solve()
+    if solve_res.status == SolveStatus.CONFLICTING:
+        raise ValueError(f"Cannot build face from conflicting sketch '{sketch.name}': {solve_res.message}")
+
+    segments = _build_edge_segments(sketch, plane)
+    if not segments:
+        raise ValueError(f"Sketch '{sketch.name}' has no non-construction geometry")
+
+    loops = _chain_loops(segments)
+    if not loops:
+        raise ValueError(f"Sketch '{sketch.name}' produced no closed loops")
+
+    # Classify containment depth: even depth -> outer profile, odd depth -> hole
+    areas = [abs(_polygon_signed_area(poly)) for _, poly in loops]
+    n_loops = len(loops)
+    parents: list[int | None] = [None] * n_loops
+    depths = [0] * n_loops
+
+    for i in range(n_loops):
+        test_pt = loops[i][1][0]
+        containing: list[int] = []
+        for j in range(n_loops):
+            if i == j or areas[j] <= areas[i]:
+                continue
+            if _point_in_polygon(test_pt, loops[j][1]):
+                containing.append(j)
+        depths[i] = len(containing)
+        if containing:
+            # Immediate parent is the smallest containing loop
+            parents[i] = min(containing, key=lambda idx: areas[idx])
+
+    gp_plane = gp_Pln(plane.to_gp_ax3())
+    faces: list[TopoDS_Face] = []
+
+    for i in range(n_loops):
+        if depths[i] % 2 != 0:
+            continue  # Skip holes; they are attached to their outer loop
+        outer_wire, outer_poly = loops[i]
+        # Ensure outer wire is CCW relative to plane normal (positive 2D signed area)
+        if _polygon_signed_area(outer_poly) < 0:
+            outer_wire = TopoDS.Wire_s(outer_wire.Reversed())
+
+        face_maker = BRepBuilderAPI_MakeFace(gp_plane, outer_wire, True)
+        for j in range(n_loops):
+            if parents[j] == i:
+                hole_wire, hole_poly = loops[j]
+                # Hole wire must be CW relative to plane normal (negative 2D signed area)
+                if _polygon_signed_area(hole_poly) > 0:
+                    hole_wire = TopoDS.Wire_s(hole_wire.Reversed())
+                face_maker.Add(hole_wire)
+
+        if not face_maker.IsDone():
+            raise ValueError(f"Failed to construct planar face from sketch '{sketch.name}'")
+
+        raw_face = face_maker.Face()
+        fixer = ShapeFix_Face(raw_face)
+        fixer.FixOrientation()
+        fixer.Perform()
+        fixed_face = fixer.Face()
+        if fixed_face.Orientation() == TopAbs_REVERSED:
+            fixed_face = TopoDS.Face_s(fixed_face.Reversed())
+        faces.append(fixed_face)
+
+    return faces

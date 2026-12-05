@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cad3dprint"
+version = "0.1.0"
+description = "Standalone zero-AI Windows desktop parametric CAD application built on OpenCascade, Qt6, and VTK."
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "cadquery-ocp==7.9.3.1.1",
+    "vtk==9.6.2",
+    "PySide6>=6.8,<6.13",
+    "numpy>=2.0,<3.0",
+    "scipy>=1.14,<2.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+cad3dprint = "ui_desktop.app:main"
+cad3dprint-export-sample = "scripts.generate_test_part:main"
+
+[tool.setuptools.packages.find]
+include = ["cad_core*", "print_export*", "ui_desktop*", "sketch_ingest*", "scripts*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

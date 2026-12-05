@@ -1,0 +1,575 @@
+{
+  "schema": "cad3dprint.project.v1",
+  "name": "Mounting Bracket",
+  "units": {
+    "display_unit": "mm"
+  },
+  "features": [
+    {
+      "type": "sketch",
+      "id": "sk_base",
+      "name": "Base Plate Sketch",
+      "plane": {
+        "origin_mm": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "normal": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "x_dir": [
+          1.0,
+          0.0,
+          0.0
+        ],
+        "name": "XY"
+      },
+      "sketch": {
+        "id": "sk_base",
+        "name": "Base Plate Sketch",
+        "points": [
+          {
+            "type": "point",
+            "id": "pt_1",
+            "x": 0.0,
+            "y": 0.0,
+            "fixed": true
+          },
+          {
+            "type": "point",
+            "id": "pt_2",
+            "x": 80.0,
+            "y": 0.0,
+            "fixed": false
+          },
+          {
+            "type": "point",
+            "id": "pt_3",
+            "x": 80.0,
+            "y": 50.0,
+            "fixed": false
+          },
+          {
+            "type": "point",
+            "id": "pt_4",
+            "x": 0.0,
+            "y": 50.0,
+            "fixed": false
+          },
+          {
+            "type": "point",
+            "id": "pt_15",
+            "x": 15.0,
+            "y": 18.0,
+            "fixed": false
+          },
+          {
+            "type": "point",
+            "id": "pt_16",
+            "x": 65.0,
+            "y": 18.0,
+            "fixed": false
+          }
+        ],
+        "entities": [
+          {
+            "type": "line",
+            "id": "line_5",
+            "start_id": "pt_1",
+            "end_id": "pt_2",
+            "construction": false
+          },
+          {
+            "type": "line",
+            "id": "line_6",
+            "start_id": "pt_2",
+            "end_id": "pt_3",
+            "construction": false
+          },
+          {
+            "type": "line",
+            "id": "line_7",
+            "start_id": "pt_3",
+            "end_id": "pt_4",
+            "construction": false
+          },
+          {
+            "type": "line",
+            "id": "line_8",
+            "start_id": "pt_4",
+            "end_id": "pt_1",
+            "construction": false
+          },
+          {
+            "type": "circle",
+            "id": "circle_17",
+            "center_id": "pt_15",
+            "radius": 3.25,
+            "construction": false
+          },
+          {
+            "type": "circle",
+            "id": "circle_18",
+            "center_id": "pt_16",
+            "radius": 3.25,
+            "construction": false
+          }
+        ],
+        "constraints": [
+          {
+            "type": "horizontal",
+            "id": "c_h_9",
+            "line_id": "line_5"
+          },
+          {
+            "type": "horizontal",
+            "id": "c_h_10",
+            "line_id": "line_7"
+          },
+          {
+            "type": "vertical",
+            "id": "c_v_11",
+            "line_id": "line_6"
+          },
+          {
+            "type": "vertical",
+            "id": "c_v_12",
+            "line_id": "line_8"
+          },
+          {
+            "type": "horizontal_distance",
+            "id": "c_w_13",
+            "point_a_id": "pt_1",
+            "point_b_id": "pt_2",
+            "distance": {
+              "mm": 80.0
+            },
+            "name": "base_width"
+          },
+          {
+            "type": "vertical_distance",
+            "id": "c_ht_14",
+            "point_a_id": "pt_1",
+            "point_b_id": "pt_4",
+            "distance": {
+              "mm": 50.0
+            },
+            "name": "base_depth"
+          },
+          {
+            "type": "horizontal_distance",
+            "id": "h_off_1",
+            "point_a_id": "pt_1",
+            "point_b_id": "pt_15",
+            "distance": {
+              "mm": 15.0
+            },
+            "name": "hole_inset"
+          },
+          {
+            "type": "vertical_distance",
+            "id": "v_off_1",
+            "point_a_id": "pt_1",
+            "point_b_id": "pt_15",
+            "distance": {
+              "mm": 18.0
+            },
+            "name": "hole_y"
+          },
+          {
+            "type": "horizontal_distance",
+            "id": "h_off_2",
+            "point_a_id": "pt_16",
+            "point_b_id": "pt_2",
+            "distance": {
+              "mm": 15.0
+            },
+            "name": null
+          },
+          {
+            "type": "vertical_distance",
+            "id": "v_off_2",
+            "point_a_id": "pt_1",
+            "point_b_id": "pt_16",
+            "distance": {
+              "mm": 18.0
+            },
+            "name": null
+          },
+          {
+            "type": "diameter",
+            "id": "hole_dia",
+            "entity_id": "circle_17",
+            "diameter": {
+              "mm": 6.5
+            },
+            "name": "hole_diameter"
+          },
+          {
+            "type": "equal",
+            "id": "holes_eq",
+            "entity_a_id": "circle_17",
+            "entity_b_id": "circle_18"
+          }
+        ],
+        "_id_counter": 18
+      },
+      "suppressed": false
+    },
+    {
+      "type": "extrude",
+      "id": "ext_base",
+      "name": "Base Extrude",
+      "sketch_id": "sk_base",
+      "distance": {
+        "mm": 10.0
+      },
+      "operation": "new_body",
+      "direction": "normal",
+      "body_name": "Main",
+      "suppressed": false
+    },
+    {
+      "type": "sketch",
+      "id": "sk_flange",
+      "name": "Upright Flange Sketch",
+      "plane": {
+        "origin_mm": [
+          0.0,
+          50.0,
+          0.0
+        ],
+        "normal": [
+          0.0,
+          -1.0,
+          0.0
+        ],
+        "x_dir": [
+          1.0,
+          0.0,
+          0.0
+        ],
+        "name": "XZ"
+      },
+      "sketch": {
+        "id": "sk_flange",
+        "name": "Upright Flange Sketch",
+        "points": [
+          {
+            "type": "point",
+            "id": "pt_1",
+            "x": 0.0,
+            "y": 10.0,
+            "fixed": true
+          },
+          {
+            "type": "point",
+            "id": "pt_2",
+            "x": 80.0,
+            "y": 10.0,
+            "fixed": false
+          },
+          {
+            "type": "point",
+            "id": "pt_3",
+            "x": 80.0,
+            "y": 30.0,
+            "fixed": false
+          },
+          {
+            "type": "point",
+            "id": "pt_4",
+            "x": 60.0,
+            "y": 30.0,
+            "fixed": false
+          },
+          {
+            "type": "point",
+            "id": "pt_5",
+            "x": 20.0,
+            "y": 30.0,
+            "fixed": false
+          },
+          {
+            "type": "point",
+            "id": "pt_6",
+            "x": 0.0,
+            "y": 30.0,
+            "fixed": false
+          },
+          {
+            "type": "point",
+            "id": "pt_7",
+            "x": 40.0,
+            "y": 30.0,
+            "fixed": false
+          }
+        ],
+        "entities": [
+          {
+            "type": "line",
+            "id": "line_8",
+            "start_id": "pt_1",
+            "end_id": "pt_2",
+            "construction": false
+          },
+          {
+            "type": "line",
+            "id": "line_9",
+            "start_id": "pt_2",
+            "end_id": "pt_3",
+            "construction": false
+          },
+          {
+            "type": "line",
+            "id": "line_10",
+            "start_id": "pt_3",
+            "end_id": "pt_4",
+            "construction": false
+          },
+          {
+            "type": "arc",
+            "id": "arc_11",
+            "center_id": "pt_7",
+            "start_id": "pt_4",
+            "end_id": "pt_5",
+            "ccw": true,
+            "construction": false
+          },
+          {
+            "type": "line",
+            "id": "line_12",
+            "start_id": "pt_5",
+            "end_id": "pt_6",
+            "construction": false
+          },
+          {
+            "type": "line",
+            "id": "line_13",
+            "start_id": "pt_6",
+            "end_id": "pt_1",
+            "construction": false
+          },
+          {
+            "type": "circle",
+            "id": "circle_14",
+            "center_id": "pt_7",
+            "radius": 9.0,
+            "construction": false
+          }
+        ],
+        "constraints": [
+          {
+            "type": "horizontal",
+            "id": "fl_h_bot",
+            "line_id": "line_8"
+          },
+          {
+            "type": "vertical",
+            "id": "fl_v_r",
+            "line_id": "line_9"
+          },
+          {
+            "type": "vertical",
+            "id": "fl_v_l",
+            "line_id": "line_13"
+          },
+          {
+            "type": "horizontal",
+            "id": "fl_h_sr",
+            "line_id": "line_10"
+          },
+          {
+            "type": "horizontal",
+            "id": "fl_h_sl",
+            "line_id": "line_12"
+          },
+          {
+            "type": "horizontal_distance",
+            "id": "fl_w",
+            "point_a_id": "pt_1",
+            "point_b_id": "pt_2",
+            "distance": {
+              "mm": 80.0
+            },
+            "name": "flange_width"
+          },
+          {
+            "type": "vertical_distance",
+            "id": "fl_sh_r",
+            "point_a_id": "pt_2",
+            "point_b_id": "pt_3",
+            "distance": {
+              "mm": 20.0
+            },
+            "name": "shoulder_height"
+          },
+          {
+            "type": "vertical_distance",
+            "id": "fl_sh_l",
+            "point_a_id": "pt_1",
+            "point_b_id": "pt_6",
+            "distance": {
+              "mm": 20.0
+            },
+            "name": null
+          },
+          {
+            "type": "horizontal_distance",
+            "id": "fl_cx",
+            "point_a_id": "pt_1",
+            "point_b_id": "pt_7",
+            "distance": {
+              "mm": 40.0
+            },
+            "name": null
+          },
+          {
+            "type": "vertical_distance",
+            "id": "fl_cy",
+            "point_a_id": "pt_1",
+            "point_b_id": "pt_7",
+            "distance": {
+              "mm": 20.0
+            },
+            "name": null
+          },
+          {
+            "type": "horizontal_distance",
+            "id": "fl_arc_r",
+            "point_a_id": "pt_7",
+            "point_b_id": "pt_4",
+            "distance": {
+              "mm": 20.0
+            },
+            "name": null
+          },
+          {
+            "type": "diameter",
+            "id": "fl_bore",
+            "entity_id": "circle_14",
+            "diameter": {
+              "mm": 18.0
+            },
+            "name": "bore_diameter"
+          }
+        ],
+        "_id_counter": 14
+      },
+      "suppressed": false
+    },
+    {
+      "type": "extrude",
+      "id": "ext_flange",
+      "name": "Flange Extrude",
+      "sketch_id": "sk_flange",
+      "distance": {
+        "mm": 10.0
+      },
+      "operation": "add",
+      "direction": "normal",
+      "body_name": "Main",
+      "suppressed": false
+    },
+    {
+      "type": "sketch",
+      "id": "sk_cbore",
+      "name": "Counterbore Sketch",
+      "plane": {
+        "origin_mm": [
+          0.0,
+          40.0,
+          0.0
+        ],
+        "normal": [
+          0.0,
+          -1.0,
+          0.0
+        ],
+        "x_dir": [
+          1.0,
+          0.0,
+          0.0
+        ],
+        "name": "XZ"
+      },
+      "sketch": {
+        "id": "sk_cbore",
+        "name": "Counterbore Sketch",
+        "points": [
+          {
+            "type": "point",
+            "id": "pt_1",
+            "x": 40.0,
+            "y": 30.0,
+            "fixed": true
+          }
+        ],
+        "entities": [
+          {
+            "type": "circle",
+            "id": "circle_2",
+            "center_id": "pt_1",
+            "radius": 13.0,
+            "construction": false
+          }
+        ],
+        "constraints": [
+          {
+            "type": "diameter",
+            "id": "cb_dia",
+            "entity_id": "circle_2",
+            "diameter": {
+              "mm": 26.0
+            },
+            "name": "cbore_diameter"
+          }
+        ],
+        "_id_counter": 2
+      },
+      "suppressed": false
+    },
+    {
+      "type": "extrude",
+      "id": "cut_cbore",
+      "name": "Counterbore Cut",
+      "sketch_id": "sk_cbore",
+      "distance": {
+        "mm": 3.5
+      },
+      "operation": "cut",
+      "direction": "reverse",
+      "body_name": "Main",
+      "suppressed": false
+    },
+    {
+      "type": "fillet",
+      "id": "fillet_corners",
+      "name": "Corner Fillets",
+      "radius": {
+        "mm": 2.5
+      },
+      "edge_selector": "vertical_edges",
+      "edge_indices": [],
+      "z_plane": null,
+      "body_name": "Main",
+      "suppressed": false
+    },
+    {
+      "type": "chamfer",
+      "id": "chamfer_bottom",
+      "name": "Base Edge Chamfer",
+      "distance": {
+        "mm": 1.0
+      },
+      "edge_selector": "bottom_edges",
+      "edge_indices": [],
+      "z_plane": null,
+      "body_name": "Main",
+      "suppressed": false
+    }
+  ]
+}

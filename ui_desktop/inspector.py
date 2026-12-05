@@ -1,0 +1,355 @@
+"""Property & Dimension Inspector dock widget."""
+
+from __future__ import annotations
+
+from typing import Callable
+
+from PySide6.QtCore import Signal
+from PySide6.QtWidgets import (
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
+
+from cad_core.modeling.document import PartDocument
+from cad_core.modeling.features import (
+    BooleanFeature,
+    BooleanOp,
+    ChamferFeature,
+    EdgeSelector,
+    ExtrudeDirection,
+    ExtrudeFeature,
+    Feature,
+    FilletFeature,
+    OperationType,
+    RevolveFeature,
+    SketchFeature,
+)
+from cad_core.modeling.operations import EdgeInfo, FaceInfo
+from cad_core.units import Angle, DocumentUnits, Length
+
+
+class PropertyInspectorWidget(QWidget):
+    """Parametric feature editor + analytical B-Rep face/edge geometry inspector."""
+
+    feature_modified = Signal()
+    add_fillet_on_edge_requested = Signal(int, float)  # edge_index, radius_mm
+    add_chamfer_on_edge_requested = Signal(int, float)  # edge_index, distance_mm
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._doc: PartDocument | None = None
+        self._feature: Feature | None = None
+        self._apply_callbacks: list[Callable[[], None]] = []
+        self._selected_edge_id: int | None = None
+        self._last_face_info: FaceInfo | None = None
+        self._last_edge_info: EdgeInfo | None = None
+        self._units = DocumentUnits()
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(4, 4, 4, 4)
+
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        outer.addWidget(scroll)
+
+        container = QWidget()
+        scroll.setWidget(container)
+        self._root_layout = QVBoxLayout(container)
+        self._root_layout.setSpacing(10)
+
+        # Card 1: Parametric Feature & Dimension Editor
+        self._feat_group = QGroupBox("Feature & Dimension Parameters", container)
+        feat_vbox = QVBoxLayout(self._feat_group)
+        self._feat_header = QLabel("Select a feature in the Feature Tree.", self._feat_group)
+        self._feat_header.setWordWrap(True)
+        feat_vbox.addWidget(self._feat_header)
+
+        self._form_widget = QWidget(self._feat_group)
+        self._form_layout = QFormLayout(self._form_widget)
+        self._form_layout.setContentsMargins(0, 4, 0, 4)
+        feat_vbox.addWidget(self._form_widget)
+
+        self._apply_btn = QPushButton("Apply && Rebuild", self._feat_group)
+        self._apply_btn.setEnabled(False)
+        self._apply_btn.clicked.connect(self._on_apply_clicked)
+        feat_vbox.addWidget(self._apply_btn)
+        self._root_layout.addWidget(self._feat_group)
+
+        # Card 2: Selected Face / Edge B-Rep Inspector
+        self._sel_group = QGroupBox("Selected B-Rep Geometry", container)
+        sel_vbox = QVBoxLayout(self._sel_group)
+        self._sel_form = QFormLayout()
+        self._sel_placeholder = QLabel("Click a face or edge in the 3D viewport.", self._sel_group)
+        self._sel_placeholder.setWordWrap(True)
+        sel_vbox.addWidget(self._sel_placeholder)
+        sel_vbox.addLayout(self._sel_form)
+
+        # Contextual edge fillet/chamfer quick actions
+        self._edge_action_box = QWidget(self._sel_group)
+        ea_layout = QVBoxLayout(self._edge_action_box)
+        ea_layout.setContentsMargins(0, 6, 0, 0)
+
+        row1 = QHBoxLayout()
+        self._edge_op_spin = QDoubleSpinBox(self._edge_action_box)
+        self._edge_op_spin.setRange(0.01, 500.0)
+        self._edge_op_spin.setDecimals(3)
+        self._edge_op_spin.setValue(1.5)
+        row1.addWidget(QLabel("Size:", self._edge_action_box))
+        row1.addWidget(self._edge_op_spin)
+        ea_layout.addLayout(row1)
+
+        row2 = QHBoxLayout()
+        self._btn_edge_fillet = QPushButton("Add Fillet on Edge", self._edge_action_box)
+        self._btn_edge_chamfer = QPushButton("Add Chamfer on Edge", self._edge_action_box)
+        self._btn_edge_fillet.clicked.connect(self._on_add_fillet)
+        self._btn_edge_chamfer.clicked.connect(self._on_add_chamfer)
+        row2.addWidget(self._btn_edge_fillet)
+        row2.addWidget(self._btn_edge_chamfer)
+        ea_layout.addLayout(row2)
+
+        self._edge_action_box.setVisible(False)
+        sel_vbox.addWidget(self._edge_action_box)
+
+        self._root_layout.addWidget(self._sel_group)
+        self._root_layout.addStretch(1)
+
+    def set_document_units(self, units: DocumentUnits) -> None:
+        self._units = units
+        self._edge_op_spin.setSuffix(f" {units.display_unit.value}")
+        if self._doc is not None and self._feature is not None:
+            self.set_feature(self._doc, self._feature)
+        if self._last_face_info is not None:
+            self.show_face_info(self._last_face_info, units)
+        elif self._last_edge_info is not None:
+            self.show_edge_info(self._last_edge_info, units)
+
+    def set_feature(self, doc: PartDocument, feature: Feature | None) -> None:
+        self._doc = doc
+        self._feature = feature
+        self._units = doc.units
+        self._apply_callbacks.clear()
+        self._clear_form(self._form_layout)
+
+        if feature is None:
+            self._feat_header.setText("Select a feature in the Feature Tree.")
+            self._apply_btn.setEnabled(False)
+            return
+
+        self._feat_header.setText(f"<b>{feature.name}</b> <span style='color:#9AA5B1;'>({feature.id})</span>")
+        self._apply_btn.setEnabled(True)
+
+        # Common Suppressed checkbox
+        chk_sup = QCheckBox(self._form_widget)
+        chk_sup.setChecked(feature.suppressed)
+        self._form_layout.addRow("Suppressed:", chk_sup)
+        self._apply_callbacks.append(lambda f=feature, c=chk_sup: setattr(f, "suppressed", c.isChecked()))
+
+        if isinstance(feature, SketchFeature):
+            self._build_sketch_fields(feature)
+        elif isinstance(feature, ExtrudeFeature):
+            self._build_extrude_fields(feature)
+        elif isinstance(feature, RevolveFeature):
+            self._build_revolve_fields(feature)
+        elif isinstance(feature, FilletFeature):
+            self._build_fillet_fields(feature)
+        elif isinstance(feature, ChamferFeature):
+            self._build_chamfer_fields(feature)
+        elif isinstance(feature, BooleanFeature):
+            self._build_boolean_fields(feature)
+
+    def _make_length_spin(self, length: Length, *, min_mm: float = 0.01, max_mm: float = 10000.0) -> QDoubleSpinBox:
+        spin = QDoubleSpinBox(self._form_widget)
+        spin.setDecimals(3)
+        u = self._units.display_unit
+        spin.setSuffix(f" {u.value}")
+        spin.setRange(
+            self._units.to_display(Length.from_mm(min_mm)),
+            self._units.to_display(Length.from_mm(max_mm)),
+        )
+        spin.setSingleStep(1.0 if u.value == "mm" else 0.05)
+        spin.setValue(self._units.to_display(length))
+        return spin
+
+    def _build_sketch_fields(self, feat: SketchFeature) -> None:
+        self._form_layout.addRow("Plane:", QLabel(feat.plane.name, self._form_widget))
+        dims = feat.sketch.get_named_dimensions()
+        if not dims:
+            self._form_layout.addRow("Dimensions:", QLabel("(No named dimensions)", self._form_widget))
+            return
+
+        for dim in dims:
+            val = feat.sketch.get_dimension_value(dim.id)
+            if isinstance(val, Length):
+                spin = self._make_length_spin(val, min_mm=0.05)
+                self._form_layout.addRow(f"{dim.name}:", spin)
+                self._apply_callbacks.append(
+                    lambda s=feat.sketch, did=dim.id, sp=spin, u=self._units: s.set_dimension(
+                        did, Length.from_value(sp.value(), u.display_unit)
+                    )
+                )
+            elif isinstance(val, Angle):
+                spin = QDoubleSpinBox(self._form_widget)
+                spin.setDecimals(2)
+                spin.setSuffix(" deg")
+                spin.setRange(0.1, 179.9)
+                spin.setValue(val.degrees)
+                self._form_layout.addRow(f"{dim.name}:", spin)
+                self._apply_callbacks.append(
+                    lambda s=feat.sketch, did=dim.id, sp=spin: s.set_dimension(did, Angle.from_degrees(sp.value()))
+                )
+
+    def _build_extrude_fields(self, feat: ExtrudeFeature) -> None:
+        spin_d = self._make_length_spin(feat.distance, min_mm=0.05)
+        self._form_layout.addRow("Distance:", spin_d)
+
+        cmb_op = QComboBox(self._form_widget)
+        for op in OperationType:
+            cmb_op.addItem(op.value, op.value)
+        cmb_op.setCurrentIndex(cmb_op.findData(feat.operation.value))
+        self._form_layout.addRow("Operation:", cmb_op)
+
+        cmb_dir = QComboBox(self._form_widget)
+        for d in ExtrudeDirection:
+            cmb_dir.addItem(d.value, d.value)
+        cmb_dir.setCurrentIndex(cmb_dir.findData(feat.direction.value))
+        self._form_layout.addRow("Direction:", cmb_dir)
+
+        def apply() -> None:
+            feat.distance = Length.from_value(spin_d.value(), self._units.display_unit)
+            feat.operation = OperationType(cmb_op.currentData())
+            feat.direction = ExtrudeDirection(cmb_dir.currentData())
+
+        self._apply_callbacks.append(apply)
+
+    def _build_revolve_fields(self, feat: RevolveFeature) -> None:
+        spin_a = QDoubleSpinBox(self._form_widget)
+        spin_a.setDecimals(2)
+        spin_a.setSuffix(" deg")
+        spin_a.setRange(1.0, 360.0)
+        spin_a.setValue(feat.angle.degrees)
+        self._form_layout.addRow("Angle:", spin_a)
+
+        cmb_op = QComboBox(self._form_widget)
+        for op in OperationType:
+            cmb_op.addItem(op.value, op.value)
+        cmb_op.setCurrentIndex(cmb_op.findData(feat.operation.value))
+        self._form_layout.addRow("Operation:", cmb_op)
+
+        def apply() -> None:
+            feat.angle = Angle.from_degrees(spin_a.value())
+            feat.operation = OperationType(cmb_op.currentData())
+
+        self._apply_callbacks.append(apply)
+
+    def _build_fillet_fields(self, feat: FilletFeature) -> None:
+        spin_r = self._make_length_spin(feat.radius, min_mm=0.05, max_mm=200.0)
+        self._form_layout.addRow("Radius:", spin_r)
+        self._form_layout.addRow("Selector:", QLabel(feat.edge_selector.value, self._form_widget))
+        if feat.edge_selector == EdgeSelector.EXPLICIT:
+            self._form_layout.addRow("Edges:", QLabel(str(feat.edge_indices), self._form_widget))
+        self._apply_callbacks.append(
+            lambda: setattr(feat, "radius", Length.from_value(spin_r.value(), self._units.display_unit))
+        )
+
+    def _build_chamfer_fields(self, feat: ChamferFeature) -> None:
+        spin_d = self._make_length_spin(feat.distance, min_mm=0.05, max_mm=200.0)
+        self._form_layout.addRow("Distance:", spin_d)
+        self._form_layout.addRow("Selector:", QLabel(feat.edge_selector.value, self._form_widget))
+        if feat.edge_selector == EdgeSelector.EXPLICIT:
+            self._form_layout.addRow("Edges:", QLabel(str(feat.edge_indices), self._form_widget))
+        self._apply_callbacks.append(
+            lambda: setattr(feat, "distance", Length.from_value(spin_d.value(), self._units.display_unit))
+        )
+
+    def _build_boolean_fields(self, feat: BooleanFeature) -> None:
+        cmb_op = QComboBox(self._form_widget)
+        for op in BooleanOp:
+            cmb_op.addItem(op.value, op.value)
+        cmb_op.setCurrentIndex(cmb_op.findData(feat.op.value))
+        self._form_layout.addRow("Boolean Op:", cmb_op)
+        self._form_layout.addRow("Target:", QLabel(feat.target_body, self._form_widget))
+        self._form_layout.addRow("Tool:", QLabel(feat.tool_body, self._form_widget))
+        self._apply_callbacks.append(lambda: setattr(feat, "op", BooleanOp(cmb_op.currentData())))
+
+    def show_face_info(self, info: FaceInfo, units: DocumentUnits) -> None:
+        self._units = units
+        self._last_face_info = info
+        self._last_edge_info = None
+        self._selected_edge_id = None
+        self._edge_action_box.setVisible(False)
+        self._sel_placeholder.setVisible(False)
+        self._clear_form(self._sel_form)
+
+        area_disp = info.area_mm2 * units.area_scale()
+        cx, cy, cz = (units.to_display(c) for c in info.centroid_mm)
+        suf = units.display_unit.value
+
+        self._sel_form.addRow("Selection:", QLabel(f"Face #{info.face_index}", self._sel_group))
+        self._sel_form.addRow("Surface:", QLabel(info.surface_type, self._sel_group))
+        self._sel_form.addRow("Area:", QLabel(f"{area_disp:.3f} {units.area_suffix()}", self._sel_group))
+        if info.radius_mm is not None:
+            self._sel_form.addRow("Radius:", QLabel(units.format_length(info.radius_mm), self._sel_group))
+        if info.normal is not None:
+            nx, ny, nz = info.normal
+            self._sel_form.addRow("Normal:", QLabel(f"({nx:.3f}, {ny:.3f}, {nz:.3f})", self._sel_group))
+        self._sel_form.addRow("Centroid:", QLabel(f"({cx:.2f}, {cy:.2f}, {cz:.2f}) {suf}", self._sel_group))
+
+    def show_edge_info(self, info: EdgeInfo, units: DocumentUnits) -> None:
+        self._units = units
+        self._last_edge_info = info
+        self._last_face_info = None
+        self._selected_edge_id = info.edge_index
+        self._sel_placeholder.setVisible(False)
+        self._clear_form(self._sel_form)
+
+        suf = units.display_unit.value
+        sx, sy, sz = (units.to_display(c) for c in info.start_mm)
+        ex, ey, ez = (units.to_display(c) for c in info.end_mm)
+
+        self._sel_form.addRow("Selection:", QLabel(f"Edge #{info.edge_index}", self._sel_group))
+        self._sel_form.addRow("Curve:", QLabel(info.curve_type, self._sel_group))
+        self._sel_form.addRow("Length:", QLabel(units.format_length(info.length_mm), self._sel_group))
+        if info.radius_mm is not None:
+            self._sel_form.addRow("Radius:", QLabel(units.format_length(info.radius_mm), self._sel_group))
+        self._sel_form.addRow("Start:", QLabel(f"({sx:.2f}, {sy:.2f}, {sz:.2f}) {suf}", self._sel_group))
+        self._sel_form.addRow("End:", QLabel(f"({ex:.2f}, {ey:.2f}, {ez:.2f}) {suf}", self._sel_group))
+
+        self._edge_op_spin.setSuffix(f" {suf}")
+        self._edge_action_box.setVisible(True)
+
+    def clear_geometry_selection(self) -> None:
+        self._last_face_info = None
+        self._last_edge_info = None
+        self._selected_edge_id = None
+        self._edge_action_box.setVisible(False)
+        self._clear_form(self._sel_form)
+        self._sel_placeholder.setVisible(True)
+
+    def _on_apply_clicked(self) -> None:
+        for cb in self._apply_callbacks:
+            cb()
+        self.feature_modified.emit()
+
+    def _on_add_fillet(self) -> None:
+        if self._selected_edge_id is not None:
+            val_mm = Length.from_value(self._edge_op_spin.value(), self._units.display_unit).mm
+            self.add_fillet_on_edge_requested.emit(self._selected_edge_id, val_mm)
+
+    def _on_add_chamfer(self) -> None:
+        if self._selected_edge_id is not None:
+            val_mm = Length.from_value(self._edge_op_spin.value(), self._units.display_unit).mm
+            self.add_chamfer_on_edge_requested.emit(self._selected_edge_id, val_mm)
+
+    @staticmethod
+    def _clear_form(layout: QFormLayout) -> None:
+        while layout.rowCount() > 0:
+            layout.removeRow(0)

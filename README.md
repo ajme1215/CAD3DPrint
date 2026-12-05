@@ -1,2 +1,43 @@
 # CAD3DPrint
-Application That will ingest sketches and make them come to life with a 3D printer.
+
+Standalone Windows desktop parametric CAD application with **zero AI, LLM, or machine-learning dependencies** anywhere in the stack.
+
+## Architecture
+
+The repository is cleanly decoupled into four modules:
+
+1. **`cad_core/`** — Parametric 2D/3D B-Rep geometry kernel backed by OpenCascade Technology 7.9.3 (`cadquery-ocp`), a deterministic 2D geometric/dimensional constraint solver (`scipy.optimize.least_squares` + SVD Jacobian DOF analysis), strict unit tracking (`mm` canonical, exact `25.4 mm/in` conversion), and a parametric feature history engine (`Sketch`, `Extrude`, `Cut`, `Revolve`, `Fillet`, `Chamfer`, `Boolean`). Zero UI imports.
+2. **`print_export/`** — Mesh tessellation validation (watertightness, manifoldness, winding consistency, signed volume, degeneracy, shell count) and export to `.3mf` (3MF Core Spec v1.3.0 with `unit="millimeter"` and Bambu Studio object metadata), binary/ASCII `.stl`, and `.step` (AP214/AP242).
+3. **`ui_desktop/`** — Native Windows Qt 6 (`PySide6`) desktop application with hardware-accelerated OpenGL 3D viewport (`VTK 9.6` via `QVTKRenderWindowInteractor`), orbit/pan/zoom, analytical B-Rep face/edge picking & highlighting, feature history tree, and unit-aware property/dimension inspector.
+4. **`sketch_ingest/`** — Decoupled, typed placeholder boundary for Phase 2 deterministic OpenCV vectorization + Tesseract OCR handwritten dimension binding (zero runtime vision/OCR dependencies in Phase 1).
+
+## Exact Dependencies
+
+- `cadquery-ocp==7.9.3.1.1` (OpenCascade Technology 7.9.3 C++ B-Rep kernel)
+- `vtk==9.6.2` (OpenGL 3D viewport + Qt6 widget integration)
+- `PySide6>=6.8,<6.13` (Native Windows Qt 6 UI)
+- `numpy>=2.0,<3.0` (Geometry & mesh arrays)
+- `scipy>=1.14,<2.0` (Deterministic 2D constraint solver)
+- `pytest>=8.0` (Dev/test suite)
+
+## Setup & Usage (Windows PowerShell)
+
+```powershell
+# 1. Create an isolated Python 3.12 virtual environment
+cd C:\Projects\CAD3DPrint
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+
+# 2. Install exact deterministic dependencies and editable package
+python -m pip install --upgrade pip
+pip install -e ".[dev]"
+
+# 3. Run the automated verification suite
+pytest -v
+
+# 4. Headlessly build the test part, validate watertightness, and export .3mf, .stl, .step
+python scripts/generate_test_part.py
+
+# 5. Launch the Windows desktop CAD application
+python -m ui_desktop
+```
