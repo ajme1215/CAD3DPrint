@@ -45,5 +45,9 @@
   .\.venv\Scripts\python.exe -m pytest -v
   ```
 - Line endings: `.gitattributes` pins `*.py` / `*.md` to LF (the repository stores LF); keep new files LF.
-- Test photos must not carry EXIF/GPS metadata: strip it (pixel data unchanged) before adding any image to the repo.
+- Test photos must not carry EXIF/GPS metadata: strip it (pixel data unchanged) before adding any image to the repo. The repo is **public** and phone photos carry GPS.
+  - Commit JPEG only. Don't add HEIC/AVIF/other phone exports: they carry EXIF too and the venv can't strip them (a HEIC and an AVIF with GPS had to be purged from history).
+  - Keep only the `Orientation` tag if the photo needs it to display upright; drop everything else.
+  - Verify by parsing the EXIF (e.g. Pillow `getexif()` / GPS IFD `0x8825`), not by eye; check every image being added.
+- Git history: never rewrite history or force-push without the owner's explicit OK. `main` was rewritten once (2026-12-05, GPS purge); see HANDOFF.md.
 - Maintain comments/docstrings on untouched code and never disable or weaken failing assertions.

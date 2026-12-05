@@ -3,7 +3,7 @@
 ## 1. Repository & Test Checkpoint
 - **Workspace:** `C:\Projects\CAD3DPrint`
 - **GitHub Remote:** `https://github.com/ajme1215/CAD3DPrint.git`
-- **Git State:** Phase 1 committed on `main` (`3ff9b63`); Phase 2 checkpoints `64cdc25` (pushed) and `3c34dfa` (local). The Phase 2 milestone below (IMG_5992 fix, Draw tools, Undo/Redo, privacy + line-ending cleanup) is in the working tree, pending commit.
+- **Git State:** `main` is in sync with `origin/main`. History: `dc863d0` initial, `3ff9b63` Phase 1, `b0aea56` / `590cc26` Phase 2 checkpoints, `621799d` Phase 2 milestone (IMG_5992 fix, Draw tools, Undo/Redo, privacy + line-ending cleanup), then this docs update. History was rewritten on 2026-12-05 to purge GPS photos (see §3 item 3): the old ids `64cdc25` / `3c34dfa` / `40981d2` no longer exist, so any clone made before that must be re-cloned (or `git fetch` + `git reset --hard origin/main`).
 - **Test Status:** **`65 passed`** (`.\.venv\Scripts\python.exe -m pytest -v`, real Tesseract OCR; ~12 s here, slower when Tesseract is slow on this machine).
 
 ## 2. What Is Working (Phase 1 & Phase 2 Complete)
@@ -35,11 +35,15 @@
 
 ## 3. Open Issues, Known Limitations & Next Tasks
 1. ~~Fix dropped outer border on `IMG_5992.jpg`~~ — **Done.**
-   - **Observed on HEAD (`3c34dfa`):** the outer border produced **0 lines**, and the four corner holes broke into fragments (**4 lines + 6 arcs + 2 splines, 0 circles**; the 4 "lines" were hole fragments) — not "0 lines, 4 circles" as previously recorded. Cause: the frame is three pen strokes; two meet end-to-end on the bottom edge with thin tapered tips (~7 px gap) that a disc closing cannot bridge, so the fallback path kept only an open C-shaped stroke.
+   - **Observed on the pre-fix checkpoint (`3c34dfa`, now `590cc26` after the history rewrite):** the outer border produced **0 lines**, and the four corner holes broke into fragments (**4 lines + 6 arcs + 2 splines, 0 circles**; the 4 "lines" were hole fragments) — not "0 lines, 4 circles" as previously recorded. Cause: the frame is three pen strokes; two meet end-to-end on the bottom edge with thin tapered tips (~7 px gap) that a disc closing cannot bridge, so the fallback path kept only an open C-shaped stroke.
    - Regression tests in `tests/test_sketch_ingest.py` (`test_img_5992_*`, incl. a ~3%-coverage small-drawing variant) and `tests/test_ui_smoke.py`.
 2. ~~Draw-on-Canvas tools + Undo/Redo~~ — **Done** (see §2).
-3. **Commit Phase 2 Milestone to Git (`main`)** — pending owner approval.
-4. **Privacy (history decision pending):** EXIF/GPS has been stripped in the working tree from `IMG_5991.jpg`, `IMG_5992.jpg`, `tests/fixtures/sample_hand_sketch.jpg` (pixels unchanged) and `IMG_5988.jpeg` (GPS removed, Orientation 6 kept). `IMG_5992.HEIC` (a duplicate of the jpg that still carried GPS) was removed from the repo. The GPS-bearing originals (including the HEIC) were added in `64cdc25`, which is **already pushed to `origin/main`** (public repo). A history purge with `git filter-repo` is planned but pending the owner's OK.
+3. ~~Privacy: GPS photos in a public repo~~ — **Done, with follow-ups.**
+   - EXIF/GPS stripped from `IMG_5991.jpg`, `IMG_5992.jpg`, `tests/fixtures/sample_hand_sketch.jpg` (pixels unchanged) and `IMG_5988.jpeg` (GPS removed, Orientation 6 kept so it doesn't display sideways). `IMG_5992.HEIC` and `IMG_5992.avif` (duplicates of the jpg; both carried full GPS) were removed.
+   - History purged with `git filter-repo` over `3ff9b63..main` only, so `dc863d0` (GitHub-signed) and `3ff9b63` keep their ids. The GPS blobs were swapped for the stripped versions and the HEIC/AVIF dropped from every commit; then force-pushed (`64cdc25` → `621799d`).
+   - Verified: an exhaustive scan of every commit and every blob (file signatures, not extensions; JPEG/PNG/GIF/TIFF/WebP/HEIC/AVIF/video/PDF/ZIP) finds only 3 image blobs, all with no GPS. `pytest` 65 passed on the rewritten history.
+   - **Owner follow-ups:** (a) ask GitHub Support to purge cached views of the old commits `64cdc25` / `3c34dfa` / `40981d2` and run GC; until then they're reachable by id. (b) Clones/forks made before the purge still hold the GPS photos; treat that location as exposed. (c) Local backups `C:\Projects\CAD3DPrint-backup.git` and `C:\Projects\CAD3DPrint-pre-purge.bundle` still contain the GPS originals: keep them private, delete when no longer needed.
+4. **Test runtime:** the suite usually runs in ~15 s, but two runs on 2026-12-05 took ~3.5 min with no code change (likely machine load / Tesseract). Not investigated.
 5. **Known issue — holes very close to the border:** holes are searched inside the outline eroded by 11 px (`inner_zone` in `_separate_structural_and_text`). A hole whose edge is within ~5 px of the border's inner edge gets clipped open and can be lost or merged into the wall. Not fixed (needs a different inner-zone strategy, e.g. wall-aware masking instead of a uniform erosion).
 6. **Known issue — OCR on IMG_5992:** Tesseract misreads its handwriting (e.g. `7`, and `GS 5 50 O Q` → 5.0), flagged `needs_review`; enter dimensions manually.
 7. **Line endings:** `.gitattributes` pins `*.py` / `*.md` to LF (the repository already stored LF; `core.autocrlf=true` checkouts had produced a CRLF/LF mix).
