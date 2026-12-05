@@ -29,6 +29,7 @@ from print_export.exporters import export_3mf, export_step, export_stl
 from print_export.validator import validate_mesh
 from ui_desktop.feature_tree import FeatureTreeWidget
 from ui_desktop.inspector import PropertyInspectorWidget
+from ui_desktop.sketch_import_dialog import SketchImportDialog
 from ui_desktop.viewport import CadViewportWidget, SelectionInfo
 
 
@@ -96,6 +97,11 @@ class CadMainWindow(QMainWindow):
         act_sample_pulley = QAction("Load Sample: Flanged Pulley (Spline/Revolve)", self)
         act_sample_pulley.triggered.connect(lambda: self.load_document(create_flanged_pulley_document()))
         file_menu.addAction(act_sample_pulley)
+
+        act_import_sketch = QAction("Import Paper Sketch...", self)
+        act_import_sketch.setShortcut("Ctrl+I")
+        act_import_sketch.triggered.connect(self._open_sketch_import_dialog)
+        file_menu.addAction(act_import_sketch)
 
         file_menu.addSeparator()
         act_open = QAction("Open Project (.cadproj.json)...", self)
@@ -197,6 +203,10 @@ class CadMainWindow(QMainWindow):
         tb.addWidget(self._cmb_units)
 
         tb.addSeparator()
+        act_tb_import = QAction("Import Sketch", self)
+        act_tb_import.triggered.connect(self._open_sketch_import_dialog)
+        tb.addAction(act_tb_import)
+
         act_tb_val = QAction("Validate Mesh", self)
         act_tb_val.triggered.connect(self._show_validation_dialog)
         tb.addAction(act_tb_val)
@@ -224,6 +234,11 @@ class CadMainWindow(QMainWindow):
 
     def _new_empty_document(self) -> None:
         self.load_document(PartDocument(name="New Part", units=DocumentUnits()))
+
+    def _open_sketch_import_dialog(self) -> None:
+        dlg = SketchImportDialog(self)
+        if dlg.exec() and dlg.generated_document is not None:
+            self.load_document(dlg.generated_document)
 
     def rebuild_document(self, reset_camera: bool = False) -> None:
         result = self.document.rebuild()

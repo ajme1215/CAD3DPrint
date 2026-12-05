@@ -9,7 +9,7 @@ The repository is cleanly decoupled into four modules:
 1. **`cad_core/`** — Parametric 2D/3D B-Rep geometry kernel backed by OpenCascade Technology 7.9.3 (`cadquery-ocp`), a deterministic 2D geometric/dimensional constraint solver (`scipy.optimize.least_squares` + SVD Jacobian DOF analysis), strict unit tracking (`mm` canonical, exact `25.4 mm/in` conversion), and a parametric feature history engine (`Sketch`, `Extrude`, `Cut`, `Revolve`, `Fillet`, `Chamfer`, `Boolean`). Zero UI imports.
 2. **`print_export/`** — Mesh tessellation validation (watertightness, manifoldness, winding consistency, signed volume, degeneracy, shell count) and export to `.3mf` (3MF Core Spec v1.3.0 with `unit="millimeter"` and Bambu Studio object metadata), binary/ASCII `.stl`, and `.step` (AP214/AP242).
 3. **`ui_desktop/`** — Native Windows Qt 6 (`PySide6`) desktop application with hardware-accelerated OpenGL 3D viewport (`VTK 9.6` via `QVTKRenderWindowInteractor`), orbit/pan/zoom, analytical B-Rep face/edge picking & highlighting, feature history tree, and unit-aware property/dimension inspector.
-4. **`sketch_ingest/`** — Decoupled, typed placeholder boundary for Phase 2 deterministic OpenCV vectorization + Tesseract OCR handwritten dimension binding (zero runtime vision/OCR dependencies in Phase 1).
+4. **`sketch_ingest/`** — Deterministic Phase 2 paper-sketch vectorization (`opencv-python` perspective deskew, illumination normalization, curve-preserving circle/arc/line/spline extraction, smart orthogonal/corner cleanup) and dimension OCR (`pytesseract` + local Tesseract binary) with `SketchToCadBinder` and GUI Review Dialog (`File → Import Paper Sketch...`).
 
 ## Exact Dependencies
 
@@ -18,6 +18,8 @@ The repository is cleanly decoupled into four modules:
 - `PySide6>=6.8,<6.13` (Native Windows Qt 6 UI)
 - `numpy>=2.0,<3.0` (Geometry & mesh arrays)
 - `scipy>=1.14,<2.0` (Deterministic 2D constraint solver)
+- `opencv-python>=4.10,<6.0` (Deterministic paper-sketch image processing)
+- `pytesseract>=0.3.13` (Local Tesseract OCR wrapper; requires local Tesseract binary via `scoop install tesseract` or `winget install -e --id UB-Mannheim.TesseractOCR`)
 - `pytest>=8.0` (Dev/test suite)
 
 ## Setup & Usage (Windows PowerShell)

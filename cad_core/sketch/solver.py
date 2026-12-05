@@ -248,12 +248,71 @@ class Sketch:
                     return True
         return False
 
-    def solve(self) -> SolveResult:
+    def _collect_active_ids(self) -> tuple[set[str], set[str]]:
+        """Collect point and circle IDs referenced by constraints or arcs."""
+        active_pts: set[str] = set()
+        active_circles: set[str] = set()
+
+        def _touch_entity(eid: str) -> None:
+            ent = self.entities.get(eid)
+            if isinstance(ent, SketchLine):
+                active_pts.add(ent.start_id)
+                active_pts.add(ent.end_id)
+            elif isinstance(ent, SketchCircle):
+                active_pts.add(ent.center_id)
+                active_circles.add(ent.id)
+            elif isinstance(ent, SketchArc):
+                active_pts.add(ent.center_id)
+                active_pts.add(ent.start_id)
+                active_pts.add(ent.end_id)
+            elif isinstance(ent, SketchSpline):
+                active_pts.update(ent.control_point_ids)
+
+        for ent in self.entities.values():
+            if isinstance(ent, SketchArc):
+                active_pts.add(ent.center_id)
+                active_pts.add(ent.start_id)
+                active_pts.add(ent.end_id)
+
+        for c in self.constraints:
+            if isinstance(c, CoincidentConstraint):
+                active_pts.add(c.point_a_id)
+                active_pts.add(c.point_b_id)
+            elif isinstance(c, FixedPointConstraint):
+                active_pts.add(c.point_id)
+            elif isinstance(c, (HorizontalConstraint, VerticalConstraint, LineLengthConstraint)):
+                _touch_entity(c.line_id)
+            elif isinstance(c, (PerpendicularConstraint, ParallelConstraint, AngleConstraint)):
+                _touch_entity(c.line_a_id)
+                _touch_entity(c.line_b_id)
+            elif isinstance(c, (TangentConstraint, EqualConstraint, ConcentricConstraint)):
+                _touch_entity(c.entity_a_id)
+                _touch_entity(c.entity_b_id)
+            elif isinstance(c, PointOnLineConstraint):
+                active_pts.add(c.point_id)
+                _touch_entity(c.line_id)
+            elif isinstance(c, PointOnCircleConstraint):
+                active_pts.add(c.point_id)
+                _touch_entity(c.circle_or_arc_id)
+            elif isinstance(c, (DistanceConstraint, HorizontalDistanceConstraint, VerticalDistanceConstraint)):
+                active_pts.add(c.point_a_id)
+                active_pts.add(c.point_b_id)
+            elif isinstance(c, (RadiusConstraint, DiameterConstraint)):
+                _touch_entity(c.entity_id)
+
+        return active_pts, active_circles
+
+    def solve(self, *, max_nfev: int = 300, fallback_on_diverge: bool = True) -> SolveResult:
         """Solve the 2D constraint system deterministically via SciPy least_squares."""
-        free_pt_ids = sorted(pid for pid, pt in self.points.items() if not pt.fixed)
-        free_circle_ids = sorted(
+        all_free_pts = sorted(pid for pid, pt in self.points.items() if not pt.fixed)
+        all_free_circles = sorted(
             eid for eid, ent in self.entities.items() if isinstance(ent, SketchCircle)
         )
+        n_all_free_vars = 2 * len(all_free_pts) + len(all_free_circles)
+
+        active_pt_ids, active_circle_ids = self._collect_active_ids()
+        free_pt_ids = [pid for pid in all_free_pts if pid in active_pt_ids]
+        free_circle_ids = [cid for cid in all_free_circles if cid in active_circle_ids]
 
         pt_index: dict[str, int] = {}
         x0_list: list[float] = []
@@ -502,13 +561,21 @@ class Sketch:
         if n_vars == 0:
             r0 = residuals(q0)
             max_res = float(np.max(np.abs(r0))) if r0.size else 0.0
-            status = SolveStatus.CONFLICTING if max_res > 1e-4 else SolveStatus.FULLY_CONSTRAINED
+            if max_res > 1e-4:
+                status = SolveStatus.CONFLICTING
+                msg = f"Conflicting constraints (max residual {max_res:.4g} mm)"
+            elif n_all_free_vars > 0:
+                status = SolveStatus.UNDER_CONSTRAINED
+                msg = f"Under-constrained ({n_all_free_vars} DOF remaining)"
+            else:
+                status = SolveStatus.FULLY_CONSTRAINED
+                msg = "Fully constrained (0 DOF)"
             result = SolveResult(
                 status=status,
-                dof=0,
+                dof=n_all_free_vars,
                 max_residual_mm=max_res,
                 iterations=0,
-                message="No free variables",
+                message=msg,
             )
             self.last_solve = result
             return result
@@ -517,14 +584,51 @@ class Sketch:
         if r_init.size == 0:
             result = SolveResult(
                 status=SolveStatus.UNDER_CONSTRAINED,
-                dof=n_vars,
+                dof=n_all_free_vars,
                 max_residual_mm=0.0,
                 iterations=0,
-                message=f"No constraints ({n_vars} DOF)",
+                message=f"No constraints ({n_all_free_vars} DOF)",
             )
             self.last_solve = result
             return result
 
+        max_res_init = float(np.max(np.abs(r_init)))
+        if max_res_init <= 1e-9:
+            # Already satisfied: compute rank cheaply without running optimizer iterations
+            if n_vars <= 60:
+                eps = 1e-7
+                jac = np.zeros((r_init.size, n_vars), dtype=np.float64)
+                for j in range(n_vars):
+                    qp = q0.copy()
+                    qp[j] += eps
+                    jac[:, j] = (residuals(qp) - r_init) / eps
+                s = np.linalg.svd(jac, compute_uv=False)
+                tol = 1e-7 * max(float(s[0]), 1.0) if s.size > 0 else 1e-7
+                rank = int(np.sum(s > tol))
+            else:
+                rank = min(n_vars, int(r_init.size))
+            dof = (n_all_free_vars - n_vars) + max(0, n_vars - rank)
+            n_eqs = int(r_init.size)
+            if dof > 0:
+                status = SolveStatus.UNDER_CONSTRAINED
+                msg = f"Under-constrained ({dof} DOF remaining)"
+            elif n_eqs > rank:
+                status = SolveStatus.OVER_CONSTRAINED
+                msg = f"Over-constrained (0 DOF, {n_eqs - rank} redundant equation(s))"
+            else:
+                status = SolveStatus.FULLY_CONSTRAINED
+                msg = "Fully constrained (0 DOF)"
+            result = SolveResult(
+                status=status,
+                dof=dof,
+                max_residual_mm=max_res_init,
+                iterations=0,
+                message=msg,
+            )
+            self.last_solve = result
+            return result
+
+        effective_nfev = max(1, int(max_nfev))
         ls_res = least_squares(
             residuals,
             q0,
@@ -533,11 +637,19 @@ class Sketch:
             ftol=1e-12,
             xtol=1e-12,
             gtol=1e-12,
-            max_nfev=3000,
+            max_nfev=effective_nfev,
         )
 
-        # Write solved values back to sketch points and circles
         q_sol = ls_res.x
+        r_final = residuals(q_sol)
+        max_res = float(np.max(np.abs(r_final))) if r_final.size else 0.0
+
+        # Restore pre-solve coordinates if solver diverged
+        if fallback_on_diverge and max_res > max_res_init + 1e-6:
+            q_sol = q0
+            max_res = max_res_init
+
+        # Write solved (or restored) values back to sketch points and circles
         for pid, idx in pt_index.items():
             self.points[pid].x = float(q_sol[idx])
             self.points[pid].y = float(q_sol[idx + 1])
@@ -545,9 +657,6 @@ class Sketch:
             circle = self.entities[cid]
             assert isinstance(circle, SketchCircle)
             circle.radius = float(q_sol[idx])
-
-        r_final = residuals(q_sol)
-        max_res = float(np.max(np.abs(r_final))) if r_final.size else 0.0
 
         # Exact DOF via Jacobian singular values
         jac = ls_res.jac
@@ -557,7 +666,7 @@ class Sketch:
             rank = int(np.sum(s > tol))
         else:
             rank = 0
-        dof = max(0, n_vars - rank)
+        dof = (n_all_free_vars - n_vars) + max(0, n_vars - rank)
         n_eqs = int(r_final.size)
 
         if max_res > 1e-4:
