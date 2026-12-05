@@ -23,6 +23,7 @@ from sketch_ingest import (
     VectorSpline,
     VectorizationConfig,
     convert_selected_primitives,
+    convert_selection_grouped,
     get_tesseract_status,
     ingest_to_part_document,
     parse_dimension_text,
@@ -568,3 +569,158 @@ def test_convert_selected_primitives_all_six_shapes_and_3d_rebuild():
     assert (bmax[2] - bmin[2]) == pytest.approx(10.0, abs=0.05)
     _, pm = tessellate_shape(build.shape)
     assert validate_mesh(pm).is_print_ready
+
+
+# --- IMG_5992 regression: 80x50 plate, four 10 mm corner holes, multi-stroke frame (pen-lift butt gaps) ---
+
+IMG_5992_FIXTURE = Path(__file__).resolve().parent / "fixtures" / "IMG_5992.jpg"
+
+
+def _run_img_5992() -> IngestResult:
+    return SketchIngestPipeline().run(IMG_5992_FIXTURE, config=VectorizationConfig(tesseract_cmd="__skip__"))
+
+
+def _closed_axis_aligned_rectangle_bounds(lines: list[VectorLine]) -> tuple[float, float, float, float]:
+    """Assert 4 lines are 2 horizontal + 2 vertical edges sharing 4 corners exactly; return (x0, y0, x1, y1)."""
+    assert len(lines) == 4
+    horiz = [ln for ln in lines if abs(ln.end_mm[1] - ln.start_mm[1]) <= 1e-6]
+    vert = [ln for ln in lines if abs(ln.end_mm[0] - ln.start_mm[0]) <= 1e-6]
+    assert len(horiz) == 2 and len(vert) == 2
+    corner_use: dict[tuple[float, float], int] = {}
+    for ln in lines:
+        for pt in (ln.start_mm, ln.end_mm):
+            key = (round(pt[0], 6), round(pt[1], 6))
+            corner_use[key] = corner_use.get(key, 0) + 1
+    assert len(corner_use) == 4 and all(n == 2 for n in corner_use.values())
+    xs = [k[0] for k in corner_use]
+    ys = [k[1] for k in corner_use]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _bind_80x50_and_10mm_holes(res: IngestResult) -> None:
+    horiz = max(res.lines, key=lambda ln: abs(ln.end_mm[0] - ln.start_mm[0]))
+    vert = max(res.lines, key=lambda ln: abs(ln.end_mm[1] - ln.start_mm[1]))
+    res.callouts = [
+        DimensionCallout("manual_1", "Assigned", 80.0, Unit.MM, (0, 0, 0, 0), confidence=1.0),
+        DimensionCallout("manual_2", "Assigned", 50.0, Unit.MM, (0, 0, 0, 0), confidence=1.0),
+    ] + [
+        DimensionCallout(f"manual_{i + 3}", "Assigned", 10.0, Unit.MM, (0, 0, 0, 0), confidence=1.0, prefix="diameter")
+        for i, _ in enumerate(res.circles)
+    ]
+    res.bindings = [
+        DimensionBinding("manual_1", horiz.id, "horizontal_distance", name="manual_1"),
+        DimensionBinding("manual_2", vert.id, "vertical_distance", name="manual_2"),
+    ] + [
+        DimensionBinding(f"manual_{i + 3}", c.id, "diameter", name=f"manual_{i + 3}")
+        for i, c in enumerate(res.circles)
+    ]
+
+
+def _assert_exact_80x50_plate_with_10mm_holes(res: IngestResult) -> None:
+    doc = ingest_to_part_document(res, part_name="IMG_5992 Plate", extrude_depth=Length.from_mm(5.0))
+    build = doc.rebuild()
+    assert build.success and build.shape is not None
+    assert build.metrics is not None and build.metrics.is_valid
+    bmin, bmax = build.metrics.bbox_min_mm, build.metrics.bbox_max_mm
+    assert (bmax[0] - bmin[0]) == pytest.approx(80.0, abs=0.1)
+    assert (bmax[1] - bmin[1]) == pytest.approx(50.0, abs=0.1)
+    assert (bmax[2] - bmin[2]) == pytest.approx(5.0, abs=0.1)
+    sk = doc.features[0].sketch  # type: ignore[attr-defined]
+    diameters = [2.0 * ent.radius for ent in sk.entities.values() if hasattr(ent, "radius")]
+    assert len(diameters) == 4
+    assert all(d == pytest.approx(10.0, abs=0.05) for d in diameters)
+    _, pm = tessellate_shape(build.shape)
+    assert validate_mesh(pm).is_print_ready
+
+
+def test_img_5992_multi_stroke_border_is_kept_with_four_corner_holes():
+    """Regression: the outer frame (drawn in several strokes with tapered butt gaps) used to drop to 0 lines."""
+    res = _run_img_5992()
+    assert len(res.lines) == 4, "outer border lost"
+    assert len(res.circles) == 4
+    assert len(res.arcs) == 0
+    assert len(res.splines) == 0
+
+    x0, y0, x1, y1 = _closed_axis_aligned_rectangle_bounds(res.lines)
+    width, height = x1 - x0, y1 - y0
+    # Uniform scaling to the 80 mm width gives ~80x50 (the hand-drawn aspect is ~1.73 vs 1.6 nominal);
+    # the per-axis binder scaling below makes it exact.
+    k = 80.0 / width
+    assert height * k == pytest.approx(50.0, abs=5.0)
+
+    mid_x, mid_y = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+    quadrants = set()
+    for c in res.circles:
+        cx, cy = c.center_mm
+        r = c.radius_mm
+        assert x0 + r < cx < x1 - r and y0 + r < cy < y1 - r, f"{c.id} not inside the border"
+        quadrants.add((cx > mid_x, cy > mid_y))
+    assert len(quadrants) == 4, "expected one hole near each corner"
+    diameters = [2.0 * c.radius_mm for c in res.circles]
+    assert max(diameters) / min(diameters) < 1.5
+    # The four holes are drawn the same size, within the outline, and much smaller than the plate
+    assert all(0.03 * width < d < 0.15 * width for d in diameters)
+
+
+def test_img_5992_user_dimensions_produce_exact_80x50_plate_with_10mm_holes():
+    res = _run_img_5992()
+    _bind_80x50_and_10mm_holes(res)
+    _assert_exact_80x50_plate_with_10mm_holes(res)
+
+
+def test_img_5992_converting_holes_keeps_the_border():
+    """Shapes > Circle on the holes (one at a time, or all at once) must never touch unselected border lines."""
+    # 1. Hole by hole (the reported Shapes > Circle workflow)
+    res = _run_img_5992()
+    border = list(res.lines)
+    for cid in [c.id for c in res.circles]:
+        new_ids = convert_selected_primitives(res, [cid], "circle", diameter_mm=10.0)
+        assert len(new_ids) == 1
+        assert res.lines == border
+    assert len(res.circles) == 4
+    assert all(2.0 * c.radius_mm == pytest.approx(10.0, abs=1e-6) for c in res.circles)
+    _closed_axis_aligned_rectangle_bounds(res.lines)
+
+    # 2. All holes at once ("Select All Holes" -> Circle): stays 4 separate circles, border untouched
+    res2 = _run_img_5992()
+    border2 = list(res2.lines)
+    old = {c.id: c for c in res2.circles}
+    new_ids, id_map = convert_selection_grouped(res2, list(old), "circle")
+    assert len(new_ids) == 4 and len(res2.circles) == 4
+    assert res2.lines == border2
+    assert sorted(id_map) == sorted(old) and sorted(v for v in id_map.values() if v) == sorted(new_ids)
+    new_by_id = {c.id: c for c in res2.circles}
+    for old_id, new_id in id_map.items():
+        o, n = old[old_id], new_by_id[new_id]  # type: ignore[index]
+        assert math.hypot(n.center_mm[0] - o.center_mm[0], n.center_mm[1] - o.center_mm[1]) < 0.5
+        assert n.radius_mm == pytest.approx(o.radius_mm, rel=0.15)
+
+    # 3. The converted sketch still builds the exact dimensioned plate
+    _bind_80x50_and_10mm_holes(res2)
+    _assert_exact_80x50_plate_with_10mm_holes(res2)
+
+def test_img_5992_small_drawing_on_large_page_still_keeps_border_and_holes(tmp_path):
+    """The same sketch covering only ~3% of the photo (vs ~6.4%) must still give 4 border lines + 4 holes."""
+    src = cv2.imread(str(IMG_5992_FIXTURE), cv2.IMREAD_COLOR)
+    h, w = src.shape[:2]
+    side = 5075  # pad the 3024x4032 photo to a 5075 px square: the pipeline downsizes it to 1800 x 1800
+    top, left = (side - h) // 2, (side - w) // 2
+    page = cv2.copyMakeBorder(src, top, side - h - top, left, side - w - left, cv2.BORDER_REPLICATE)
+    p = tmp_path / "img_5992_small_on_page.png"
+    cv2.imwrite(str(p), page)
+
+    res = SketchIngestPipeline().run(p, config=VectorizationConfig(tesseract_cmd="__skip__"))
+    assert len(res.lines) == 4, "outer border lost on a small drawing"
+    assert len(res.circles) == 4
+    assert len(res.arcs) == 0 and len(res.splines) == 0
+
+    x0, y0, x1, y1 = _closed_axis_aligned_rectangle_bounds(res.lines)
+    coverage = ((x1 - x0) / res.mm_per_px) * ((y1 - y0) / res.mm_per_px) / float(res.image_width_px * res.image_height_px)
+    assert 0.025 <= coverage <= 0.035
+    mid_x, mid_y = 0.5 * (x0 + x1), 0.5 * (y0 + y1)
+    assert len({(c.center_mm[0] > mid_x, c.center_mm[1] > mid_y) for c in res.circles}) == 4
+    for c in res.circles:
+        assert x0 < c.center_mm[0] < x1 and y0 < c.center_mm[1] < y1
+
+    _bind_80x50_and_10mm_holes(res)
+    _assert_exact_80x50_plate_with_10mm_holes(res)

@@ -29,18 +29,21 @@
   - `exporters.py`: `export_3mf`, `export_stl`, `export_step`
 - **`sketch_ingest/`** — Deterministic OpenCV + Tesseract paper-sketch pipeline:
   - `contracts.py`: typed dataclasses (`RawSketchImage`, `VectorLine`, `VectorCircle`, `VectorArc`, `VectorSpline`, `DimensionCallout`, `DimensionBinding`, `VectorizationConfig`, `IngestResult`)
-  - `preprocess.py`: page-quad perspective deskew, illumination normalization, blue/ruled notebook line suppression, pen-gap bridging, structural vs. text/dimension-bar separation, multi-stroke hole coalescing
+  - `preprocess.py`: page-quad perspective deskew, illumination normalization, blue/ruled notebook line suppression, pen-gap bridging (disc closing, escalating to H/V line closings for end-to-end stroke gaps; outline floor `MIN_OUTER_CAVITY_FRAC`), structural vs. text/dimension-bar separation, multi-stroke hole coalescing
   - `vectorizer.py`: jitter-smoothed corner/curvature splitting, line/circle/arc/spline fitting (`fit_circle_kasa`, `fit_circle_taubin`), orthogonal & collinear cleanup, leader-tick pruning, `HoughCircles` fallback, and interactive shape conversion (`convert_selected_primitives`)
   - `ocr_dimensions.py`: multi-PSM Tesseract OCR (`--psm 7` / `--psm 6`), dimension unit/fraction/hand-print parsing, spatial binding & outlier-filtered calibration
+  - `editing.py`: GUI-free review-dialog editing helpers: px↔mm mapping (`PxMmMapper`), draw-tool shape builders (line / rectangle / circle / 3-point arc / slot), endpoint + Shift H/V snapping, rubber-band preview polylines, `delete_primitives`, per-hole `convert_selection_grouped`, and the deep-copy snapshot `EditHistory` (undo/redo, 100 steps)
   - `pipeline.py`: `SketchIngestPipeline`, `SketchToCadBinder` (proportional X/Y pre-scaling, `(0,0)` origin normalization, interior hole clearance guard, named parameters, divergence fallback), `ingest_to_part_document`
 - **`ui_desktop/`** — Qt 6 desktop GUI:
   - `app.py`, `main_window.py` (`CadMainWindow`), `vtk_viewport.py`, `feature_tree.py`, `inspector.py`
-  - `sketch_import_dialog.py`: background `QThread` import & review dialog with ~14 px picking, hover/selection halos, left-drag rubber-band box selection, Shapes conversion toolbar, and batch hole/dimension assignment
-- **`tests/`** & **`tests/fixtures/`** — `pytest` suite (`test_units.py`, `test_sketch_solver.py`, `test_modeling.py`, `test_print_export.py`, `test_sketch_ingest.py`, `test_ui_smoke.py`).
+  - `sketch_import_dialog.py`: background `QThread` import & review dialog with ~14 px picking, hover/selection halos, left-drag rubber-band box selection, Shapes conversion toolbar, Draw toolbar (Select / Line / Rectangle / Circle / Arc / Slot), Undo / Redo (`Ctrl+Z`, `Ctrl+Y` / `Ctrl+Shift+Z`), Delete Selected, and batch hole/dimension assignment; editing logic lives in `sketch_ingest/editing.py`
+- **`tests/`** & **`tests/fixtures/`** — `pytest` suite (`test_units.py`, `test_sketch_solver.py`, `test_modeling.py`, `test_print_export.py`, `test_sketch_ingest.py`, `test_sketch_editing.py`, `test_ui_smoke.py`).
 
 ## 4. Mandatory Verification
 - Always run the full test suite after making changes:
   ```powershell
   .\.venv\Scripts\python.exe -m pytest -v
   ```
+- Line endings: `.gitattributes` pins `*.py` / `*.md` to LF (the repository stores LF); keep new files LF.
+- Test photos must not carry EXIF/GPS metadata: strip it (pixel data unchanged) before adding any image to the repo.
 - Maintain comments/docstrings on untouched code and never disable or weaken failing assertions.

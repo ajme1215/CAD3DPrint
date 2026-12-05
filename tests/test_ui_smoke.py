@@ -1,5 +1,7 @@
 """Offscreen Qt6 UI smoke tests and zero-AI dependency audit."""
 
+import dataclasses
+import math
 import os
 from importlib.metadata import distributions
 from pathlib import Path
@@ -9,7 +11,9 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import cv2
 import numpy as np
 import pytest
-from PySide6.QtCore import QPoint
+from PySide6.QtCore import QPoint, Qt
+from PySide6.QtGui import QKeySequence
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from cad_core import Length, Unit, create_mounting_bracket_document
@@ -327,4 +331,252 @@ def test_sketch_import_dialog_drag_box_select_and_shape_conversions(tmp_path):
     assert dlg.generated_document is not None
     build = dlg.generated_document.last_build
     assert build is not None and build.success and build.metrics is not None and build.metrics.is_valid
+    dlg.close()
+
+
+def _skip_ocr(monkeypatch) -> None:
+    """Run the review dialog's analysis without Tesseract (keeps these geometry/editing tests fast)."""
+    real_config = SketchImportDialog.current_config
+    monkeypatch.setattr(
+        SketchImportDialog,
+        "current_config",
+        lambda self: dataclasses.replace(real_config(self), tesseract_cmd="__skip__"),
+    )
+
+
+def _shown_dialog(path) -> SketchImportDialog:
+    dlg = SketchImportDialog(initial_image_path=path)
+    assert dlg.wait_for_idle(timeout_ms=15000)
+    assert dlg.ingest_result is not None
+    dlg.show()
+    dlg.resize(1240, 780)
+    QApplication.processEvents()
+    dlg._fit_view()
+    QApplication.processEvents()
+    return dlg
+
+
+def test_sketch_import_dialog_img_5992_hole_conversion_keeps_border_and_builds_80x50(monkeypatch):
+    app = create_application([])
+    assert isinstance(app, QApplication)
+    _skip_ocr(monkeypatch)
+    fixture = Path(__file__).resolve().parent / "fixtures" / "IMG_5992.jpg"
+    dlg = _shown_dialog(fixture)
+    res = dlg.ingest_result
+    assert len(res.lines) == 4 and len(res.circles) == 4
+    border = list(res.lines)
+    original_circles = list(res.circles)
+
+    # 1. Shapes > Circle on each hole individually: unselected border lines are never touched
+    for cid in [c.id for c in original_circles]:
+        dlg.select_primitives([cid])
+        assert len(dlg.convert_selection_to("circle", diameter_mm=10.0)) == 1
+        assert res.lines == border
+    assert len(res.circles) == 4
+
+    # Each conversion is one undo step; undoing all four restores the detected holes exactly
+    for _ in range(4):
+        assert dlg.undo()
+    assert res.circles == original_circles and res.lines == border
+    assert not dlg._btn_undo.isEnabled() and dlg._btn_redo.isEnabled()
+    for _ in range(4):
+        assert dlg.redo()
+    assert all(2.0 * c.radius_mm == pytest.approx(10.0, abs=1e-6) for c in res.circles)
+    for _ in range(4):
+        dlg.undo()
+
+    # 2. Select All Holes -> Shapes > Circle keeps 4 separate holes (no merge into one circle) and the border
+    dlg.select_all_holes()
+    assert len(dlg._selected_primitive_ids) == 4
+    new_ids = dlg.convert_selection_to("circle")
+    assert len(new_ids) == 4 and len(res.circles) == 4
+    assert res.lines == border
+    for old, new in zip(original_circles, sorted(res.circles, key=lambda c: new_ids.index(c.id))):
+        assert math.dist(old.center_mm, new.center_mm) < 0.5
+
+    # 3. Dimension 80 x 50 + 4x 10 mm holes and generate the exact plate
+    dlg.select_all_holes()
+    dlg._spin_sel_dim.setValue(10.0)
+    dlg._assign_dimension_to_selected()
+    horiz = max(res.lines, key=lambda ln: abs(ln.end_mm[0] - ln.start_mm[0]))
+    vert = max(res.lines, key=lambda ln: abs(ln.end_mm[1] - ln.start_mm[1]))
+    dlg.select_primitive(horiz.id)
+    dlg._spin_sel_dim.setValue(80.0)
+    dlg._assign_dimension_to_selected()
+    dlg.select_primitive(vert.id)
+    dlg._spin_sel_dim.setValue(50.0)
+    dlg._assign_dimension_to_selected()
+    dlg._spin_depth.setValue(5.0)
+    dlg._on_generate_3d()
+    assert dlg.wait_for_idle(timeout_ms=15000)
+    build = dlg.generated_document.last_build
+    assert build is not None and build.success and build.metrics is not None and build.metrics.is_valid
+    bmin, bmax = build.metrics.bbox_min_mm, build.metrics.bbox_max_mm
+    assert (bmax[0] - bmin[0]) == pytest.approx(80.0, abs=0.15)
+    assert (bmax[1] - bmin[1]) == pytest.approx(50.0, abs=0.15)
+    sk = dlg.generated_document.features[0].sketch  # type: ignore[attr-defined]
+    diameters = [2.0 * e.radius for e in sk.entities.values() if hasattr(e, "radius")]
+    assert len(diameters) == 4 and all(d == pytest.approx(10.0, abs=0.05) for d in diameters)
+    dlg.close()
+
+
+def test_sketch_import_dialog_draw_tools_snapping_undo_redo_and_3d_build(tmp_path, monkeypatch):
+    app = create_application([])
+    assert isinstance(app, QApplication)
+    _skip_ocr(monkeypatch)
+    img = np.full((540, 760, 3), 255, dtype=np.uint8)
+    cv2.rectangle(img, (120, 100), (640, 440), (15, 15, 15), 5)
+    p = tmp_path / "plain_plate.png"
+    cv2.imwrite(str(p), img)
+    dlg = _shown_dialog(p)
+    res = dlg.ingest_result
+    view = dlg._view
+    vp = view.viewport()
+    assert len(res.lines) == 4 and not res.circles and not res.arcs
+    s, h_px = res.mm_per_px, float(res.image_height_px)
+
+    def to_px(pt_mm):
+        return (pt_mm[0] / s, h_px - pt_mm[1] / s)
+
+    def click(x_px, y_px, mods=Qt.KeyboardModifier.NoModifier):
+        QTest.mouseClick(vp, Qt.MouseButton.LeftButton, mods, view.mapFromScene(x_px, y_px))
+        QApplication.processEvents()
+
+    # Initial state: draw tools enabled, nothing to undo yet, separate Draw toolbar from Shapes
+    assert all(b.isEnabled() for b in dlg._draw_tool_buttons.values())
+    assert set(dlg._draw_tool_buttons) == {"select", "line", "rectangle", "circle", "arc", "slot"}
+    assert not dlg._btn_undo.isEnabled() and not dlg._btn_redo.isEnabled()
+    assert dlg._sc_undo.key() == QKeySequence("Ctrl+Z")
+    assert dlg._sc_redo.key() == QKeySequence("Ctrl+Y") and dlg._sc_redo_alt.key() == QKeySequence("Ctrl+Shift+Z")
+
+    # 1. Line tool: rubber-band preview after the first click; Esc cancels it, a second Esc returns to Select
+    dlg._draw_tool_buttons["line"].click()
+    assert view.tool == "line" and dlg._draw_tool_buttons["line"].isChecked()
+    click(300.0, 250.0)
+    assert len(view.pending_draw_points) == 1
+    QTest.mouseMove(vp, view.mapFromScene(420.0, 300.0))
+    QApplication.processEvents()
+    assert view._preview_item is not None and not view._preview_item.path().isEmpty()
+    QTest.keyClick(vp, Qt.Key.Key_Escape)
+    assert view.pending_draw_points == [] and view.tool == "line" and view._preview_item is None
+    assert len(res.lines) == 4
+    QTest.keyClick(vp, Qt.Key.Key_Escape)
+    assert view.tool == "select" and dlg._draw_tool_buttons["select"].isChecked()
+    assert dlg.isVisible()  # Esc in a draw tool never closes the dialog
+
+    # 2. Endpoint snap (within the pick tolerance) + Shift = exact horizontal
+    corner = min((to_px(ln.start_mm) for ln in res.lines), key=lambda q: q[0] + q[1])  # top-left corner (px)
+    dlg.set_draw_tool("line")
+    click(corner[0] + 4.0, corner[1] + 3.0)
+    click(corner[0] + 210.0, corner[1] + 37.0, Qt.KeyboardModifier.ShiftModifier)
+    assert len(res.lines) == 5 and view.tool == "line"  # tool stays active for the next shape
+    drawn = res.lines[-1]
+    assert to_px(drawn.start_mm) == pytest.approx(corner, abs=1e-6)
+    assert drawn.end_mm[1] == pytest.approx(drawn.start_mm[1], abs=1e-9)
+    assert dlg._selected_primitive_ids == [drawn.id]  # drawn shapes are immediately selected
+    assert dlg._btn_undo.isEnabled()
+    dlg._btn_undo.click()
+    assert len(res.lines) == 4 and dlg._btn_redo.isEnabled()
+    dlg._btn_redo.click()
+    assert len(res.lines) == 5 and res.lines[-1] == drawn
+    dlg.undo()
+
+    # 3. Circle (center + rim): selectable on the canvas, dimensionable
+    dlg.set_draw_tool("circle")
+    click(380.0, 270.0)
+    click(410.0, 270.0)
+    assert len(res.circles) == 1
+    hole = res.circles[0]
+    assert hole.radius_mm == pytest.approx(30.0 * s, rel=0.02)
+    assert view.pick_primitive_at_scene_pos(410.0, 270.0) == hole.id
+
+    # 4. Slot (2 centers + width) and Rectangle (2 corners) cut outs
+    dlg.set_draw_tool("slot")
+    click(200.0, 380.0)
+    click(300.0, 380.0)
+    click(250.0, 395.0)
+    assert len(res.arcs) == 2 and len(res.lines) == 6
+    dlg.set_draw_tool("rectangle")
+    click(480.0, 150.0)
+    click(580.0, 220.0)
+    assert len(res.lines) == 10
+
+    # 5. Arc (3 points), then delete it; undo brings it back, undo again removes the draw
+    dlg.set_draw_tool("arc")
+    click(450.0, 330.0)
+    click(550.0, 330.0)
+    click(500.0, 300.0)
+    assert len(res.arcs) == 3
+    arc_id = res.arcs[-1].id
+    QTest.keyClick(vp, Qt.Key.Key_Escape)
+    assert view.tool == "select"
+    dlg.select_primitives([arc_id])
+    assert dlg._btn_delete_sel.isEnabled()
+    QTest.keyClick(vp, Qt.Key.Key_Delete)
+    assert arc_id not in [a.id for a in res.arcs] and len(res.arcs) == 2
+    dlg.undo()
+    assert arc_id in [a.id for a in res.arcs]
+    dlg.undo()
+    assert len(res.arcs) == 2 and arc_id not in [a.id for a in res.arcs]
+
+    # 6. Dimension assignment and table edits are undoable
+    dlg.select_primitives([hole.id])
+    dlg._spin_sel_dim.setValue(8.0)
+    dlg._assign_dimension_to_selected()
+    assert dlg._dim_table.rowCount() == 1
+    dlg._dim_table.item(0, 2).setText("12.000")
+    dlg.undo()
+    assert dlg._dim_table.item(0, 2).text() == "8.000"
+    dlg.undo()
+    assert dlg._dim_table.rowCount() == 0
+    dlg.redo()
+    dlg.redo()
+    assert dlg._dim_table.rowCount() == 1 and dlg._dim_table.item(0, 2).text() == "12.000"
+    assert dlg._dim_table.cellWidget(0, 5).currentText() == hole.id
+    dlg._dim_table.cellWidget(0, 4).setCurrentText("radius")
+    dlg.undo()
+    assert dlg._dim_table.cellWidget(0, 4).currentText() == "diameter"
+    dlg.redo()
+    dlg.undo()
+
+    # 7. Keyboard shortcuts drive the same history (Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z)
+    dlg.activateWindow()
+    QApplication.processEvents()
+    depth = dlg._history.undo_depth
+    QTest.keyClick(vp, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+    assert dlg._history.undo_depth == depth - 1
+    QTest.keyClick(vp, Qt.Key.Key_Y, Qt.KeyboardModifier.ControlModifier)
+    assert dlg._history.undo_depth == depth
+    QTest.keyClick(vp, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier)
+    QTest.keyClick(vp, Qt.Key.Key_Z, Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.ShiftModifier)
+    assert dlg._history.undo_depth == depth
+
+    # 8. Border 80 x 50 (hole row left at 12 mm): the drawn circle, slot and rectangle are cut in the 3D rebuild
+    horiz = max(res.lines[:4], key=lambda ln: abs(ln.end_mm[0] - ln.start_mm[0]))
+    vert = max(res.lines[:4], key=lambda ln: abs(ln.end_mm[1] - ln.start_mm[1]))
+    dlg.select_primitive(horiz.id)
+    dlg._spin_sel_dim.setValue(80.0)
+    dlg._assign_dimension_to_selected()
+    dlg.select_primitive(vert.id)
+    dlg._spin_sel_dim.setValue(50.0)
+    dlg._assign_dimension_to_selected()
+    dlg._spin_depth.setValue(4.0)
+    dlg._on_generate_3d()
+    assert dlg.wait_for_idle(timeout_ms=15000)
+    build = dlg.generated_document.last_build
+    assert build is not None and build.success and build.metrics is not None and build.metrics.is_valid
+    bmin, bmax = build.metrics.bbox_min_mm, build.metrics.bbox_max_mm
+    assert (bmax[0] - bmin[0]) == pytest.approx(80.0, abs=0.15)
+    assert (bmax[1] - bmin[1]) == pytest.approx(50.0, abs=0.15)
+    # Every drawn cut-out is in the solid: removed area = 12 mm hole + rectangle + slot (per-axis scaled)
+    kx = 80.0 / abs(horiz.end_mm[0] - horiz.start_mm[0])
+    ky = 50.0 / abs(vert.end_mm[1] - vert.start_mm[1])
+    hole_area = math.pi * 6.0**2
+    rect_area = (100.0 * s * kx) * (70.0 * s * ky)
+    slot_area = (100.0 * s * kx) * (30.0 * s * ky) + math.pi * (15.0 * s * ky) ** 2
+    removed_area = (80.0 * 50.0 * 4.0 - build.metrics.volume_mm3) / 4.0
+    assert removed_area == pytest.approx(hole_area + rect_area + slot_area, rel=0.03)
+    sk = dlg.generated_document.features[0].sketch  # type: ignore[attr-defined]
+    kinds = sorted(type(e).__name__ for e in sk.entities.values())
+    assert kinds.count("SketchCircle") == 1 and kinds.count("SketchArc") == 2 and kinds.count("SketchLine") == 10
     dlg.close()

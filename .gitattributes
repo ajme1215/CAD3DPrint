@@ -1,0 +1,12 @@
+# Line endings: the repository stores LF. Pin Python and Markdown to LF in every working tree too, so
+# Windows checkouts (core.autocrlf=true) and tools that write LF cannot produce a CRLF/LF mix.
+* text=auto
+*.py text eol=lf
+*.md text eol=lf
+
+# Binary assets: never convert
+*.jpg binary
+*.jpeg binary
+*.png binary
+*.3mf binary
+*.stl binary

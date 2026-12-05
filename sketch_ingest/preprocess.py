@@ -232,6 +232,34 @@ def _prune_narrow_spikes(poly_pts: list[list[int]]) -> list[list[int]]:
     return pts
 
 
+def _directional_bridge_close(mask: np.ndarray, length_px: int) -> np.ndarray:
+    """Union of closings with a horizontal and a vertical line structuring element of length_px.
+
+    An isotropic disc closing of radius r only bridges a *collinear* butt gap g between two stroke
+    tips of thickness t when roughly g <= 2*sqrt(r*t), so thin, tapered pen-lift tips meeting
+    end-to-end along a straight edge are never joined, regardless of disc size. A closing with a line
+    element of length L bridges any gap shorter than L whose two sides both carry ink along that line,
+    and adds nothing where ink is present on one side only. On an edge tilted by alpha from the axis,
+    the strokes still overlap while g * tan(alpha) < t (t=4 px: a 10 px gap up to ~21 deg, a 30 px gap
+    up to ~7.6 deg), which covers the near-H/V edges the vectorizer snaps anyway (8 deg default).
+
+    Diagonal elements are deliberately not used: inside a 90 deg corner a diagonal line meets ink on
+    both legs, so it would chamfer every inside corner by ~L*cos(45 deg) and pull the outer cavity
+    polygon well inside the drawn frame (onto holes drawn near a corner). A horizontal or vertical line
+    there meets ink on one leg only and leaves the corner untouched.
+    """
+    size = max(3, int(length_px) | 1)
+    h_closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (size, 1)))
+    v_closed = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (1, size)))
+    return cv2.bitwise_or(h_closed, v_closed)
+
+
+# Smallest bridged outer outline accepted, as a fraction of the (<= MAX_SIDE_PX) image area. A drawing that
+# covers little of the photo still works; holes, letter loops and digit counters are rejected separately
+# because the outline's bounding box must also span at least the frame-stroke length on both axes.
+MIN_OUTER_CAVITY_FRAC = 0.01
+
+
 def _extract_outer_cavity_for_hand_sketch(ink: np.ndarray) -> np.ndarray | None:
     """When pen-lift gaps exist, bridge large stroke components to extract clean enclosed outer mask."""
     h, w = ink.shape[:2]
@@ -272,18 +300,31 @@ def _extract_outer_cavity_for_hand_sketch(ink: np.ndarray) -> np.ndarray | None:
     pad = 32
     k_bridge = max(13, min(31, int(round(min(h, w) * 0.025)) | 1))
     bp = cv2.copyMakeBorder(border_only, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=0)
-    bridged = cv2.morphologyEx(bp, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_bridge, k_bridge)))[
-        pad:-pad, pad:-pad
-    ]
-    cnts, hier = cv2.findContours(bridged, cv2.RETR_TREE, cv2.CHAIN_APPROX_NONE)
-    if hier is None or not cnts:
-        return None
-    hr = hier[0]
-    cavs = [
-        (i, float(cv2.contourArea(c)))
-        for i, c in enumerate(cnts)
-        if hr[i][3] != -1 and float(cv2.contourArea(c)) >= 0.05 * h * w
-    ]
+    bridged_pad = cv2.morphologyEx(bp, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_bridge, k_bridge)))
+
+    def _large_cavities(mask_pad: np.ndarray) -> tuple[list[np.ndarray], list[tuple[int, float]]]:
+        found, hier_b = cv2.findContours(mask_pad[pad:-pad, pad:-pad], cv2.RETR_TREE, cv2.CHAIN_APPROX_NONE)
+        if hier_b is None or not found:
+            return [], []
+        hb = hier_b[0]
+        cavities: list[tuple[int, float]] = []
+        for i, c in enumerate(found):
+            if hb[i][3] == -1:
+                continue
+            area = float(cv2.contourArea(c))
+            _, _, cw, ch = cv2.boundingRect(c)
+            # Frame-sized: large enough in area and spanning a frame stroke on both axes (not a hole/glyph)
+            if area >= MIN_OUTER_CAVITY_FRAC * h * w and min(cw, ch) >= min_stroke_span:
+                cavities.append((i, area))
+        return list(found), cavities
+
+    cnts, cavs = _large_cavities(bridged_pad)
+    if not cavs:
+        # Disc closing fills corner/concave pen-lift gaps but cannot join thin tapered stroke tips that
+        # meet end-to-end along a straight edge (multi-stroke frame edges). Escalate with directional
+        # line closings using the same k_bridge gap budget; images already bridged above are unaffected.
+        bridged_pad = cv2.bitwise_or(bridged_pad, _directional_bridge_close(bp, k_bridge))
+        cnts, cavs = _large_cavities(bridged_pad)
     if not cavs:
         return None
     cavs.sort(key=lambda x: x[1], reverse=True)
@@ -465,7 +506,10 @@ def _separate_structural_and_text(
 
         icnts, ihier = cv2.findContours(inside_ink3, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
         hole_mask = np.zeros_like(binary_ink)
-        min_hole_area = max(120.0, 0.00025 * h * w)
+        # Noise floor for holes: 0.025% of the image, but never more than 0.4% of the outline itself, so a
+        # small drawing on a large photo (smaller holes in pixels) keeps its holes. For outlines covering
+        # >= 6.25% of the image the image-relative floor applies unchanged.
+        min_hole_area = max(120.0, min(0.00025 * h * w, 0.004 * outer_area))
 
         if ihier is not None:
             hr = ihier[0]

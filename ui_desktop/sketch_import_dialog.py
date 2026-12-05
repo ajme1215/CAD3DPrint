@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import math
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Iterator
 
 import numpy as np
 from PySide6.QtCore import QCoreApplication, QPoint, QPointF, QRect, QRectF, QThread, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QColor, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
+    QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -45,13 +47,49 @@ from sketch_ingest import (
     IngestResult,
     SketchIngestPipeline,
     VectorizationConfig,
-    convert_selected_primitives,
     get_tesseract_status,
     ingest_to_part_document,
+)
+from sketch_ingest.editing import (
+    DRAW_TOOL_STEPS,
+    UNDO_LIMIT,
+    DimensionRow,
+    EditHistory,
+    EditSnapshot,
+    add_drawn_shape,
+    capture_snapshot,
+    collect_snap_endpoints_px,
+    convert_selection_grouped,
+    delete_primitives,
+    draw_points_required,
+    plan_conversion_groups,
+    preview_polylines_px,
+    restore_snapshot,
+    snap_draw_point,
+    step_allows_hv,
+    step_snaps_to_endpoints,
 )
 
 
 _ACTIVE_THREADS: set[QThread] = set()
+
+PICK_TOLERANCE_PX: float = 14.0
+
+_DRAW_PROMPTS: dict[str, tuple[str, ...]] = {
+    "line": ("Line: click the start point.", "Line: click the end point (Shift = H/V)."),
+    "rectangle": ("Rectangle: click the first corner.", "Rectangle: click the opposite corner."),
+    "circle": ("Circle: click the center.", "Circle: click a rim point to set the radius."),
+    "arc": (
+        "Arc: click the start point.",
+        "Arc: click the end point (Shift = H/V).",
+        "Arc: click a point the arc passes through.",
+    ),
+    "slot": (
+        "Slot: click the first cap center.",
+        "Slot: click the second cap center (Shift = H/V).",
+        "Slot: click a side point to set the width.",
+    ),
+}
 
 
 class _WorkerThread(QThread):
@@ -125,12 +163,16 @@ def _circle_intersects_rect(cx: float, cy: float, radius: float, r: QRectF) -> b
 
 
 class _ZoomableSketchView(QGraphicsView):
-    """QGraphicsView with wheel zoom, middle/right pan, rubber-band box select, hover, and forgiving picking."""
+    """QGraphicsView with wheel zoom, middle/right pan, rubber-band box select, hover, forgiving picking,
+    and click-based draw tools (Line, Rectangle, Circle, 3-point Arc, Slot) with live preview & snapping."""
 
     primitive_clicked = Signal(str)
     primitive_toggle_clicked = Signal(str)
     primitives_box_selected = Signal(list, bool)
     primitive_hovered = Signal(str)
+    shape_drawn = Signal(str, list)  # (tool, [(x_px, y_px), ...]) in scene = image-pixel coordinates
+    tool_changed = Signal(str)
+    draw_prompt_changed = Signal(str)
 
     def __init__(self, scene: QGraphicsScene, parent: QWidget | None = None) -> None:
         super().__init__(scene, parent)
@@ -138,6 +180,7 @@ class _ZoomableSketchView(QGraphicsView):
         self.setDragMode(QGraphicsView.DragMode.NoDrag)
         self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
         self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self._press_pt: QPoint | None = None
         self._panning = False
         self._pan_last_pos: QPoint | None = None
@@ -146,15 +189,189 @@ class _ZoomableSketchView(QGraphicsView):
         self._rubber_band_item: QGraphicsRectItem | None = None
         self._pick_targets: list[tuple[str, str, object]] = []
         self._hovered_id: str = ""
+        # Draw-tool state ("select" = normal picking)
+        self._tool: str = "select"
+        self._draw_points: list[tuple[float, float]] = []
+        self._snap_endpoints: list[tuple[float, float]] = []
+        self._last_cursor_scene: tuple[float, float] | None = None
+        self._preview_item: QGraphicsPathItem | None = None
+        self._snap_marker_item: QGraphicsRectItem | None = None
+
+    def _item_in_scene(self, item: object | None) -> bool:
+        if item is None:
+            return False
+        try:
+            return item.scene() is self.scene()  # type: ignore[attr-defined]
+        except RuntimeError:  # C++ item already deleted by a scene clear
+            return False
+
+    def _remove_scene_item(self, item: object | None) -> None:
+        if self._item_in_scene(item):
+            self.scene().removeItem(item)  # type: ignore[arg-type]
 
     def clear_rubber_band(self) -> None:
         if self._rubber_band_item is not None:
-            try:
-                if self._rubber_band_item.scene() is self.scene():
-                    self.scene().removeItem(self._rubber_band_item)
-            except RuntimeError:
-                pass
+            self._remove_scene_item(self._rubber_band_item)
             self._rubber_band_item = None
+
+    def detach_overlay_items(self) -> None:
+        """Remove transient overlay items (rubber band, draw preview, snap marker) before a scene clear."""
+        self.clear_rubber_band()
+        self._clear_draw_overlay()
+
+    # ----- Draw tools -------------------------------------------------------------------------
+
+    @property
+    def tool(self) -> str:
+        return self._tool
+
+    @property
+    def pending_draw_points(self) -> list[tuple[float, float]]:
+        return list(self._draw_points)
+
+    def set_tool(self, tool: str) -> None:
+        """Switch between "select" (normal picking) and a draw tool; cancels any in-progress shape."""
+        key = tool.strip().lower()
+        if key != "select" and key not in DRAW_TOOL_STEPS:
+            raise ValueError(f"Unknown canvas tool: {tool!r}")
+        self.cancel_drawing()
+        changed = key != self._tool
+        self._tool = key
+        if key == "select":
+            self.unsetCursor()
+        else:
+            self.setCursor(Qt.CursorShape.CrossCursor)
+            if self._hovered_id:
+                self._hovered_id = ""
+                self.primitive_hovered.emit("")
+        if changed:
+            self.tool_changed.emit(key)
+        self.draw_prompt_changed.emit(self.draw_prompt())
+
+    def draw_prompt(self) -> str:
+        if self._tool == "select":
+            return ""
+        prompts = _DRAW_PROMPTS[self._tool]
+        return prompts[min(len(self._draw_points), len(prompts) - 1)] + " Esc cancels."
+
+    def set_snap_endpoints(self, endpoints: list[tuple[float, float]]) -> None:
+        self._snap_endpoints = list(endpoints)
+
+    def pick_tolerance_scene(self, tolerance_px: float = PICK_TOLERANCE_PX) -> float:
+        """Convert a screen-pixel pick tolerance into scene (image-pixel) units at the current zoom."""
+        t = self.transform()
+        return tolerance_px / max(math.hypot(t.m11(), t.m12()), 1e-6)
+
+    def resolve_draw_point(self, sx: float, sy: float, *, shift: bool = False) -> tuple[tuple[float, float], str]:
+        """Apply endpoint snapping (within the pick tolerance) and the Shift H/V constraint to a click."""
+        step = len(self._draw_points)
+        if self._tool == "select":
+            return (float(sx), float(sy)), ""
+        endpoints = self._snap_endpoints if step_snaps_to_endpoints(self._tool, step) else []
+        return snap_draw_point(
+            (sx, sy),
+            endpoints=endpoints,
+            tolerance_px=self.pick_tolerance_scene(),
+            anchor=self._draw_points[-1] if self._draw_points else None,
+            constrain=shift and step_allows_hv(self._tool, step),
+        )
+
+    def draw_click_at_scene(self, sx: float, sy: float, *, shift: bool = False) -> list[tuple[float, float]] | None:
+        """Register one draw-tool click at scene coordinates; emits shape_drawn when the shape completes."""
+        if self._tool == "select":
+            return None
+        pt, _ = self.resolve_draw_point(sx, sy, shift=shift)
+        self._draw_points.append(pt)
+        if len(self._draw_points) >= draw_points_required(self._tool):
+            pts = list(self._draw_points)
+            self._draw_points.clear()
+            self._clear_draw_overlay()
+            self.draw_prompt_changed.emit(self.draw_prompt())
+            self.shape_drawn.emit(self._tool, pts)
+            return pts
+        self.draw_prompt_changed.emit(self.draw_prompt())
+        self.update_draw_preview(sx, sy, shift=shift)
+        return None
+
+    def update_draw_preview(self, sx: float, sy: float, *, shift: bool = False) -> None:
+        """Refresh the rubber-band preview and snap marker for the cursor at scene (sx, sy)."""
+        self._last_cursor_scene = (float(sx), float(sy))
+        if self._tool == "select" or self.scene() is None:
+            self._clear_draw_overlay()
+            return
+        pt, snap_kind = self.resolve_draw_point(sx, sy, shift=shift)
+
+        polylines = preview_polylines_px(self._tool, [*self._draw_points, pt]) if self._draw_points else []
+        if polylines:
+            path = QPainterPath()
+            for poly in polylines:
+                path.moveTo(poly[0][0], poly[0][1])
+                for x, y in poly[1:]:
+                    path.lineTo(x, y)
+            if not self._item_in_scene(self._preview_item):
+                pen = QPen(QColor("#00E5FF"), 1.8, Qt.PenStyle.DashLine)
+                pen.setCosmetic(True)
+                self._preview_item = QGraphicsPathItem()
+                self._preview_item.setPen(pen)
+                self._preview_item.setZValue(12)
+                self.scene().addItem(self._preview_item)
+            self._preview_item.setPath(path)
+        elif self._preview_item is not None:
+            self._remove_scene_item(self._preview_item)
+            self._preview_item = None
+
+        if snap_kind == "endpoint":
+            half = 6.0 / max(math.hypot(self.transform().m11(), self.transform().m12()), 1e-6)
+            rect = QRectF(pt[0] - half, pt[1] - half, 2.0 * half, 2.0 * half)
+            if not self._item_in_scene(self._snap_marker_item):
+                pen = QPen(QColor("#FFEA00"), 2.0)
+                pen.setCosmetic(True)
+                self._snap_marker_item = QGraphicsRectItem(rect)
+                self._snap_marker_item.setPen(pen)
+                self._snap_marker_item.setZValue(13)
+                self.scene().addItem(self._snap_marker_item)
+            else:
+                self._snap_marker_item.setRect(rect)
+        elif self._snap_marker_item is not None:
+            self._remove_scene_item(self._snap_marker_item)
+            self._snap_marker_item = None
+
+    def _clear_draw_overlay(self) -> None:
+        self._remove_scene_item(self._preview_item)
+        self._preview_item = None
+        self._remove_scene_item(self._snap_marker_item)
+        self._snap_marker_item = None
+
+    def cancel_drawing(self) -> bool:
+        """Cancel an in-progress shape; returns True if there was one."""
+        had_points = bool(self._draw_points)
+        self._draw_points.clear()
+        self._clear_draw_overlay()
+        if had_points:
+            self.draw_prompt_changed.emit(self.draw_prompt())
+        return had_points
+
+    def handle_escape(self) -> bool:
+        """Esc: cancel the in-progress shape, else leave the draw tool for Select. True if consumed."""
+        if self.cancel_drawing():
+            return True
+        if self._tool != "select":
+            self.set_tool("select")
+            return True
+        return False
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Escape and self.handle_escape():
+            event.accept()
+            return
+        if event.key() == Qt.Key.Key_Shift and self._tool != "select" and self._last_cursor_scene is not None:
+            self.update_draw_preview(*self._last_cursor_scene, shift=True)
+        super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event) -> None:
+        if event.key() == Qt.Key.Key_Shift and self._tool != "select" and self._last_cursor_scene is not None:
+            self.update_draw_preview(*self._last_cursor_scene, shift=False)
+        super().keyReleaseEvent(event)
 
     def set_pick_targets(self, targets: list[tuple[str, str, object]]) -> None:
         self._pick_targets = targets
@@ -190,7 +407,7 @@ class _ZoomableSketchView(QGraphicsView):
         br = self.mapToScene(rn.bottomRight())
         return self.pick_primitives_in_scene_rect(QRectF(tl, br).normalized())
 
-    def pick_primitive_at_view_pos(self, view_pos: QPoint | QPointF, tolerance_px: float = 14.0) -> str | None:
+    def pick_primitive_at_view_pos(self, view_pos: QPoint | QPointF, tolerance_px: float = PICK_TOLERANCE_PX) -> str | None:
         """Return closest primitive ID within tolerance_px screen pixels of view_pos."""
         if not self._pick_targets:
             return None
@@ -236,7 +453,7 @@ class _ZoomableSketchView(QGraphicsView):
 
         return best_id
 
-    def pick_primitive_at_scene_pos(self, sx: float, sy: float, tolerance_px: float = 14.0) -> str | None:
+    def pick_primitive_at_scene_pos(self, sx: float, sy: float, tolerance_px: float = PICK_TOLERANCE_PX) -> str | None:
         return self.pick_primitive_at_view_pos(self.mapFromScene(sx, sy), tolerance_px=tolerance_px)
 
     def mousePressEvent(self, event) -> None:
@@ -248,6 +465,13 @@ class _ZoomableSketchView(QGraphicsView):
             self._panning = True
             self._pan_last_pos = event.pos()
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
+        if btn == Qt.MouseButton.LeftButton and self._tool != "select":
+            sp = self.mapToScene(event.position().toPoint())
+            self.draw_click_at_scene(
+                float(sp.x()), float(sp.y()), shift=bool(mods & Qt.KeyboardModifier.ShiftModifier)
+            )
             event.accept()
             return
         if btn == Qt.MouseButton.LeftButton:
@@ -264,6 +488,14 @@ class _ZoomableSketchView(QGraphicsView):
             self._pan_last_pos = event.pos()
             self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - delta.x())
             self.verticalScrollBar().setValue(self.verticalScrollBar().value() - delta.y())
+            event.accept()
+            return
+
+        if self._tool != "select":
+            sp = self.mapToScene(event.position().toPoint())
+            self.update_draw_preview(
+                float(sp.x()), float(sp.y()), shift=bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+            )
             event.accept()
             return
 
@@ -284,7 +516,7 @@ class _ZoomableSketchView(QGraphicsView):
             event.accept()
             return
 
-        hovered = self.pick_primitive_at_view_pos(event.pos(), tolerance_px=14.0) or ""
+        hovered = self.pick_primitive_at_view_pos(event.pos(), tolerance_px=PICK_TOLERANCE_PX) or ""
         if hovered != self._hovered_id:
             self._hovered_id = hovered
             self.primitive_hovered.emit(hovered)
@@ -305,7 +537,14 @@ class _ZoomableSketchView(QGraphicsView):
         if self._panning and event.button() in (Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton, Qt.MouseButton.LeftButton):
             self._panning = False
             self._pan_last_pos = None
-            self.unsetCursor()
+            if self._tool == "select":
+                self.unsetCursor()
+            else:
+                self.setCursor(Qt.CursorShape.CrossCursor)
+            event.accept()
+            return
+
+        if event.button() == Qt.MouseButton.LeftButton and self._tool != "select":
             event.accept()
             return
 
@@ -324,7 +563,7 @@ class _ZoomableSketchView(QGraphicsView):
                 hits = self.pick_primitives_in_view_rect(QRect(press_pt, event.pos()))
                 self.primitives_box_selected.emit(hits, additive)
             else:
-                picked = self.pick_primitive_at_view_pos(event.pos(), tolerance_px=14.0)
+                picked = self.pick_primitive_at_view_pos(event.pos(), tolerance_px=PICK_TOLERANCE_PX)
                 if picked:
                     if additive:
                         self.primitive_toggle_clicked.emit(picked)
@@ -365,6 +604,9 @@ class SketchImportDialog(QDialog):
         self._primitive_scene_geom: dict[str, tuple[str, object]] = {}
         self._selection_halo_items: list[object] = []
         self._hover_halo_items: list[object] = []
+        # Undo/redo of drawn shapes, Shapes conversions, deletions, and dimension edits/assignments
+        self._history: EditHistory | None = None
+        self._history_suspend_depth = 0
 
         root = QVBoxLayout(self)
 
@@ -418,6 +660,9 @@ class SketchImportDialog(QDialog):
         self._view.primitive_toggle_clicked.connect(lambda pid: self.select_primitive(pid, additive=True))
         self._view.primitives_box_selected.connect(self._on_box_selected)
         self._view.primitive_hovered.connect(self._on_primitive_hovered)
+        self._view.shape_drawn.connect(self._on_shape_drawn)
+        self._view.tool_changed.connect(self._on_view_tool_changed)
+        self._view.draw_prompt_changed.connect(self._on_draw_prompt_changed)
 
         # Shape Conversion Toolbar (deterministic snap/convert over drag/click selection)
         shape_bar = QHBoxLayout()
@@ -445,6 +690,58 @@ class SketchImportDialog(QDialog):
         shape_bar.addWidget(self._btn_clear_sel)
         shape_bar.addStretch(1)
         left_vbox.addLayout(shape_bar)
+
+        # Draw-on-Canvas toolbar (separate from Shapes conversion) + Undo / Redo / Delete
+        draw_bar = QHBoxLayout()
+        draw_bar.addWidget(QLabel("Draw:", self))
+        self._draw_tool_group = QButtonGroup(self)
+        self._draw_tool_group.setExclusive(True)
+        self._draw_tool_buttons: dict[str, QPushButton] = {}
+        for label_txt, tool_key, tip in (
+            ("Select", "select", "Normal picking: click / drag-box to select (Esc returns here from a draw tool)"),
+            ("Draw Line", "line", "Line: 2 clicks (start, end). Shift = H/V; snaps to existing endpoints"),
+            ("Rectangle", "rectangle", "Rectangle: 2 clicks (opposite corners)"),
+            ("Circle", "circle", "Circle: 2 clicks (center, rim point)"),
+            ("Arc", "arc", "3-point Arc: start, end, then a point the arc passes through"),
+            ("Slot", "slot", "Slot: 2 cap centers, then a side point setting the width"),
+        ):
+            btn_t = QPushButton(label_txt, self)
+            btn_t.setCheckable(True)
+            btn_t.setEnabled(False)
+            btn_t.setToolTip(tip)
+            btn_t.clicked.connect(lambda _chk=False, tk=tool_key: self.set_draw_tool(tk))
+            self._draw_tool_group.addButton(btn_t)
+            draw_bar.addWidget(btn_t)
+            self._draw_tool_buttons[tool_key] = btn_t
+        self._draw_tool_buttons["select"].setChecked(True)
+        draw_bar.addSpacing(14)
+        self._btn_undo = QPushButton("Undo", self)
+        self._btn_undo.setEnabled(False)
+        self._btn_undo.setToolTip("Undo (Ctrl+Z)")
+        self._btn_undo.clicked.connect(self.undo)
+        self._btn_redo = QPushButton("Redo", self)
+        self._btn_redo.setEnabled(False)
+        self._btn_redo.setToolTip("Redo (Ctrl+Y / Ctrl+Shift+Z)")
+        self._btn_redo.clicked.connect(self.redo)
+        self._btn_delete_sel = QPushButton("Delete Selected", self)
+        self._btn_delete_sel.setEnabled(False)
+        self._btn_delete_sel.setToolTip("Delete the selected primitives (Delete key on the canvas)")
+        self._btn_delete_sel.clicked.connect(self.delete_selected_primitives)
+        draw_bar.addWidget(self._btn_undo)
+        draw_bar.addWidget(self._btn_redo)
+        draw_bar.addWidget(self._btn_delete_sel)
+        draw_bar.addStretch(1)
+        left_vbox.addLayout(draw_bar)
+
+        self._sc_undo = QShortcut(QKeySequence("Ctrl+Z"), self)
+        self._sc_undo.activated.connect(self.undo)
+        self._sc_redo = QShortcut(QKeySequence("Ctrl+Y"), self)
+        self._sc_redo.activated.connect(self.redo)
+        self._sc_redo_alt = QShortcut(QKeySequence("Ctrl+Shift+Z"), self)
+        self._sc_redo_alt.activated.connect(self.redo)
+        self._sc_delete = QShortcut(QKeySequence(QKeySequence.StandardKey.Delete), self._view)
+        self._sc_delete.setContext(Qt.ShortcutContext.WidgetShortcut)
+        self._sc_delete.activated.connect(self.delete_selected_primitives)
 
         left_vbox.addWidget(self._view, 1)
 
@@ -512,6 +809,7 @@ class SketchImportDialog(QDialog):
         hdr.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         hdr.setStretchLastSection(True)
         self._dim_table.itemSelectionChanged.connect(self._on_table_selection_changed)
+        self._dim_table.itemChanged.connect(self._on_dim_item_changed)
         dim_vbox.addWidget(self._dim_table, 1)
 
         self._selection_lbl = QLabel("Tip: Click any primitive (Ctrl/Shift+Click to multi-select) or Select All Holes.", dim_box)
@@ -618,6 +916,8 @@ class SketchImportDialog(QDialog):
             for b in self._shape_buttons:
                 b.setEnabled(False)
             self._btn_clear_sel.setEnabled(False)
+            if self._view.tool != "select":
+                self._view.set_tool("select")
         else:
             has_geom = self.ingest_result is not None and bool(
                 self.ingest_result.lines
@@ -630,9 +930,208 @@ class SketchImportDialog(QDialog):
             for b in self._shape_buttons:
                 b.setEnabled(has_sel)
             self._btn_clear_sel.setEnabled(has_sel)
+        self._update_edit_controls(busy=busy)
         self._progress_bar.setVisible(busy)
         if status_text:
             self._status_lbl.setText(status_text)
+
+    def _update_edit_controls(self, *, busy: bool | None = None) -> None:
+        """Enable draw tools / Undo / Redo / Delete from the busy, result, selection and history state."""
+        is_busy = (self._worker is not None) if busy is None else busy
+        editable = self.ingest_result is not None and not is_busy
+        for btn in self._draw_tool_buttons.values():
+            btn.setEnabled(editable)
+        hist = self._history
+        can_undo = editable and hist is not None and hist.can_undo
+        can_redo = editable and hist is not None and hist.can_redo
+        self._btn_undo.setEnabled(can_undo)
+        self._btn_redo.setEnabled(can_redo)
+        self._btn_undo.setToolTip(f"Undo {hist.undo_label} (Ctrl+Z)" if can_undo and hist is not None else "Undo (Ctrl+Z)")
+        self._btn_redo.setToolTip(
+            f"Redo {hist.redo_label} (Ctrl+Y / Ctrl+Shift+Z)" if can_redo and hist is not None else "Redo (Ctrl+Y / Ctrl+Shift+Z)"
+        )
+        self._btn_delete_sel.setEnabled(editable and bool(self._selected_primitive_ids))
+
+    # ----- Undo / redo history ---------------------------------------------------------------------
+
+    @contextmanager
+    def _history_suspended(self) -> Iterator[None]:
+        """Batch programmatic table/geometry changes so they do not each record an undo step."""
+        self._history_suspend_depth += 1
+        try:
+            yield
+        finally:
+            self._history_suspend_depth -= 1
+
+    def _table_rows(self) -> list[DimensionRow]:
+        """Read the dimension table (the live dimension state) into plain rows."""
+        rows: list[DimensionRow] = []
+        for row in range(self._dim_table.rowCount()):
+            it_id = self._dim_table.item(row, 0)
+            it_raw = self._dim_table.item(row, 1)
+            it_val = self._dim_table.item(row, 2)
+            it_status = self._dim_table.item(row, 6)
+            cmb_unit: QComboBox = self._dim_table.cellWidget(row, 3)  # type: ignore[assignment]
+            cmb_kind: QComboBox = self._dim_table.cellWidget(row, 4)  # type: ignore[assignment]
+            cmb_target: QComboBox = self._dim_table.cellWidget(row, 5)  # type: ignore[assignment]
+            needs_review = bool(it_status.data(Qt.ItemDataRole.UserRole)) if it_status is not None else False
+            conf_data = it_status.data(Qt.ItemDataRole.UserRole + 1) if it_status is not None else None
+            rows.append(
+                DimensionRow(
+                    callout_id=it_id.text() if it_id is not None else "",
+                    raw_text=it_raw.text() if it_raw is not None else "",
+                    value_text=it_val.text() if it_val is not None else "",
+                    unit=cmb_unit.currentText() if cmb_unit is not None else Unit.MM.value,
+                    kind=cmb_kind.currentText() if cmb_kind is not None else "line_length",
+                    target_id=cmb_target.currentText() if cmb_target is not None else "",
+                    needs_review=needs_review,
+                    confidence=float(conf_data) if conf_data is not None else 1.0,
+                )
+            )
+        return rows
+
+    def _load_table_rows(self, rows: list[DimensionRow]) -> None:
+        with self._history_suspended():
+            self._suppress_table_signals = True
+            try:
+                self._dim_table.setRowCount(0)
+                for r in rows:
+                    self._append_table_row(
+                        callout_id=r.callout_id,
+                        raw_text=r.raw_text,
+                        value=r.value_text,
+                        unit=r.unit,
+                        kind=r.kind,
+                        target_id=r.target_id,
+                        needs_review=r.needs_review,
+                        confidence=r.confidence,
+                    )
+            finally:
+                self._suppress_table_signals = False
+
+    def _capture_state(self, label: str) -> EditSnapshot:
+        assert self.ingest_result is not None
+        return capture_snapshot(self.ingest_result, self._table_rows(), label)
+
+    def _reset_history(self) -> None:
+        self._history = (
+            EditHistory(self._capture_state("Analyze Sketch"), limit=UNDO_LIMIT) if self.ingest_result is not None else None
+        )
+        self._update_edit_controls()
+
+    def _commit_history(self, label: str) -> bool:
+        """Record the current state as one undoable step (no-op while suspended or if nothing changed)."""
+        if self._history is None or self._history_suspend_depth > 0 or self.ingest_result is None:
+            return False
+        changed = self._history.commit(self._capture_state(label))
+        self._update_edit_controls()
+        return changed
+
+    def _apply_snapshot(self, state: EditSnapshot) -> None:
+        assert self.ingest_result is not None
+        with self._history_suspended():
+            self._view.cancel_drawing()
+            rows = restore_snapshot(self.ingest_result, state)
+            self._load_table_rows(rows)
+            self._redraw_preview()
+            valid = set(self._available_primitive_ids())
+            self.select_primitives([pid for pid in self._selected_primitive_ids if pid in valid])
+            self._update_geometry_dependent_controls()
+
+    def undo(self) -> bool:
+        """Revert the last drawn shape / conversion / deletion / dimension edit (Ctrl+Z)."""
+        if self._worker is not None or self._history is None or self.ingest_result is None:
+            return False
+        label = self._history.undo_label
+        state = self._history.undo()
+        if state is None:
+            return False
+        self._apply_snapshot(state)
+        self._update_edit_controls()
+        self._status_lbl.setText(f"Undo: {label} | {self._update_summary_label()}")
+        return True
+
+    def redo(self) -> bool:
+        """Re-apply the last undone edit (Ctrl+Y / Ctrl+Shift+Z)."""
+        if self._worker is not None or self._history is None or self.ingest_result is None:
+            return False
+        label = self._history.redo_label
+        state = self._history.redo()
+        if state is None:
+            return False
+        self._apply_snapshot(state)
+        self._update_edit_controls()
+        self._status_lbl.setText(f"Redo: {label} | {self._update_summary_label()}")
+        return True
+
+    # ----- Draw tools / deletion ---------------------------------------------------------------------
+
+    def set_draw_tool(self, tool: str) -> None:
+        """Activate a canvas tool: "select", "line", "rectangle", "circle", "arc" or "slot"."""
+        if self.ingest_result is None or self._worker is not None:
+            tool = "select"
+        self._view.set_tool(tool)
+        self._on_view_tool_changed(self._view.tool)
+        if self._view.tool != "select":
+            self._view.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    def _on_view_tool_changed(self, tool: str) -> None:
+        btn = self._draw_tool_buttons.get(tool)
+        if btn is not None and not btn.isChecked():
+            btn.setChecked(True)
+
+    def _on_draw_prompt_changed(self, prompt: str) -> None:
+        if prompt:
+            self._status_lbl.setText(prompt)
+
+    def _on_shape_drawn(self, tool: str, points_px: list) -> None:
+        if self.ingest_result is None:
+            return
+        try:
+            new_ids = add_drawn_shape(self.ingest_result, tool, [(float(p[0]), float(p[1])) for p in points_px])
+        except ValueError as exc:
+            self._status_lbl.setText(f"{tool.title()} not created: {exc}")
+            return
+        title = "Line" if tool == "line" else tool.title()
+        summary = self._after_geometry_edit(f"Draw {title}", select_ids=new_ids, id_map={})
+        self._status_lbl.setText(f"Drew {title} ({', '.join(new_ids)}) | {summary}")
+
+    def delete_selected_primitives(self) -> list[str]:
+        """Delete the selected primitives (and dimension rows bound to them) as one undoable step."""
+        if self.ingest_result is None or self._worker is not None or not self._selected_primitive_ids:
+            return []
+        removed = delete_primitives(self.ingest_result, self._selected_primitive_ids)
+        if not removed:
+            return []
+        summary = self._after_geometry_edit(
+            f"Delete {len(removed)} Primitive(s)", select_ids=[], id_map={pid: None for pid in removed}
+        )
+        self._status_lbl.setText(f"Deleted {', '.join(removed)} | {summary}")
+        return removed
+
+    def _after_geometry_edit(self, label: str, *, select_ids: list[str], id_map: dict[str, str | None]) -> str:
+        """Shared tail of every geometry edit: retarget table rows, redraw, reselect, record one undo step."""
+        with self._history_suspended():
+            self._refresh_table_targets(id_map)
+            self._redraw_preview()
+            self.select_primitives(select_ids, additive=False)
+            summary = self._update_geometry_dependent_controls()
+        self._commit_history(label)
+        return summary
+
+    def _update_geometry_dependent_controls(self) -> str:
+        res = self.ingest_result
+        has_geom = res is not None and bool(res.lines or res.circles or res.arcs or res.splines)
+        self._btn_generate.setEnabled(has_geom and self._worker is None)
+        self._btn_select_holes.setEnabled(res is not None and bool(res.circles))
+        return self._update_summary_label()
+
+    def keyPressEvent(self, event) -> None:
+        # Esc first cancels an in-progress shape / leaves a draw tool instead of closing the dialog
+        if event.key() == Qt.Key.Key_Escape and self._view.handle_escape():
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def wait_for_idle(self, timeout_ms: int = 10000) -> bool:
         """Pump Qt events until any active background worker finishes (for tests and safe close)."""
@@ -717,6 +1216,7 @@ class SketchImportDialog(QDialog):
         def _on_ok(obj: object) -> None:
             assert isinstance(obj, IngestResult)
             self.ingest_result = obj
+            self._view.set_tool("select")
             self._populate_dimension_table()
             self._redraw_preview()
             self._fit_view()
@@ -725,6 +1225,7 @@ class SketchImportDialog(QDialog):
             self._btn_generate.setEnabled(has_geom)
             self._btn_select_holes.setEnabled(bool(obj.circles))
             self.select_primitives([])
+            self._reset_history()
             summary = self._update_summary_label()
             self._status_lbl.setText(f"Analysis complete — {summary}")
             self.analysis_finished.emit(True)
@@ -750,92 +1251,122 @@ class SketchImportDialog(QDialog):
         return ids
 
     def _populate_dimension_table(self) -> None:
-        self._suppress_table_signals = True
-        self._dim_table.setRowCount(0)
-        if self.ingest_result is None:
-            self._suppress_table_signals = False
-            return
+        with self._history_suspended():
+            self._suppress_table_signals = True
+            try:
+                self._dim_table.setRowCount(0)
+                if self.ingest_result is None:
+                    return
 
-        binding_by_cid = {b.callout_id: b for b in self.ingest_result.bindings}
-        prim_ids = self._available_primitive_ids()
+                binding_by_cid = {b.callout_id: b for b in self.ingest_result.bindings}
+                prim_ids = self._available_primitive_ids()
 
-        for c in self.ingest_result.callouts:
-            b = binding_by_cid.get(c.id)
-            self._append_table_row(
-                callout_id=c.id,
-                raw_text=c.raw_text,
-                value=c.value,
-                unit=c.unit.value,
-                kind=b.kind if b else "line_length",
-                target_id=b.target_primitive_id if b else (prim_ids[0] if prim_ids else ""),
-                needs_review=c.needs_review,
-                confidence=c.confidence,
-            )
-        self._suppress_table_signals = False
+                for c in self.ingest_result.callouts:
+                    b = binding_by_cid.get(c.id)
+                    self._append_table_row(
+                        callout_id=c.id,
+                        raw_text=c.raw_text,
+                        value=c.value,
+                        unit=c.unit.value,
+                        kind=b.kind if b else "line_length",
+                        target_id=b.target_primitive_id if b else (prim_ids[0] if prim_ids else ""),
+                        needs_review=c.needs_review,
+                        confidence=c.confidence,
+                    )
+            finally:
+                self._suppress_table_signals = False
+
+    @staticmethod
+    def _style_status_item(it_status: QTableWidgetItem, *, needs_review: bool, confidence: float) -> None:
+        it_status.setText(f"Review ({confidence * 100:.0f}%)" if needs_review else f"OK ({confidence * 100:.0f}%)")
+        it_status.setData(Qt.ItemDataRole.UserRole, bool(needs_review))
+        it_status.setData(Qt.ItemDataRole.UserRole + 1, float(confidence))
+        if needs_review:
+            it_status.setBackground(QColor("#664400"))
+            it_status.setForeground(QColor("#FFD54F"))
+        else:
+            it_status.setBackground(QColor(0, 0, 0, 0))
+            it_status.setForeground(QColor("#81C784"))
 
     def _append_table_row(
         self,
         *,
         callout_id: str,
         raw_text: str,
-        value: float,
+        value: float | str,
         unit: str,
         kind: str,
         target_id: str,
         needs_review: bool,
         confidence: float,
     ) -> None:
-        row = self._dim_table.rowCount()
-        self._dim_table.insertRow(row)
+        with self._history_suspended():
+            row = self._dim_table.rowCount()
+            self._dim_table.insertRow(row)
 
-        it_id = QTableWidgetItem(callout_id)
-        it_id.setFlags(it_id.flags() & ~Qt.ItemFlag.ItemIsEditable)
-        self._dim_table.setItem(row, 0, it_id)
+            it_id = QTableWidgetItem(callout_id)
+            it_id.setFlags(it_id.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            self._dim_table.setItem(row, 0, it_id)
 
-        it_raw = QTableWidgetItem(raw_text)
-        it_raw.setFlags(it_raw.flags() & ~Qt.ItemFlag.ItemIsEditable)
-        self._dim_table.setItem(row, 1, it_raw)
+            it_raw = QTableWidgetItem(raw_text)
+            it_raw.setFlags(it_raw.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            self._dim_table.setItem(row, 1, it_raw)
 
-        it_val = QTableWidgetItem(f"{value:.3f}")
-        self._dim_table.setItem(row, 2, it_val)
+            it_val = QTableWidgetItem(value if isinstance(value, str) else f"{value:.3f}")
+            self._dim_table.setItem(row, 2, it_val)
 
-        cmb_unit = QComboBox(self._dim_table)
-        cmb_unit.addItems([Unit.MM.value, Unit.INCH.value])
-        cmb_unit.setCurrentText(unit)
-        self._dim_table.setCellWidget(row, 3, cmb_unit)
+            cmb_unit = QComboBox(self._dim_table)
+            cmb_unit.addItems([Unit.MM.value, Unit.INCH.value])
+            cmb_unit.setCurrentText(unit)
+            self._dim_table.setCellWidget(row, 3, cmb_unit)
 
-        cmb_kind = QComboBox(self._dim_table)
-        cmb_kind.addItems(["horizontal_distance", "vertical_distance", "line_length", "diameter", "radius"])
-        cmb_kind.setCurrentText(kind)
-        self._dim_table.setCellWidget(row, 4, cmb_kind)
+            cmb_kind = QComboBox(self._dim_table)
+            cmb_kind.addItems(["horizontal_distance", "vertical_distance", "line_length", "diameter", "radius"])
+            cmb_kind.setCurrentText(kind)
+            self._dim_table.setCellWidget(row, 4, cmb_kind)
 
-        cmb_target = QComboBox(self._dim_table)
-        prim_ids = self._available_primitive_ids()
-        if prim_ids:
-            cmb_target.addItems(prim_ids)
-        if target_id and target_id in prim_ids:
-            cmb_target.setCurrentText(target_id)
-        self._dim_table.setCellWidget(row, 5, cmb_target)
+            cmb_target = QComboBox(self._dim_table)
+            prim_ids = self._available_primitive_ids()
+            if prim_ids:
+                cmb_target.addItems(prim_ids)
+            if target_id and target_id in prim_ids:
+                cmb_target.setCurrentText(target_id)
+            self._dim_table.setCellWidget(row, 5, cmb_target)
 
-        status_txt = f"Review ({confidence * 100:.0f}%)" if needs_review else f"OK ({confidence * 100:.0f}%)"
-        it_status = QTableWidgetItem(status_txt)
-        it_status.setFlags(it_status.flags() & ~Qt.ItemFlag.ItemIsEditable)
-        if needs_review:
-            it_status.setBackground(QColor("#664400"))
-            it_status.setForeground(QColor("#FFD54F"))
-        else:
-            it_status.setForeground(QColor("#81C784"))
-        self._dim_table.setItem(row, 6, it_status)
+            it_status = QTableWidgetItem()
+            it_status.setFlags(it_status.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            self._style_status_item(it_status, needs_review=needs_review, confidence=confidence)
+            self._dim_table.setItem(row, 6, it_status)
+
+            # User edits of unit / kind / target each record one undo step
+            for cmb in (cmb_unit, cmb_kind, cmb_target):
+                cmb.currentTextChanged.connect(self._on_dim_widget_changed)
+
+    def _on_dim_item_changed(self, item: QTableWidgetItem) -> None:
+        if item is not None and item.column() == 2:
+            self._commit_history("Edit Dimension Value")
+
+    def _on_dim_widget_changed(self, _text: str = "") -> None:
+        self._commit_history("Edit Dimension")
+
+    def _next_manual_callout_id(self) -> str:
+        """Smallest unused manual_N callout ID (row count alone can collide after removals / undo)."""
+        used = {
+            self._dim_table.item(r, 0).text() for r in range(self._dim_table.rowCount()) if self._dim_table.item(r, 0)
+        }
+        idx = 1
+        while f"manual_{idx}" in used:
+            idx += 1
+        return f"manual_{idx}"
 
     def _add_manual_dimension(self) -> None:
         prim_ids = self._available_primitive_ids()
         if not prim_ids:
             return
-        idx = self._dim_table.rowCount() + 1
         target = prim_ids[0]
         kind = "diameter" if target.startswith("circle_") else "line_length"
         self._append_table_row(
-            callout_id=f"manual_{idx}",
+            callout_id=self._next_manual_callout_id(),
             raw_text="Manual",
             value=10.0,
             unit=str(self._cmb_unit.currentData()),
@@ -844,11 +1375,13 @@ class SketchImportDialog(QDialog):
             needs_review=False,
             confidence=1.0,
         )
+        self._commit_history("Add Dimension")
 
     def _remove_selected_dimension(self) -> None:
         row = self._dim_table.currentRow()
         if row >= 0:
             self._dim_table.removeRow(row)
+            self._commit_history("Remove Dimension")
 
     def _describe_primitive(self, prim_id: str) -> tuple[str, str, float]:
         """Return (label_text, default_kind, measured_value_in_active_unit) for a primitive ID."""
@@ -1011,6 +1544,7 @@ class SketchImportDialog(QDialog):
         self._btn_clear_sel.setEnabled(has_sel)
         self._spin_sel_dim.setEnabled(has_sel)
         self._btn_assign_dim.setEnabled(has_sel)
+        self._update_edit_controls()
 
         if not has_sel or self._selected_primitive_id is None:
             self._selection_lbl.setText("Tip: Drag a box or click any primitive (Ctrl/Shift+Drag to add).")
@@ -1055,26 +1589,30 @@ class SketchImportDialog(QDialog):
             return
         self.select_primitives([prim_id], additive=additive)
 
-    def _refresh_table_targets_after_conversion(
-        self, removed_ids: set[str], remapped_single_target: str | None
-    ) -> None:
+    def _refresh_table_targets(self, id_map: dict[str, str | None]) -> None:
+        """Retarget dimension rows after a geometry edit and refresh every row's target choices.
+
+        ``id_map`` maps a replaced/removed primitive ID to its single replacement ID, or to None to drop
+        the rows that targeted it (deleted primitives, or one shape converted into several).
+        """
         prim_ids = self._available_primitive_ids()
-        for row in range(self._dim_table.rowCount() - 1, -1, -1):
-            cmb_target: QComboBox = self._dim_table.cellWidget(row, 5)  # type: ignore[assignment]
-            cur = cmb_target.currentText()
-            if cur in removed_ids:
-                if remapped_single_target is not None:
-                    cur = remapped_single_target
-                else:
-                    self._dim_table.removeRow(row)
-                    continue
-            cmb_target.blockSignals(True)
-            cmb_target.clear()
-            if prim_ids:
-                cmb_target.addItems(prim_ids)
-                if cur in prim_ids:
-                    cmb_target.setCurrentText(cur)
-            cmb_target.blockSignals(False)
+        with self._history_suspended():
+            for row in range(self._dim_table.rowCount() - 1, -1, -1):
+                cmb_target: QComboBox = self._dim_table.cellWidget(row, 5)  # type: ignore[assignment]
+                cur = cmb_target.currentText()
+                if cur in id_map:
+                    replacement = id_map[cur]
+                    if replacement is None:
+                        self._dim_table.removeRow(row)
+                        continue
+                    cur = replacement
+                cmb_target.blockSignals(True)
+                cmb_target.clear()
+                if prim_ids:
+                    cmb_target.addItems(prim_ids)
+                    if cur in prim_ids:
+                        cmb_target.setCurrentText(cur)
+                cmb_target.blockSignals(False)
 
     def convert_selection_to(
         self,
@@ -1084,14 +1622,18 @@ class SketchImportDialog(QDialog):
         width_mm: float | None = None,
         height_mm: float | None = None,
     ) -> list[str]:
-        """Deterministically convert currently selected primitives into clean CAD geometry."""
-        if self.ingest_result is None or not self._selected_primitive_ids:
+        """Deterministically convert currently selected primitives into clean CAD geometry.
+
+        Separate closed shapes (e.g. all holes) converted to Circle become one circle each; any other
+        selection is merged into a single shape. One undo step per conversion.
+        """
+        if self.ingest_result is None or not self._selected_primitive_ids or self._worker is not None:
             return []
-        removed_ids = set(self._selected_primitive_ids)
+        selected = list(self._selected_primitive_ids)
         try:
-            new_ids = convert_selected_primitives(
+            new_ids, id_map = convert_selection_grouped(
                 self.ingest_result,
-                self._selected_primitive_ids,
+                selected,
                 target_shape,
                 diameter_mm=diameter_mm,
                 width_mm=width_mm,
@@ -1101,21 +1643,10 @@ class SketchImportDialog(QDialog):
             QMessageBox.warning(self, "Shape Conversion Failed", str(exc))
             return []
 
-        remapped = new_ids[0] if len(new_ids) == 1 else None
-        self._refresh_table_targets_after_conversion(removed_ids, remapped)
-        self._redraw_preview()
-        self.select_primitives(new_ids, additive=False)
-
-        has_geom = bool(
-            self.ingest_result.lines
-            or self.ingest_result.circles
-            or self.ingest_result.arcs
-            or self.ingest_result.splines
+        summary = self._after_geometry_edit(f"Convert to {target_shape.title()}", select_ids=new_ids, id_map=id_map)
+        self._status_lbl.setText(
+            f"Converted {len(selected)} primitive(s) -> {target_shape.title()} ({', '.join(new_ids)}) | {summary}"
         )
-        self._btn_generate.setEnabled(has_geom)
-        self._btn_select_holes.setEnabled(bool(self.ingest_result.circles))
-        summary = self._update_summary_label()
-        self._status_lbl.setText(f"Converted {len(removed_ids)} primitive(s) -> {target_shape.title()} ({', '.join(new_ids)}) | {summary}")
         return new_ids
 
     def _on_table_selection_changed(self) -> None:
@@ -1138,6 +1669,7 @@ class SketchImportDialog(QDialog):
                 for b in self._shape_buttons:
                     b.setEnabled(True)
                 self._btn_clear_sel.setEnabled(True)
+                self._update_edit_controls()
                 try:
                     self._spin_sel_dim.setValue(float(self._dim_table.item(row, 2).text().strip()))
                 except Exception:
@@ -1150,40 +1682,39 @@ class SketchImportDialog(QDialog):
         val = float(self._spin_sel_dim.value())
         last_row = -1
 
-        for pid in targets:
-            existing_row = -1
-            for row in range(self._dim_table.rowCount()):
-                cmb_target: QComboBox = self._dim_table.cellWidget(row, 5)  # type: ignore[assignment]
-                if cmb_target.currentText() == pid:
-                    existing_row = row
-                    break
-            if existing_row >= 0:
-                val_item = self._dim_table.item(existing_row, 2)
-                if val_item is not None:
-                    val_item.setText(f"{val:.3f}")
-                st_item = self._dim_table.item(existing_row, 6)
-                if st_item is not None:
-                    st_item.setText("OK (100%)")
-                    st_item.setBackground(QColor(0, 0, 0, 0))
-                    st_item.setForeground(QColor("#81C784"))
-                last_row = existing_row
-            else:
-                _, default_kind, _ = self._describe_primitive(pid)
-                idx = self._dim_table.rowCount() + 1
-                self._append_table_row(
-                    callout_id=f"manual_{idx}",
-                    raw_text="Assigned",
-                    value=val,
-                    unit=str(self._cmb_unit.currentData()),
-                    kind=default_kind,
-                    target_id=pid,
-                    needs_review=False,
-                    confidence=1.0,
-                )
-                last_row = self._dim_table.rowCount() - 1
+        with self._history_suspended():
+            for pid in targets:
+                existing_row = -1
+                for row in range(self._dim_table.rowCount()):
+                    cmb_target: QComboBox = self._dim_table.cellWidget(row, 5)  # type: ignore[assignment]
+                    if cmb_target.currentText() == pid:
+                        existing_row = row
+                        break
+                if existing_row >= 0:
+                    val_item = self._dim_table.item(existing_row, 2)
+                    if val_item is not None:
+                        val_item.setText(f"{val:.3f}")
+                    st_item = self._dim_table.item(existing_row, 6)
+                    if st_item is not None:
+                        self._style_status_item(st_item, needs_review=False, confidence=1.0)
+                    last_row = existing_row
+                else:
+                    _, default_kind, _ = self._describe_primitive(pid)
+                    self._append_table_row(
+                        callout_id=self._next_manual_callout_id(),
+                        raw_text="Assigned",
+                        value=val,
+                        unit=str(self._cmb_unit.currentData()),
+                        kind=default_kind,
+                        target_id=pid,
+                        needs_review=False,
+                        confidence=1.0,
+                    )
+                    last_row = self._dim_table.rowCount() - 1
 
         if last_row >= 0:
             self._dim_table.selectRow(last_row)
+        self._commit_history("Assign Dimension")
 
     def _sync_table_into_result(self) -> None:
         if self.ingest_result is None:
@@ -1233,7 +1764,7 @@ class SketchImportDialog(QDialog):
         self.ingest_result.config = self.current_config()
 
     def _redraw_preview(self) -> None:
-        self._view.clear_rubber_band()
+        self._view.detach_overlay_items()
         self._selection_halo_items.clear()
         self._hover_halo_items.clear()
         self._primitive_scene_geom.clear()
@@ -1242,7 +1773,9 @@ class SketchImportDialog(QDialog):
         res = self.ingest_result
         if res is None:
             self._view.set_pick_targets([])
+            self._view.set_snap_endpoints([])
             return
+        self._view.set_snap_endpoints(collect_snap_endpoints_px(res))
 
         pick_targets: list[tuple[str, str, object]] = []
 
