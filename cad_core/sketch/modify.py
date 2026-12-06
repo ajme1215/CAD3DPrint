@@ -256,7 +256,11 @@ def _cuts(sketch: Sketch, eid: str) -> list[tuple[Point2, str]]:
 
 def _line_param(a: Point2, b: Point2, p: Point2) -> float:
     dx, dy = b[0] - a[0], b[1] - a[1]
-    return ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / (dx * dx + dy * dy)
+    den = dx * dx + dy * dy
+    if den <= 0.0:
+        # a ValueError is a clean refusal in the edit pipeline (a ZeroDivisionError escaped it)
+        raise ValueError("Zero-length line: nothing to trim or extend")
+    return ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / den
 
 
 def _arc_param(circ: _Circ, p: Point2) -> float:

@@ -581,6 +581,13 @@ class SketchToolState:
 
     def _dimension_click(self, session: SketchEditSession, raw: Point2, tol_mm: float, shift: bool) -> SketchAction | None:
         sk = session.sketch
+        # picks made before an edit / undo that removed them are forgotten (no stale ids in a request)
+        if self.pending_dim_point is not None and self.pending_dim_point not in sk.points:
+            self.pending_dim_point = None
+        if self.pending_dim_line is not None and self.pending_dim_line not in sk.entities:
+            self.pending_dim_line = None
+        if self.dim_followup is not None and self.dim_followup not in sk.entities:
+            self.dim_followup = None
         if self.pending_dim_line is not None:
             eid = session.nearest_entity(raw, tol_mm)
             if eid is None or eid == self.pending_dim_line or not isinstance(sk.entities.get(eid), SketchLine):

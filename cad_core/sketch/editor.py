@@ -89,6 +89,12 @@ Point2 = tuple[float, float]
 ORIGIN_POINT_ID = "origin"
 # Drawn shapes smaller than this (mm) are rejected as accidental double-clicks.
 MIN_SHAPE_SIZE_MM = 1e-3
+# Edit acceptance guards (hardening): the solver calls a result CONFLICTING above 1e-4 mm, but an edit is
+# only committed when the solve really converged -- a least-squares stop a few um short (e.g. a line being
+# driven toward zero length) otherwise got accepted and the next solve moved geometry again.
+ACCEPT_RESIDUAL_MM = 1e-6
+# Coordinates beyond this (or non-finite) mean the edit ran away (e.g. a near-parallel offset miter).
+MAX_COORD_MM = 1e6
 CONSTRAINT_KINDS = (
     "coincident", "horizontal", "vertical", "parallel", "perpendicular", "tangent", "equal", "concentric",
     "midpoint", "fix", "symmetric",
@@ -584,6 +590,41 @@ def remove_from_sketch(sketch: Sketch, entity_ids: Iterable[str] = (), constrain
 # ---------------------------------------------------------------------------
 
 
+def _curve_sizes(sketch: Sketch) -> dict[str, float]:
+    """Size (mm) of each line / circle / arc: line length, circle / arc radius."""
+    out: dict[str, float] = {}
+    pts = sketch.points
+    for eid, ent in sketch.entities.items():
+        try:
+            if isinstance(ent, SketchLine):
+                a, b = pts[ent.start_id], pts[ent.end_id]
+                out[eid] = math.hypot(b.x - a.x, b.y - a.y)
+            elif isinstance(ent, SketchCircle):
+                out[eid] = abs(float(ent.radius))
+            elif isinstance(ent, SketchArc):
+                c, s = pts[ent.center_id], pts[ent.start_id]
+                out[eid] = math.hypot(s.x - c.x, s.y - c.y)
+        except KeyError:
+            continue  # a dangling reference is reported elsewhere
+    return out
+
+
+def _invalid_result(sketch: Sketch, res: SolveResult, sizes_before: Mapping[str, float]) -> str:
+    """Why a solved edit must not be committed ("" when it is fine)."""
+    for p in sketch.points.values():
+        if not (math.isfinite(p.x) and math.isfinite(p.y)) or max(abs(p.x), abs(p.y)) > MAX_COORD_MM:
+            return "the geometry ran away (a point went off to infinity)"
+    if not math.isfinite(res.max_residual_mm) or res.max_residual_mm > ACCEPT_RESIDUAL_MM:
+        return f"the solver did not converge (residual {res.max_residual_mm:.3g} mm)"
+    for eid, size in _curve_sizes(sketch).items():
+        if not math.isfinite(size):
+            return "the geometry ran away (a size became infinite)"
+        was = sizes_before.get(eid)
+        if size < MIN_SHAPE_SIZE_MM and (was is None or was >= MIN_SHAPE_SIZE_MM):
+            return f"it would shrink {eid} to zero size"
+    return ""
+
+
 def segment_exit_direction(sketch: Sketch, entity_id: str, point_id: str) -> Point2 | None:
     """Unit direction in which a path leaving ``entity_id`` at its end ``point_id`` continues smoothly
     (lines: away from the other end; arcs: along the tangent, continuing the arc's travel). None when
@@ -922,6 +963,7 @@ class SketchEditSession:
     ) -> EditOutcome:
         before = self.snapshot()
         redundant_before = self._redundancy()
+        sizes_before = _curve_sizes(self.sketch)
         try:
             info = mutate()
         except (ValueError, KeyError) as exc:
@@ -946,6 +988,14 @@ class SketchEditSession:
                 solve=res,
                 conflict_ids=diag.constraint_ids,
             )
+
+        # A "solution" that is not really one is rolled back like a conflict: not converged, runaway or
+        # non-finite coordinates, or an existing curve shrunk to nothing (a zero-length line is both
+        # horizontal and vertical, so the solver can satisfy Vertical on a horizontal line that way).
+        bad = _invalid_result(self.sketch, res, sizes_before)
+        if bad:
+            self._restore(before)
+            return EditOutcome(False, f"{label} rolled back: {bad}.", solve=res)
 
         # Redundant automatic constraints are dropped (newest first) instead of rejecting the edit.
         while droppable and self._redundancy() > redundant_before:
