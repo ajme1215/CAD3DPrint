@@ -382,3 +382,105 @@ def test_package_import_is_lazy_and_app_module_has_a_main_guard():
     import ui_desktop
 
     assert ui_desktop.CadMainWindow is CadMainWindow and callable(ui_desktop.main)
+
+
+# ---------------------------------------------------------------------------
+# Group B: layout (8-10)
+# ---------------------------------------------------------------------------
+
+
+def test_app_starts_with_an_empty_part_and_samples_stay_in_the_file_menu():
+    create_application([])
+    win = CadMainWindow(init_vtk=False)
+    assert win.document.features == [] and win.document.name == "New Part"
+    assert not win.viewport.has_model
+    file_menu = next(a.menu() for a in win.menuBar().actions() if a.text() == "&File")
+    texts = [a.text() for a in file_menu.actions()]
+    assert "Load Sample: Mounting Bracket" in texts and any(t.startswith("Load Sample: Flanged Pulley") for t in texts)
+    win.close()
+
+
+def test_view_menu_lists_every_panel_and_reset_layout_restores_them():
+    win = _window(show=True)
+    acts = win.panel_actions
+    assert set(acts) == {"Feature History", "Inspector", "Sketch"}
+    view_menu = next(a.menu() for a in win.menuBar().actions() if a.text() == "&View")
+    texts = [a.text() for a in view_menu.actions()]
+    for t in ("Feature History", "Inspector", "Sketch", "Reset Layout", "Show Bodies While Sketching"):
+        assert t in texts
+    assert acts["Feature History"].isChecked() and acts["Inspector"].isChecked() and not acts["Sketch"].isChecked()
+    acts["Feature History"].trigger()
+    acts["Inspector"].trigger()
+    assert not win.history_dock.isVisible() and not win.inspector_dock.isVisible()
+    win.act_reset_layout.trigger()
+    QApplication.processEvents()
+    assert win.history_dock.isVisible() and win.inspector_dock.isVisible() and not win.sketch_dock.isVisible()
+    # sketching shows the Sketch panel; it can be closed and brought back from View
+    win._act_new_sketch["XY"].trigger()
+    QApplication.processEvents()
+    assert win.sketch_dock.isVisible() and acts["Sketch"].isChecked()
+    acts["Sketch"].trigger()
+    assert not win.sketch_dock.isVisible()
+    win.act_reset_layout.trigger()
+    QApplication.processEvents()
+    assert win.sketch_dock.isVisible()
+    win.cancel_sketch(confirm=False)
+    assert not win.sketch_dock.isVisible() and win.inspector_dock.isVisible()
+    win.close()
+
+
+def test_bodies_while_sketching_toggle_and_tree_hide_show():
+    win = _window(create_mounting_bracket_document())
+    vp = win.viewport
+    assert vp.model_drawn
+    win._act_new_sketch["XY"].trigger()
+    assert vp.model_drawn and vp._face_actor.GetProperty().GetOpacity() == pytest.approx(vp.sketch_body_opacity)
+    assert vp.sketch_body_opacity < 0.5  # dimmer than before (0.35)
+    win.act_show_bodies_sketching.setChecked(False)
+    assert not vp.model_drawn
+    win.act_show_bodies_sketching.setChecked(True)
+    assert vp.model_drawn
+    win.cancel_sketch(confirm=False)
+    assert vp._face_actor.GetProperty().GetOpacity() == 1.0 and vp.model_drawn
+    # Hide / Show from the tree (tick box and context menu)
+    names = win.displayed_body_names()
+    assert names
+    item = win.feature_tree.body_item(names[0])
+    assert item is not None and item.checkState(0) == Qt.CheckState.Checked
+    item.setCheckState(0, Qt.CheckState.Unchecked)
+    assert not vp.model_drawn and names[0] in win.hidden_bodies
+    item = win.feature_tree.body_item(names[0])
+    assert item.text(1) == "Hidden" and item.checkState(0) == Qt.CheckState.Unchecked
+    menu = win.feature_tree.context_menu_for(item)
+    assert [a.text() for a in menu.actions()] == ["Show Body"]
+    menu.actions()[0].trigger()
+    assert vp.model_drawn and not win.hidden_bodies
+    # a hidden body is not picked
+    win.set_body_visible(names[0], False)
+    vp._handle_pick(10, 10)
+    assert not vp._hl_face_actor.GetVisibility() and not vp._hl_edge_actor.GetVisibility()
+    # display mode still applies after showing again
+    win.set_body_visible(names[0], True)
+    win._cmb_display.setCurrentIndex(win._cmb_display.findData("wireframe"))
+    assert not vp._face_actor.GetVisibility() and vp._edge_actor.GetVisibility()
+    win.close()
+
+
+def test_finished_sketch_can_be_hidden_from_the_tree():
+    win = _window()
+    win._act_new_sketch["XY"].trigger()
+    win.set_sketch_tool("circle")
+    _click(win, 0.0, 0.0)
+    _click(win, 5.0, 0.0)
+    fid = win.finish_sketch()
+    assert win.viewport._ref_sketch_poly.GetNumberOfPoints() > 0
+    item = win.feature_tree.item_for_feature(fid)
+    menu = win.feature_tree.context_menu_for(item)
+    assert menu.actions()[0].text() == "Hide Sketch"
+    menu.actions()[0].trigger()
+    assert win.viewport._ref_sketch_poly.GetNumberOfPoints() == 0
+    item = win.feature_tree.item_for_feature(fid)
+    assert item.text(0).endswith("(hidden)")
+    win.feature_tree.context_menu_for(item).actions()[0].trigger()  # Show Sketch
+    assert win.viewport._ref_sketch_poly.GetNumberOfPoints() > 0
+    win.close()

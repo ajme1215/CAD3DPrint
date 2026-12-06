@@ -22,6 +22,7 @@ class FeatureTreeWidget(QWidget):
     """Displays origin planes, ordered parametric features, and sketch parameters."""
 
     PLANE_ROLE = Qt.ItemDataRole.UserRole + 1
+    BODY_ROLE = Qt.ItemDataRole.UserRole + 2
 
     feature_selected = Signal(str)  # feature_id
     feature_suppressed_toggled = Signal(str, bool)  # feature_id, suppressed
@@ -29,6 +30,8 @@ class FeatureTreeWidget(QWidget):
     rebuild_requested = Signal()
     feature_edit_requested = Signal(str)  # feature_id (double-click; the window opens sketches for editing)
     plane_sketch_requested = Signal(str)  # "XY" | "XZ" | "YZ" (double-click on an origin plane)
+    body_visibility_toggled = Signal(str, bool)  # body name, visible
+    sketch_visibility_toggled = Signal(str, bool)  # sketch feature id, visible
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -42,10 +45,28 @@ class FeatureTreeWidget(QWidget):
         self.tree.itemClicked.connect(self._on_item_clicked)
         self.tree.itemDoubleClicked.connect(self._on_item_double_clicked)
         self.tree.customContextMenuRequested.connect(self._on_context_menu)
+        self.tree.itemChanged.connect(self._on_item_changed)
         layout.addWidget(self.tree)
+        self._loading = False
+        self._hidden_sketches: set[str] = set()
 
-    def refresh(self, doc: PartDocument, build_result: BuildResult | None) -> None:
+    def refresh(
+        self,
+        doc: PartDocument,
+        build_result: BuildResult | None,
+        *,
+        hidden_bodies: set[str] | frozenset[str] = frozenset(),
+        hidden_sketches: set[str] | frozenset[str] = frozenset(),
+    ) -> None:
+        self._loading = True
+        try:
+            self._refresh(doc, build_result, set(hidden_bodies), set(hidden_sketches))
+        finally:
+            self._loading = False
+
+    def _refresh(self, doc: PartDocument, build_result: BuildResult | None, hidden_bodies: set[str], hidden_sketches: set[str]) -> None:
         selected_id = self.selected_feature_id()
+        self._hidden_sketches = set(hidden_sketches)
         self.tree.clear()
 
         root = QTreeWidgetItem(self.tree, [doc.name, f"[{doc.units.display_unit.value}]"])
@@ -57,6 +78,21 @@ class FeatureTreeWidget(QWidget):
             p_item.setData(0, self.PLANE_ROLE, p_name.split()[0])
             p_item.setToolTip(0, "Double-click to start a new sketch on this plane")
         planes_node.setExpanded(False)
+
+        # Bodies shown in the viewport: tick box (or right-click) = Show / Hide
+        bodies = self.displayed_bodies(build_result)
+        if bodies:
+            bodies_node = QTreeWidgetItem(root, ["Bodies", ""])
+            for name in bodies:
+                hidden = name in hidden_bodies
+                b_item = QTreeWidgetItem(bodies_node, [name, "Hidden" if hidden else "Shown"])
+                b_item.setData(0, self.BODY_ROLE, name)
+                b_item.setFlags(b_item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+                b_item.setCheckState(0, Qt.CheckState.Unchecked if hidden else Qt.CheckState.Checked)
+                b_item.setToolTip(0, "Tick to show, untick to hide this body (right-click: Hide / Show)")
+                if hidden:
+                    b_item.setForeground(0, QColor("#888888"))
+            bodies_node.setExpanded(True)
 
         status_map = {s.feature_id: s for s in build_result.feature_statuses} if build_result else {}
 
@@ -72,7 +108,8 @@ class FeatureTreeWidget(QWidget):
             else:
                 badge = "Error"
 
-            item = QTreeWidgetItem(root, [f"{prefix} {feat.name}", badge])
+            hidden_sk = isinstance(feat, SketchFeature) and feat.id in hidden_sketches
+            item = QTreeWidgetItem(root, [f"{prefix} {feat.name}" + (" (hidden)" if hidden_sk else ""), badge])
             item.setData(0, Qt.ItemDataRole.UserRole, feat.id)
 
             if feat.suppressed:
@@ -100,6 +137,33 @@ class FeatureTreeWidget(QWidget):
 
             if selected_id and feat.id == selected_id:
                 self.tree.setCurrentItem(item)
+
+    @staticmethod
+    def displayed_bodies(build_result: BuildResult | None) -> list[str]:
+        """Names of the bodies the viewport shows: the active body, or all bodies when they were fused."""
+        if build_result is None or build_result.shape is None:
+            return []
+        same = [n for n, shp in build_result.bodies.items() if shp.IsSame(build_result.shape)]
+        return same or list(build_result.bodies)
+
+    def body_item(self, name: str) -> QTreeWidgetItem | None:
+        root = self.tree.topLevelItem(0)
+        if root is None:
+            return None
+        for i in range(root.childCount()):
+            node = root.child(i)
+            for j in range(node.childCount()):
+                it = node.child(j)
+                if it.data(0, self.BODY_ROLE) == name:
+                    return it
+        return None
+
+    def _on_item_changed(self, item: QTreeWidgetItem, column: int) -> None:
+        if self._loading or column != 0:
+            return
+        name = item.data(0, self.BODY_ROLE)
+        if name:
+            self.body_visibility_toggled.emit(str(name), item.checkState(0) == Qt.CheckState.Checked)
 
     def _on_item_double_clicked(self, item: QTreeWidgetItem, column: int) -> None:
         plane = item.data(0, self.PLANE_ROLE)
@@ -137,13 +201,33 @@ class FeatureTreeWidget(QWidget):
         item = self.tree.itemAt(pos)
         if item is None:
             return
+        menu = self.context_menu_for(item)
+        if menu is not None:
+            menu.exec(self.tree.viewport().mapToGlobal(pos))
+
+    def context_menu_for(self, item: QTreeWidgetItem) -> QMenu | None:
+        """The right-click menu of a tree item (bodies: Hide / Show; features: suppress, delete, ...)."""
+        body = item.data(0, self.BODY_ROLE)
+        if body:
+            menu = QMenu(self)
+            shown = item.checkState(0) == Qt.CheckState.Checked
+            act = QAction("Hide Body" if shown else "Show Body", menu)
+            act.triggered.connect(lambda: self.body_visibility_toggled.emit(str(body), not shown))
+            menu.addAction(act)
+            return menu
         fid = item.data(0, Qt.ItemDataRole.UserRole)
         if not fid:
-            return
+            return None
         feature_id = str(fid)
         is_suppressed = item.text(1) == "Suppressed"
 
         menu = QMenu(self)
+        if item.text(0).startswith("[Sketch]"):
+            hidden = feature_id in self._hidden_sketches
+            act_vis = QAction("Show Sketch" if hidden else "Hide Sketch", menu)
+            act_vis.triggered.connect(lambda: self.sketch_visibility_toggled.emit(feature_id, hidden))
+            menu.addAction(act_vis)
+            menu.addSeparator()
         act_toggle = QAction("Unsuppress Feature" if is_suppressed else "Suppress Feature", self)
         act_toggle.triggered.connect(lambda: self.feature_suppressed_toggled.emit(feature_id, not is_suppressed))
         menu.addAction(act_toggle)
@@ -156,8 +240,7 @@ class FeatureTreeWidget(QWidget):
         act_rebuild = QAction("Rebuild All", self)
         act_rebuild.triggered.connect(self.rebuild_requested.emit)
         menu.addAction(act_rebuild)
-
-        menu.exec(self.tree.viewport().mapToGlobal(pos))
+        return menu
 
     @staticmethod
     def _feature_prefix(feat: Feature) -> str:

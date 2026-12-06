@@ -12,7 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import numpy as np
 import pytest
 
-from cad_core import PartDocument
+from cad_core import PartDocument, create_mounting_bracket_document
 from cad_core.modeling.features import ExtrudeFeature, OperationType, SketchFeature
 from cad_core.modeling.planes import SketchPlane
 from cad_core.sketch.constraints import DiameterConstraint, LineLengthConstraint
@@ -146,7 +146,7 @@ def test_new_sketch_on_xy_rectangle_circle_dimension_finish_and_json_round_trip(
 
 
 def test_document_undo_with_sketch_mode_switches_and_editing_existing_sketch():
-    win = _window()  # mounting bracket sample
+    win = _window(create_mounting_bracket_document())  # mounting bracket sample
     doc = win.document
     n_feats = len(doc.features)
     assert not win.doc_history.can_undo
@@ -221,7 +221,7 @@ def test_document_undo_with_sketch_mode_switches_and_editing_existing_sketch():
 
 
 def test_sketch_on_face_rejects_nonplanar_and_uses_outward_face_plane(tmp_path):
-    win = _window()
+    win = _window(create_mounting_bracket_document())
     shape = win._last_build.shape
     planar, curved = [], []
     from cad_core.modeling.operations import get_indexed_faces

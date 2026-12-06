@@ -23,7 +23,6 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPlainTextEdit,
-    QStackedWidget,
     QTextEdit,
     QToolBar,
     QWidget,
@@ -124,7 +123,8 @@ class CadMainWindow(QMainWindow):
         self.setWindowTitle("CAD3DPrint — Standalone Parametric CAD (Zero-AI)")
         self.resize(1380, 860)
 
-        self.document: PartDocument = create_mounting_bracket_document()
+        # Start with an empty part; the samples are in the File menu
+        self.document: PartDocument = PartDocument(name="New Part", units=DocumentUnits())
         self._last_build: BuildResult | None = None
         self._last_print_mesh: PrintMesh | None = None
         self._feature_seq = 100
@@ -137,9 +137,11 @@ class CadMainWindow(QMainWindow):
         # Left Dock: Feature History Tree
         self.feature_tree = FeatureTreeWidget(self)
         left_dock = QDockWidget("Feature History", self)
+        left_dock.setObjectName("dock_feature_history")
         left_dock.setWidget(self.feature_tree)
         left_dock.setMinimumWidth(265)
         self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, left_dock)
+        self.history_dock = left_dock
 
         self.feature_tree.feature_selected.connect(self._on_feature_selected)
         self.feature_tree.feature_suppressed_toggled.connect(self._on_feature_suppressed)
@@ -149,14 +151,23 @@ class CadMainWindow(QMainWindow):
         # Right Dock: Property & Dimension Inspector
         self.inspector = PropertyInspectorWidget(self)
         self.sketch_panel = SketchPanel(self)
-        self._right_stack = QStackedWidget(self)
-        self._right_stack.addWidget(self.inspector)
-        self._right_stack.addWidget(self.sketch_panel)
-        right_dock = QDockWidget("Property & Dimension Inspector", self)
-        right_dock.setWidget(self._right_stack)
-        self._right_dock = right_dock
-        right_dock.setMinimumWidth(315)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, right_dock)
+        self.inspector_dock = QDockWidget("Inspector", self)
+        self.inspector_dock.setObjectName("dock_inspector")
+        self.inspector_dock.setWidget(self.inspector)
+        self.inspector_dock.setMinimumWidth(315)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.inspector_dock)
+        # Sketch panel: its own dock, tabbed with the Inspector, raised while sketching
+        self.sketch_dock = QDockWidget("Sketch", self)
+        self.sketch_dock.setObjectName("dock_sketch")
+        self.sketch_dock.setWidget(self.sketch_panel)
+        self.sketch_dock.setMinimumWidth(315)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.sketch_dock)
+        self.tabifyDockWidget(self.inspector_dock, self.sketch_dock)
+        self.sketch_dock.hide()
+        self.inspector_dock.raise_()
+        # View state (not part of the document / undo): hidden bodies and hidden finished sketches
+        self.hidden_bodies: set[str] = set()
+        self.hidden_sketches: set[str] = set()
 
         self.inspector.feature_modified.connect(self._on_inspector_modified)
         self.inspector.add_fillet_on_edge_requested.connect(self._on_add_edge_fillet)
@@ -217,7 +228,11 @@ class CadMainWindow(QMainWindow):
         # Document-level undo/redo (feature tree edits; a finished sketch is one step)
         self.doc_history: UndoHistory[DocumentSnapshot] = UndoHistory()
 
+        self.feature_tree.body_visibility_toggled.connect(self.set_body_visible)
+        self.feature_tree.sketch_visibility_toggled.connect(self.set_sketch_visible)
+
         self._build_menus_and_toolbar()
+        self._default_layout = self.saveState()  # View > Reset Layout
         self.rebuild_document(reset_camera=True)
         self._reset_doc_history()
 
@@ -450,6 +465,25 @@ class CadMainWindow(QMainWindow):
             else:
                 act.triggered.connect(lambda _=False, p=preset: self.viewport.set_view_preset(p))
             view_menu.addAction(act)
+        view_menu.addSeparator()
+        self.act_show_bodies_sketching = QAction("Show Bodies While Sketching", self)
+        self.act_show_bodies_sketching.setCheckable(True)
+        self.act_show_bodies_sketching.setChecked(True)
+        self.act_show_bodies_sketching.setToolTip("Show the solid (dimmed) behind the sketch; off hides it while sketching")
+        self.act_show_bodies_sketching.toggled.connect(self.viewport.set_show_bodies_while_sketching)
+        view_menu.addAction(self.act_show_bodies_sketching)
+        view_menu.addSeparator()
+        panels = view_menu.addMenu("Panels")
+        self.panel_actions: dict[str, QAction] = {}
+        for key, dock in (("Feature History", self.history_dock), ("Inspector", self.inspector_dock), ("Sketch", self.sketch_dock)):
+            act = dock.toggleViewAction()
+            act.setText(key)
+            panels.addAction(act)
+            view_menu.addAction(act)
+            self.panel_actions[key] = act
+        self.act_reset_layout = QAction("Reset Layout", self)
+        self.act_reset_layout.triggered.connect(self.reset_layout)
+        view_menu.addAction(self.act_reset_layout)
 
         # Tools Menu
         tools_menu = menubar.addMenu("&Tools")
@@ -524,9 +558,50 @@ class CadMainWindow(QMainWindow):
         self._sketch_locked.extend([act_tb_import, act_tb_val, act_tb_3mf, act_tb_stl, act_tb_step])
         self._update_sketch_ui()
 
+    def reset_layout(self) -> None:
+        """View > Reset Layout: every dock back where it started (the Sketch panel only while sketching)."""
+        self.restoreState(self._default_layout)
+        for dock in (self.history_dock, self.inspector_dock):
+            dock.show()
+        if self.sketch_state == "editing":
+            self.sketch_dock.show()
+            self.sketch_dock.raise_()
+        else:
+            self.sketch_dock.hide()
+            self.inspector_dock.raise_()
+
+    def displayed_body_names(self) -> list[str]:
+        """Bodies shown in the viewport: the active body, or all of them when the rebuild fused them."""
+        return FeatureTreeWidget.displayed_bodies(self._last_build)
+
+    def set_body_visible(self, name: str, visible: bool) -> None:
+        """Feature tree Hide / Show on a body (view state only: not saved, not undoable)."""
+        if visible:
+            self.hidden_bodies.discard(name)
+        else:
+            self.hidden_bodies.add(name)
+        self._apply_body_visibility()
+        self.feature_tree.refresh(self.document, self._last_build, hidden_bodies=self.hidden_bodies, hidden_sketches=self.hidden_sketches)
+
+    def set_sketch_visible(self, feature_id: str, visible: bool) -> None:
+        """Feature tree Hide / Show on a finished sketch's reference wires."""
+        if visible:
+            self.hidden_sketches.discard(feature_id)
+        else:
+            self.hidden_sketches.add(feature_id)
+        self._update_reference_sketches()
+        self.feature_tree.refresh(self.document, self._last_build, hidden_bodies=self.hidden_bodies, hidden_sketches=self.hidden_sketches)
+
+    def _apply_body_visibility(self) -> None:
+        names = self.displayed_body_names()
+        visible = not names or any(n not in self.hidden_bodies for n in names)
+        self.viewport.set_model_visible(visible)
+
     def load_document(self, doc: PartDocument) -> None:
         if self.sketch_state != "idle":
             self._exit_sketch_mode()
+        self.hidden_bodies.clear()
+        self.hidden_sketches.clear()
         self.document = doc
         idx = self._cmb_units.findData(doc.units.display_unit.value)
         if idx >= 0:
@@ -547,7 +622,7 @@ class CadMainWindow(QMainWindow):
     def rebuild_document(self, reset_camera: bool = False) -> None:
         result = self.document.rebuild()
         self._last_build = result
-        self.feature_tree.refresh(self.document, result)
+        self.feature_tree.refresh(self.document, result, hidden_bodies=self.hidden_bodies, hidden_sketches=self.hidden_sketches)
 
         # Keep selected feature synced in inspector
         sel_fid = self.feature_tree.selected_feature_id()
@@ -561,6 +636,7 @@ class CadMainWindow(QMainWindow):
             disp_mesh, print_mesh = tessellate_shape(result.shape)
             self._last_print_mesh = print_mesh
             self.viewport.load_display_mesh(disp_mesh, reset_camera=reset_camera)
+            self._apply_body_visibility()
             m = result.metrics
             assert m is not None
             u = self.document.units
@@ -945,8 +1021,8 @@ class CadMainWindow(QMainWindow):
         center, half = self._sketch_view_extent(session)
         self.viewport.begin_sketch_view(session.plane, center, half)
         self.sketch_overlay.set_plane(session.plane, center, half, self.document.units.display_unit)
-        self._right_stack.setCurrentWidget(self.sketch_panel)
-        self._right_dock.setWindowTitle("Sketch")
+        self.sketch_dock.show()
+        self.sketch_dock.raise_()
         self._update_sketch_ui()
         self._update_reference_sketches()
         self.viewport.vtk_widget.setFocus(Qt.FocusReason.OtherFocusReason)  # keys go to the sketch at once
@@ -966,8 +1042,8 @@ class CadMainWindow(QMainWindow):
         if was_editing:
             self.viewport.end_sketch_view()
         self.viewport.render()
-        self._right_stack.setCurrentWidget(self.inspector)
-        self._right_dock.setWindowTitle("Property & Dimension Inspector")
+        self.sketch_dock.hide()
+        self.inspector_dock.raise_()
         self._update_sketch_ui()
 
     def finish_sketch(self) -> str | None:
@@ -1060,6 +1136,8 @@ class CadMainWindow(QMainWindow):
         polys: list[np.ndarray] = []
         for f in self.document.features:
             if not isinstance(f, SketchFeature) or f.suppressed or f.id in consumed or f.id == editing_id:
+                continue
+            if f.id in self.hidden_sketches:
                 continue
             for eid, ent in f.sketch.entities.items():
                 if ent.construction:

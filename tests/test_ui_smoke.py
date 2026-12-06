@@ -70,6 +70,8 @@ def test_ui_widgets_and_main_window_smoke():
 
     # Full MainWindow smoke test with init_vtk=False (no GL context required in headless CI)
     win = CadMainWindow(init_vtk=False)
+    assert win.document.features == [] and win._last_print_mesh is None  # the app starts with an empty part
+    win.load_document(create_mounting_bracket_document())  # File > Load Sample: Mounting Bracket
     assert win.document.name == "Mounting Bracket"
     assert win._last_print_mesh is not None
 

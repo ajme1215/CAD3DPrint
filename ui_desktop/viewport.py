@@ -229,6 +229,7 @@ class CadViewportWidget(QWidget):
         self._sketch_plane: SketchPlane | None = None
         self.sketch_body_opacity = 0.25  # bodies while sketching ("Show bodies while sketching")
         self.show_bodies_while_sketching = True
+        self.model_visible = True  # feature tree Hide / Show on the body
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -473,12 +474,25 @@ class CadViewportWidget(QWidget):
         self._apply_body_display()
         self._render()
 
+    def set_model_visible(self, visible: bool) -> None:
+        """Hide / Show the body (a hidden body is not drawn and cannot be picked)."""
+        self.model_visible = bool(visible)
+        if not visible:
+            self.clear_selection()
+        self._apply_body_display()
+        self._render()
+
+    @property
+    def model_drawn(self) -> bool:
+        """The body is loaded and its faces or edges are drawn right now."""
+        return self.has_model and bool(self._face_actor.GetVisibility() or self._edge_actor.GetVisibility())
+
     def _apply_body_display(self) -> None:
         """Model visibility for the current mode: display mode, sketch dimming / hiding."""
         sketching = self.sketch_input_enabled
         faces_on = self._display_mode in ("shaded_edges", "shaded")
         edges_on = self._display_mode in ("shaded_edges", "wireframe")
-        if sketching and not self.show_bodies_while_sketching:
+        if (sketching and not self.show_bodies_while_sketching) or not self.model_visible:
             faces_on = edges_on = False
         self._face_actor.SetVisibility(1 if faces_on else 0)
         self._edge_actor.SetVisibility(1 if edges_on else 0)
