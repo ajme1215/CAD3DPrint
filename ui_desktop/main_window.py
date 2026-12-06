@@ -955,6 +955,8 @@ class CadMainWindow(QMainWindow):
                 return False
             self.sketch_tools.clear_pending()
             self.sketch_selection.clear()
+            # like undo: a rolled-back edit's red highlight must not outlive the state it was reported on
+            self._sketch_conflict_ids = ()
             self._refresh_sketch_view(f"Redo {label}")
             return True
         if self.sketch_state != "idle":
