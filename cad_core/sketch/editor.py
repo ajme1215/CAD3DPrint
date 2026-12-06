@@ -609,12 +609,14 @@ def _curve_sizes(sketch: Sketch) -> dict[str, float]:
     return out
 
 
-def _invalid_result(sketch: Sketch, res: SolveResult, sizes_before: Mapping[str, float]) -> str:
+def _invalid_result(
+    sketch: Sketch, res: SolveResult, sizes_before: Mapping[str, float], residual_ok: float = ACCEPT_RESIDUAL_MM
+) -> str:
     """Why a solved edit must not be committed ("" when it is fine)."""
     for p in sketch.points.values():
         if not (math.isfinite(p.x) and math.isfinite(p.y)) or max(abs(p.x), abs(p.y)) > MAX_COORD_MM:
             return "the geometry ran away (a point went off to infinity)"
-    if not math.isfinite(res.max_residual_mm) or res.max_residual_mm > ACCEPT_RESIDUAL_MM:
+    if not math.isfinite(res.max_residual_mm) or res.max_residual_mm > residual_ok * (1.0 + 1e-6):
         return f"the solver did not converge (residual {res.max_residual_mm:.3g} mm)"
     for eid, size in _curve_sizes(sketch).items():
         if not math.isfinite(size):
@@ -964,11 +966,33 @@ class SketchEditSession:
         before = self.snapshot()
         redundant_before = self._redundancy()
         sizes_before = _curve_sizes(self.sketch)
+        # a sketch stored at a looser residual (older saves, imports: anything under the 1e-4 mm CONFLICTING
+        # threshold) stays editable: an edit is refused only when it makes the residual worse than that
+        prev = self.last_solve.max_residual_mm if self.last_solve is not None else 0.0
+        residual_ok = max(ACCEPT_RESIDUAL_MM, prev if math.isfinite(prev) else 0.0)
         try:
             info = mutate()
         except (ValueError, KeyError) as exc:
             self._restore(before)
             return EditOutcome(False, f"{label} failed: {exc}")
+        try:
+            return self._finish_edit(label, before, info, reject_redundant, redundant_before, sizes_before, residual_ok)
+        except (ValueError, KeyError) as exc:
+            # e.g. a constraint whose references do not fit it, caught only when its equations are compiled
+            self._restore(before)
+            return EditOutcome(False, f"{label} failed: {exc}")
+
+    def _finish_edit(
+        self,
+        label: str,
+        before: SketchSnapshot,
+        info: dict,
+        reject_redundant: bool,
+        redundant_before: int,
+        sizes_before: Mapping[str, float],
+        residual_ok: float,
+    ) -> EditOutcome:
+        """Solve the mutated sketch, then commit it or restore ``before`` (see ``_apply_edit``)."""
         entity_ids: tuple[str, ...] = tuple(info.get("entity_ids", ()))
         constraint_ids: list[str] = list(info.get("constraint_ids", ()))
         droppable: list[str] = list(info.get("droppable", ()))
@@ -992,7 +1016,7 @@ class SketchEditSession:
         # A "solution" that is not really one is rolled back like a conflict: not converged, runaway or
         # non-finite coordinates, or an existing curve shrunk to nothing (a zero-length line is both
         # horizontal and vertical, so the solver can satisfy Vertical on a horizontal line that way).
-        bad = _invalid_result(self.sketch, res, sizes_before)
+        bad = _invalid_result(self.sketch, res, sizes_before, residual_ok)
         if bad:
             self._restore(before)
             return EditOutcome(False, f"{label} rolled back: {bad}.", solve=res)
@@ -1222,11 +1246,14 @@ class SketchEditSession:
     def set_dimension_value(self, name_or_id: str, value_mm: float) -> EditOutcome:
         """Change a dimension's value: mm for lengths, degrees for angle dimensions."""
         def mutate() -> dict:
-            if not math.isfinite(value_mm) or value_mm <= 0.0:
-                raise ValueError("Dimension value must be positive")
+            if not math.isfinite(value_mm):
+                raise ValueError("Dimension value must be a number")
             target = next(
                 (c for c in self.sketch.constraints if c.id == name_or_id or getattr(c, "name", None) == name_or_id), None
             )
+            # an "angle to X" may be 0 or negative (as typed in the HUD); lengths and between-lines angles not
+            if not isinstance(target, DirectionAngleConstraint) and value_mm <= 0.0:
+                raise ValueError("Dimension value must be positive")
             if isinstance(target, (AngleConstraint, DirectionAngleConstraint)):
                 if isinstance(target, AngleConstraint) and value_mm >= 180.0:
                     raise ValueError("Angle must be between 0 and 180 degrees")
@@ -1395,7 +1422,15 @@ class SketchEditSession:
             ids = list(dict.fromkeys(ids))
             if not ids:
                 raise ValueError("Fix needs points or geometry")
-            return [FixedPointConstraint(cid("c_fix"), pid, sk.points[pid].x, sk.points[pid].y) for pid in ids]
+            fixed: list[SketchConstraint] = [
+                FixedPointConstraint(cid("c_fix"), pid, sk.points[pid].x, sk.points[pid].y) for pid in ids
+            ]
+            # a circle's size is its radius variable, not a point: lock it too (else Fix leaves it resizable)
+            for e in dict.fromkeys(ents):
+                ent = sk.entities[e]
+                if isinstance(ent, SketchCircle):
+                    fixed.append(FixedRadiusConstraint(cid("c_fix"), e, float(ent.radius)))
+            return fixed
         # symmetric
         if len(pts) == 2 and len(lines) == 1 and len(ents) == 1:
             return [SymmetricConstraint(cid("c_sym"), pts[0], pts[1], lines[0])]

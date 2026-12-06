@@ -459,3 +459,53 @@ def test_golden_img_5988_reads_with_a_hand_measured_outline(photo_results):
     fifty = next(c for c in callouts if c.value == 50.0)
     assert (by_c[fifty.id].target_primitive_id, by_c[fifty.id].kind) == ("right", "vertical_distance")
     assert any(b.target_primitive_id == "bottom" and b.kind == "horizontal_distance" for b in bindings)
+
+
+def test_review_dialog_keeps_check_value_through_generate():
+    """Code review: _sync_table_into_result rebuilt every callout without its red "Check value" flag, so an
+    untouched doubtful read drove the geometry when the model was generated from the dialog."""
+    from ui_desktop.app import create_application
+    from ui_desktop.sketch_import_dialog import SketchImportDialog
+
+    create_application([])
+    res = IngestResult(
+        lines=list(RECT),
+        callouts=[
+            DimensionCallout("w", "80mm", 80.0, Unit.MM, (30, 103, 20, 6), confidence=0.8),
+            DimensionCallout(
+                "h", "5 mm", 5.0, Unit.MM, (84, 72, 12, 6), confidence=0.9, needs_review=True, check_value=True,
+                suggested_value=50.0, candidates=(5.0, 50.0), note="Check value: read 5 mm.",
+            ),
+        ],
+        bindings=[
+            DimensionBinding("w", "bottom", "horizontal_distance", name="w"),
+            DimensionBinding("h", "right", "vertical_distance", name="h"),
+        ],
+        mm_per_px=1.0,
+        image_width_px=240,
+        image_height_px=100,
+    )
+    dlg = SketchImportDialog()
+    dlg.ingest_result = res
+    dlg._populate_dimension_table()
+    dlg._sync_table_into_result()
+    out = {c.id: c for c in dlg.ingest_result.callouts}
+    assert out["h"].check_value and out["h"].suggested_value == pytest.approx(50.0)
+    assert not out["w"].check_value
+    # once the user applies a value, the flag is gone and the value counts
+    tbl = dlg._dim_table
+    rows = {tbl.item(r, 0).text(): r for r in range(tbl.rowCount())}
+    assert dlg.use_suggested_value(rows["h"])
+    dlg._sync_table_into_result()
+    out = {c.id: c for c in dlg.ingest_result.callouts}
+    assert not out["h"].check_value and out["h"].value == pytest.approx(50.0)
+    dlg.close()
+
+
+def test_consolidate_reads_converts_the_value_when_it_borrows_a_unit():
+    """Code review: a unitless best read took another read's unit but kept its own number (25.4 -> 25.4 in)."""
+    from cad_core.units import Length
+
+    lb = consolidate_reads([("25.4", 0.9), ('1"', 0.5)], Unit.MM)
+    assert lb is not None and lb.value is not None
+    assert Length.from_value(lb.value, lb.unit).mm == pytest.approx(25.4)

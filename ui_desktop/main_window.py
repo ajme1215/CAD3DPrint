@@ -440,6 +440,7 @@ class CadMainWindow(QMainWindow):
 
         # Sketch toolbar (start a sketch) and Sketch Tools toolbar (visible while sketching)
         sk_tb = QToolBar("Sketch", self)
+        sk_tb.setObjectName("sketch_toolbar")  # saveState() needs an objectName per toolbar
         sk_tb.setMovable(False)
         for plane_name, act in self._act_new_sketch.items():
             tb_act = QAction(f"Sketch {plane_name}", self)
@@ -558,6 +559,7 @@ class CadMainWindow(QMainWindow):
 
         # Main Toolbar
         tb = QToolBar("CAD Toolbar", self)
+        tb.setObjectName("cad_toolbar")  # saveState() needs an objectName per toolbar
         tb.setMovable(False)
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, tb)
 

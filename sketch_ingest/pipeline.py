@@ -22,6 +22,7 @@ from cad_core.sketch.constraints import (
     VerticalConstraint,
     VerticalDistanceConstraint,
 )
+from cad_core.sketch.editor import entity_polyline
 from cad_core.sketch.entities import SketchCircle, SketchLine, SketchPoint
 from cad_core.sketch.solver import Sketch, SolveStatus
 from cad_core.units import Length
@@ -697,6 +698,12 @@ class SketchToCadBinder:
             c = sketch.points[e.center_id]
             dx = min(dx, c.x - float(e.radius))
             dy = min(dy, c.y - float(e.radius))
+        # an arc (or ellipse / spline) can bulge past its defining points: use its drawn outline
+        for eid, e in sketch.entities.items():
+            if isinstance(e, (SketchLine, SketchCircle)):
+                continue
+            for x, y in entity_polyline(sketch, eid):
+                dx, dy = min(dx, x), min(dy, y)
         for p in sketch.points.values():
             p.x -= dx
             p.y -= dy

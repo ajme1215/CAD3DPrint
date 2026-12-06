@@ -7,7 +7,7 @@ state, the code map, known issues and the roadmap.
 
 ## 0. Cold-start checklist
 1. Read `GEMINI.md` (hard rules) and this file.
-2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`313 passed`**.
+2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`8039 passed`** (~7.7k of them are the generated click matrix).
 3. **Next task:** Phase 3B — solids (§6 "NEXT"). Propose a
    design to the owner before building, and **never commit or push without the owner's approval.**
 
@@ -18,7 +18,7 @@ state, the code map, known issues and the roadmap.
   fix round (owner feedback items 1–12, groups A–D)** — hand-tested and **approved by the owner on 2026-12-06,
   pushed to `origin/main`**; then the **paper-sketch label reading** (`12986a9`, §5 item 6) — hand-tested and
   approved by the owner on 2026-12-06, pushed.
-- **Tests:** **`313 passed`** (286 after the fix round; the label-reading work added `test_label_reading` 27. 226 after 3A.5; the fix round added `test_handtest_fixes` 21, `test_sketch_commands`
+- **Tests:** **`8039 passed`** after the **hardening pass** (313 before it: + `test_sketch_click_matrix` ~7.7k generated cases, `test_sketch_random_actions`, `test_dimension_pick_pairs`, `test_crash_guard`, `test_review_fixes`). (286 after the fix round; the label-reading work added `test_label_reading` 27. 226 after 3A.5; the fix round added `test_handtest_fixes` 21, `test_sketch_commands`
   27, `test_ui_discoverability` 9, `test_import_drive_mode` 7, plus the ingest scoop-shim test). Usually ~15–21 s;
   during the fix round every full run took **4–5 min** (the slow process-launch state, §5 item 4).
 - **Git history:** `dc863d0` initial, `3ff9b63` Phase 1, `b0aea56` / `590cc26` Phase 2 checkpoints, `621799d` Phase 2
@@ -211,6 +211,34 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
   also 50 × 80, 200 × 30, 30 × 120) and in the dialog + window.
 - **Test changes:** the start document is now empty, so `test_ui_smoke` and two `test_ui_sketch_mode` tests load the
   mounting bracket explicitly; their assertions are unchanged.
+
+### Hardening pass before Phase 3B (not pushed; awaiting owner hand test)
+Goal: the sketcher never ends up broken or red from normal clicking. Commits `445f3ca` .. HEAD.
+- **Dimension tool pairs (hand-test bug):** circle then line went red (it dimensioned the line on its own).
+  Now, while the first pick's value is still open, a second curve turns the pick into a distance with circles /
+  arcs counting from their **center**: circle / arc + line (either order) = center-to-line, circle / arc +
+  circle / arc = center-to-center, point + circle / arc = point-to-center (`SketchToolState.dim_followup`,
+  ended by `end_dimension_pick()` when the value is committed / cancelled). A conflicting or redundant **new
+  dimension is refused cleanly**: sketch unchanged, nothing red, the reason in the status bar.
+- **Click matrix** (`tests/test_sketch_click_matrix.py`): every tool x pick combination (point, line, circle,
+  arc, glyph, empty), GUI-free and in an offscreen window; valid result or clean refusal, exact undo / redo.
+  Found: Redo kept a refused edit's red highlight (fixed).
+- **Random actions** (`tests/test_sketch_random_actions.py`): 10 seeds x 50 tool / click / undo / redo /
+  constraint / modify steps on 6 seeded sketches, reproducible. Found and fixed (guards in
+  `SketchEditSession._apply_edit`): an edit that shrinks an existing curve to zero size (Vertical on a horizontal
+  line), an unconverged solve (residual between 1e-6 and 1e-4 mm; the gate is relative to the sketch's residual
+  before the edit, so older / imported sketches stay editable), runaway coordinates (offset of a chain folding
+  back, ~1e16 mm), Trim on a zero-length line (ZeroDivisionError), a stale Dimension pick after Delete.
+- **Crash guard** (`ui_desktop/crash_guard.py`, installed in `app.main()` only): unhandled exceptions (Qt slots,
+  threads, QThread workers) -> `logs/cad3dprint.log` (rotating; `CAD3DPRINT_LOG_DIR` overrides) + a friendly
+  dialog with the traceback under Details (no re-entry, repeats rate-limited). Import worker / Open / Save /
+  Export errors now keep their traceback in the log.
+- **Code review (`/code-review high 583c6c4..HEAD`) fixes:** Fix on a circle also locks its radius; a red
+  "Check value" read stays flagged through the import dialog's Generate; a borrowed OCR unit converts the value
+  (25.4 + `1"` no longer gives 25.4 in); constraints that do not fit their references roll back instead of
+  raising from the solver; "angle to X" may be 0 / negative; conflict-core widening keeps implicit arc /
+  ellipse equations; drive-mode origin includes arc bulges; Tesseract batch has one deadline and never orphans
+  a process. The `Sketch` / `CAD Toolbar` toolbars got object names (Qt `saveState()` warning).
 
 ### Hand-test checklist (fix round; for the owner)
 Start: `.\.venv\Scripts\python.exe -m ui_desktop.app`.

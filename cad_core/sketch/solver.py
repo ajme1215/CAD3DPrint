@@ -898,6 +898,9 @@ class Sketch:
         fallback = diag
         if diag.kind == "conflict" and not still_conflicting(core):
             core = self._connected_constraint_ids(base, set(core))
+            # the widened set can reach arcs / ellipses the first diagnosis did not: keep their implicit
+            # equations in every trial (alone they are always satisfiable, so they never fake a conflict)
+            implicit |= {o for o in base.equations.row_owner if str(o).startswith(IMPLICIT_PREFIX)}
             fallback = ConstraintDiagnosis(diag.kind, tuple(core), diag.implicit_owners, diag.max_residual_mm)
             if time.perf_counter() > t_end or not still_conflicting(core):
                 return fallback

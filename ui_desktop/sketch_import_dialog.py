@@ -1879,6 +1879,12 @@ class SketchImportDialog(QDialog):
             kind = cmb_kind.currentText()
             target_id = cmb_target.currentText()
             old = old_by_id.get(cid)
+            # a red "Check value" read must not drive geometry (SketchToCadBinder skips it); the flag
+            # lives on the row's status item and is cleared there when the user types / applies a value
+            it_status = self._dim_table.item(row, 6)
+            check = bool(it_status.data(_ROLE_CHECK)) if it_status is not None else False
+            suggested = it_status.data(_ROLE_SUGGESTED) if it_status is not None and check else None
+            note = str(it_status.data(_ROLE_NOTE) or "") if it_status is not None and check else ""
 
             new_callouts.append(
                 DimensionCallout(
@@ -1892,6 +1898,10 @@ class SketchImportDialog(QDialog):
                     multiplicity=old.multiplicity if old else 1,
                     needs_review=False,
                     center_mm=old.center_mm if old else None,
+                    check_value=check,
+                    suggested_value=float(suggested) if suggested is not None else None,
+                    candidates=old.candidates if old else (),
+                    note=note,
                 )
             )
             if target_id:

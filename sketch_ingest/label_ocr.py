@@ -25,6 +25,7 @@ import os
 import re
 import subprocess
 import tempfile
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -607,20 +608,27 @@ class TesseractBatchRunner:
             Path(list_file).write_text("\n".join(paths) + "\n", encoding="utf-8")
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             procs = []
-            for name, args in configs:
-                proc = subprocess.Popen(
-                    self._cmd(list_file, args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags
-                )
-                procs.append((name, proc))
-            for name, proc in procs:
-                try:
-                    out, _ = proc.communicate(timeout=self.timeout_s)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.communicate()
-                    continue
-                pages = parse_tsv_pages(out.decode("utf-8", errors="replace"))
-                results[name] = [pages.get(i + 1, ("", 0.0)) for i in range(len(images))]
+            try:
+                for name, args in configs:
+                    proc = subprocess.Popen(
+                        self._cmd(list_file, args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags
+                    )
+                    procs.append((name, proc))
+                # the configs run in parallel, so they share one deadline (not timeout_s each, one after another)
+                deadline = time.monotonic() + self.timeout_s
+                for name, proc in procs:
+                    try:
+                        out, _ = proc.communicate(timeout=max(0.0, deadline - time.monotonic()))
+                    except subprocess.TimeoutExpired:
+                        continue  # killed in the finally below
+                    pages = parse_tsv_pages(out.decode("utf-8", errors="replace"))
+                    results[name] = [pages.get(i + 1, ("", 0.0)) for i in range(len(images))]
+            finally:
+                # never leave a tesseract.exe behind (a later launch failed, or the deadline passed)
+                for _, proc in procs:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.communicate()
         return results
 
 

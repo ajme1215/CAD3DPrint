@@ -459,10 +459,14 @@ def consolidate_reads(reads: list[tuple[str, float]], default_unit: Unit = Unit.
     prefix = parts.prefix or ("diameter" if dia_conf >= 0.3 else "")
     has_unit = parts.has_unit or any(g[3].has_unit for g in best_group)
     unit = parts.unit if parts.has_unit else next((g[3].unit for g in best_group if g[3].has_unit), parts.unit)
+    value = parts.value
+    if unit != parts.unit and value is not None:
+        # the unit is borrowed from another read of the same length: express the length in that unit
+        value = Length.from_mm(ranked[0]).to(unit)
     ambiguous = parts.fixes > 0 or parts.unit_misread or parts.suffix_dia or (prefix == "diameter" and not parts.prefix)
     candidates = [Length.from_mm(k).to(unit) for k in ranked]
     clear_unit = any(g[3].has_unit and not g[3].unit_misread for g in best_group)
-    return LabelReading((0, 0, 0, 0), 0.0, 0, text, conf, parts.value, unit, prefix, parts.multiplicity, has_unit,
+    return LabelReading((0, 0, 0, 0), 0.0, 0, text, conf, value, unit, prefix, parts.multiplicity, has_unit,
                         ambiguous, candidates, clear_unit)
 
 
