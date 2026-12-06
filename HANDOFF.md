@@ -8,6 +8,8 @@ state, the code map, known issues and the roadmap.
 ## 0. Cold-start checklist
 1. Read `GEMINI.md` (hard rules) and this file.
 2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`8039 passed`** (~7.7k of them are the generated click matrix).
+   The generated sets (`test_sketch_click_matrix`, `test_sketch_random_actions`) carry the `slow` marker:
+   `-m "not slow"` gives a quick check while iterating (352 tests, 7687 deselected), but the full `pytest -v` is what must pass before a commit.
 3. **Next task:** Phase 3B — solids (§6 "NEXT"). Propose a
    design to the owner before building, and **never commit or push without the owner's approval.**
 
@@ -313,7 +315,20 @@ Start: `.\.venv\Scripts\python.exe -m ui_desktop.app`.
   glyph check (two stacked loops = 8, thin bar = 1); placement drives binding; a sanity check marks reads that do
   not fit the drawn proportions (or that disagree with similar holes) as red **"Check value"** with a suggestion
   ("Use Suggested Value" in the review dialog; `SketchToCadBinder` ignores such reads). Results: §5 item 6.
-- **NEXT — Phase 3B — solids:** interactive 3D feature authoring from sketches / picked faces and edges: **Extrude Boss / Cut**, **Hole**, **Fillet**, **Chamfer**, **Boolean Combine / Cut**, **Mirror / Pattern** (Extrude from a finished sketch is the natural first step: sketches already rebuild into faces). Fix §5 item 8 (face sketches following their face). Also from 3A.5: **linked sketch patterns** (editable count /
+- **NEXT — Phase 3B — solids** (run as "team mode", CLAUDE.md). Scope in priority order (stop cleanly wherever
+  it gets to):
+  1. **Extrude:** blind / symmetric / through-all / up-to-face, add vs. cut, optional draft; live preview, a drag
+     arrow in the viewport for depth, and a typed value.
+  2. **Revolve** around a sketch line or axis; partial angles.
+  3. **Hole wizard** on a face: simple / counterbore / countersink, M3–M8 clearance and tap sizes, heat-set insert
+     presets.
+  4. **Fillet and chamfer** on picked edges, with live preview.
+  5. **Shell** (pick faces to remove), and **Mirror / Linear / Circular pattern** of features.
+  6. **Measure tool** (distance, angle, radius) and **reference planes** (offset, through 3 points).
+
+  Every feature: editable from the history tree (double-click), rebuilds downstream, a clear error when it fails,
+  undo works. Commit locally after each merged slice with the full `pytest -v` green; never push. Extrude from a
+  finished sketch is the natural first step (sketches already rebuild into faces). Fix §5 item 8 (face sketches following their face). Also from 3A.5: **linked sketch patterns** (editable count /
   spacing) and rolling the model back while editing an older sketch (§5 item 9).
 - **Backlog** (not scheduled):
   - **Local AI label assist** — optional, LOCAL only (e.g. PaddleOCR / TrOCR for handwritten labels), off by default;

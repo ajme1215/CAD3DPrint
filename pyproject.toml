@@ -33,3 +33,6 @@ include = ["cad_core*", "print_export*", "ui_desktop*", "sketch_ingest*", "scrip
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+markers = [
+    "slow: large generated test sets (click matrix, seeded random actions); still part of the full run, skip with -m \"not slow\" for a quick check",
+]

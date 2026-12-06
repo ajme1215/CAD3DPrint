@@ -35,3 +35,6 @@ screenshots/
 
 # Runtime logs (crash guard: logs/cad3dprint.log)
 logs/
+
+# Team-mode agent worktrees (CLAUDE.md "Team workflow")
+.claude/worktrees/

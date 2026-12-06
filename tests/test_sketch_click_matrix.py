@@ -64,6 +64,9 @@ from cad_core.sketch.tool_state import (
     SketchToolState,
 )
 
+# Generated test set: part of the full run; `-m "not slow"` skips it for a quick check.
+pytestmark = pytest.mark.slow
+
 TARGETS = ("endpoint", "center", "line", "edge", "circle", "arc", "glyph", "empty")
 # Window-level triples (slow) use points and lines only: what Symmetric takes
 WINDOW_TRIPLE_TARGETS = ("endpoint", "center", "line", "edge")

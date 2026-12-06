@@ -54,6 +54,9 @@ from cad_core.sketch.tool_state import (
     SketchToolState,
 )
 
+# Generated test set: part of the full run; `-m "not slow"` skips it for a quick check.
+pytestmark = pytest.mark.slow
+
 N_SEEDS = 10
 N_STEPS = 50  # 10 x 50 = 500 random actions
 TOL_MM = 1.0  # pick tolerance (mm) handed to the tool state, as the viewport does at a normal zoom
