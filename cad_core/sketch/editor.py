@@ -23,6 +23,13 @@ Constraint generation rules (``build_shape``):
   (the arc keeps it equidistant -> midpoint) and both diameters / the second side line are perpendicular
   to the first side line: 5 DOF (two centers and the radius), tangent by construction. Shift on the axis
   adds Horizontal / Vertical on the first side line.
+* Inference (Phase 3A.5, ``cad_core.sketch.inference``): a click's ``inferred`` constraints become
+  Midpoint / PointOnLine / PointOnCircle / Horizontal- or VerticalPoints on the new point, and Parallel /
+  Perpendicular / Tangent on the new line. Like automatic H/V they are *droppable*: when one turns out
+  redundant it is skipped instead of rejecting the shape.
+* Typed values (``add_shape(typed=...)``, from the HUD) become named driving dimensions on the shape's
+  roles (``BuiltShape.roles``): line length / angle to X, rectangle width / height, circle diameter, arc
+  radius, slot length / width, ... -- in the same undo step as the shape.
 """
 
 from __future__ import annotations
@@ -30,7 +37,7 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass, field
-from typing import Iterable, Sequence
+from typing import Iterable, Mapping, Sequence
 
 from cad_core.modeling.features import SketchFeature
 from cad_core.modeling.planes import SketchPlane
@@ -66,16 +73,17 @@ from cad_core.sketch.constraints import (
 )
 from cad_core.sketch.drag import GRAB_BODY, GRAB_POINT, GRAB_RIM, DragFrame, DragGrab, DragSolver
 from cad_core.sketch.entities import SketchArc, SketchCircle, SketchEllipse, SketchLine, SketchSpline
+from cad_core.sketch.inference import InferredConstraint
 from cad_core.sketch.solver import ConstraintDiagnosis, DofAnalysis, Sketch, SolveResult, SolveStatus
 from cad_core.undo import UndoHistory
-from cad_core.units import Length
+from cad_core.units import Angle, Length
 
 Point2 = tuple[float, float]
 
 ORIGIN_POINT_ID = "origin"
 # Drawn shapes smaller than this (mm) are rejected as accidental double-clicks.
 MIN_SHAPE_SIZE_MM = 1e-3
-DIMENSION_KINDS = ("line_length", "diameter", "radius", "distance")
+DIMENSION_KINDS = ("line_length", "diameter", "radius", "distance", "point_line_distance", "angle")
 
 
 # ---------------------------------------------------------------------------
@@ -90,6 +98,7 @@ class ClickInfo:
     pos: Point2
     snap_point_id: str | None = None  # existing sketch point it snapped onto (-> coincident)
     hv: str | None = None  # "h" / "v" when Shift forced it horizontal / vertical to the previous click
+    inferred: tuple[InferredConstraint, ...] = ()  # constraints from inference snaps (see build_shape)
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,7 +136,8 @@ class BuiltShape:
     point_ids: list[str]
     entity_ids: list[str]
     constraints: list[SketchConstraint]
-    auto_hv_ids: list[str]  # generated H/V constraints that may be dropped if redundant
+    auto_hv_ids: list[str]  # generated H/V (and inferred) constraints that may be dropped if redundant
+    roles: dict[str, str] = field(default_factory=dict)  # e.g. "line", "bottom", "circle" -> id (typed dims)
 
 
 # ---------------------------------------------------------------------------
@@ -228,6 +238,16 @@ def describe_constraint(c: SketchConstraint) -> str:
     return f"{title} ({refs})" if refs else title
 
 
+def dimension_value(c: SketchConstraint) -> tuple[float, str] | None:
+    """(driving value, "length" | "angle") of any dimensional constraint: mm for lengths, degrees for angles."""
+    mm = dimension_value_mm(c)
+    if mm is not None:
+        return mm, "length"
+    if isinstance(c, (AngleConstraint, DirectionAngleConstraint)):
+        return c.angle.degrees, "angle"
+    return None
+
+
 def _new_constraint_id(sketch: Sketch, prefix: str, taken: set[str]) -> str:
     existing = {c.id for c in sketch.constraints} | taken
     while True:
@@ -269,6 +289,34 @@ def build_shape(sketch: Sketch, kind: str, clicks: Sequence[ClickInfo]) -> Built
             constraints.append(VerticalConstraint(cid, line_id))
         auto_hv.append(cid)
 
+    def inferred(new_pid: str, click: ClickInfo, segment_id: str | None = None) -> None:
+        """Constraints from the click's inference snaps (point scope on new_pid, segment scope on segment_id)."""
+        for ic in click.inferred:
+            c: SketchConstraint | None = None
+            if ic.scope == "segment":
+                if segment_id is None or ic.ref not in sketch.entities:
+                    continue
+                if ic.kind == "parallel":
+                    c = ParallelConstraint(_new_constraint_id(sketch, "c_par", taken), segment_id, ic.ref)
+                elif ic.kind == "perpendicular":
+                    c = PerpendicularConstraint(_new_constraint_id(sketch, "c_perp", taken), segment_id, ic.ref)
+                elif ic.kind == "tangent":
+                    c = TangentConstraint(_new_constraint_id(sketch, "c_tan", taken), segment_id, ic.ref)
+            elif ic.kind == "midpoint" and isinstance(sketch.entities.get(ic.ref), SketchLine):
+                c = MidpointConstraint(_new_constraint_id(sketch, "c_mid", taken), new_pid, ic.ref)
+            elif ic.kind == "on_curve":
+                ent = sketch.entities.get(ic.ref)
+                if isinstance(ent, SketchLine):
+                    c = PointOnLineConstraint(_new_constraint_id(sketch, "c_pol", taken), new_pid, ic.ref)
+                elif isinstance(ent, (SketchCircle, SketchArc)):
+                    c = PointOnCircleConstraint(_new_constraint_id(sketch, "c_poc", taken), new_pid, ic.ref)
+            elif ic.kind in ("align_h", "align_v") and ic.ref in sketch.points:
+                cls = HorizontalPointsConstraint if ic.kind == "align_h" else VerticalPointsConstraint
+                c = cls(_new_constraint_id(sketch, "c_al", taken), new_pid, ic.ref)
+            if c is not None:
+                constraints.append(c)
+                auto_hv.append(c.id)
+
     if tool == "line":
         if draw_tools.dist(pts[0], pts[1]) < MIN_SHAPE_SIZE_MM:
             raise ValueError("Line is too short.")
@@ -277,6 +325,8 @@ def build_shape(sketch: Sketch, kind: str, clicks: Sequence[ClickInfo]) -> Built
         ln = sketch.add_line(p0, p1)
         coincide(p0.id, clicks[0])
         coincide(p1.id, clicks[1])
+        inferred(p0.id, clicks[0])
+        inferred(p1.id, clicks[1], ln.id)
         direction = clicks[1].hv
         if direction is None:
             if abs(pts[1][1] - pts[0][1]) <= 1e-9:
@@ -285,7 +335,7 @@ def build_shape(sketch: Sketch, kind: str, clicks: Sequence[ClickInfo]) -> Built
                 direction = "v"
         if direction:
             hv(ln.id, direction)
-        return BuiltShape([p0.id, p1.id], [ln.id], constraints, auto_hv)
+        return BuiltShape([p0.id, p1.id], [ln.id], constraints, auto_hv, {"line": ln.id})
 
     if tool == "rectangle":
         (ax, ay), (cx, cy) = pts
@@ -298,11 +348,14 @@ def build_shape(sketch: Sketch, kind: str, clicks: Sequence[ClickInfo]) -> Built
         lines = [sketch.add_line(a, b), sketch.add_line(b, c), sketch.add_line(c, d), sketch.add_line(d, a)]
         coincide(a.id, clicks[0])
         coincide(c.id, clicks[1])
+        inferred(a.id, clicks[0])
+        inferred(c.id, clicks[1])
         constraints.append(HorizontalConstraint(_new_constraint_id(sketch, "c_h", taken), lines[0].id))
         constraints.append(VerticalConstraint(_new_constraint_id(sketch, "c_v", taken), lines[1].id))
         constraints.append(HorizontalConstraint(_new_constraint_id(sketch, "c_h", taken), lines[2].id))
         constraints.append(VerticalConstraint(_new_constraint_id(sketch, "c_v", taken), lines[3].id))
-        return BuiltShape([a.id, b.id, c.id, d.id], [ln.id for ln in lines], constraints, auto_hv)
+        roles = {"bottom": lines[0].id, "right": lines[1].id, "width": lines[0].id, "height": lines[1].id}
+        return BuiltShape([a.id, b.id, c.id, d.id], [ln.id for ln in lines], constraints, auto_hv, roles)
 
     if tool == "circle":
         r = draw_tools.dist(pts[0], pts[1])
@@ -311,7 +364,8 @@ def build_shape(sketch: Sketch, kind: str, clicks: Sequence[ClickInfo]) -> Built
         ctr = sketch.add_point(*pts[0])
         circ = sketch.add_circle(ctr, r)
         coincide(ctr.id, clicks[0])
-        return BuiltShape([ctr.id], [circ.id], constraints, auto_hv)
+        inferred(ctr.id, clicks[0])
+        return BuiltShape([ctr.id], [circ.id], constraints, auto_hv, {"circle": circ.id, "diameter": circ.id})
 
     if tool == "arc":
         start, end, through = pts
@@ -328,7 +382,9 @@ def build_shape(sketch: Sketch, kind: str, clicks: Sequence[ClickInfo]) -> Built
         arc = sketch.add_arc(ctr, ps, pe, ccw=ccw)
         coincide(ps.id, clicks[0])
         coincide(pe.id, clicks[1])
-        return BuiltShape([ctr.id, ps.id, pe.id], [arc.id], constraints, auto_hv)
+        inferred(ps.id, clicks[0])
+        inferred(pe.id, clicks[1])
+        return BuiltShape([ctr.id, ps.id, pe.id], [arc.id], constraints, auto_hv, {"arc": arc.id, "radius": arc.id})
 
     # Slot: cap centers c1, c2 and a side point setting the half width
     c1_pt, c2_pt, side = pts
@@ -352,6 +408,8 @@ def build_shape(sketch: Sketch, kind: str, clicks: Sequence[ClickInfo]) -> Built
     e1 = sketch.add_line(q4, q1, construction=True)
     coincide(c1.id, clicks[0])
     coincide(c2.id, clicks[1])
+    inferred(c1.id, clicks[0])
+    inferred(c2.id, clicks[1])
     constraints.append(PointOnLineConstraint(_new_constraint_id(sketch, "c_pol", taken), c2.id, e2.id))
     constraints.append(PointOnLineConstraint(_new_constraint_id(sketch, "c_pol", taken), c1.id, e1.id))
     constraints.append(PerpendicularConstraint(_new_constraint_id(sketch, "c_perp", taken), l1.id, e2.id))
@@ -364,6 +422,7 @@ def build_shape(sketch: Sketch, kind: str, clicks: Sequence[ClickInfo]) -> Built
         [l1.id, a1.id, l2.id, a2.id, e2.id, e1.id],
         constraints,
         auto_hv,
+        {"c1": c1.id, "c2": c2.id, "cap": e2.id},
     )
 
 
@@ -472,6 +531,8 @@ class SketchEditSession:
         if ORIGIN_POINT_ID not in self.sketch.points:
             self.sketch.add_point(0.0, 0.0, fixed=True, point_id=ORIGIN_POINT_ID)
         self._dof: DofAnalysis | None = None
+        # Bumped on every change of the sketch geometry / topology (snap indexes are cached per revision)
+        self.revision = 0
         self.last_solve: SolveResult | None = None
         self._drag: DragSolver | None = None
         self._drag_before: SketchSnapshot | None = None
@@ -485,9 +546,14 @@ class SketchEditSession:
     def snapshot(self, label: str = "") -> SketchSnapshot:
         return SketchSnapshot(json.dumps(self.sketch.to_dict(), sort_keys=True), label)
 
+    def _touch(self) -> None:
+        """The sketch changed: drop the cached DOF analysis and bump the revision."""
+        self._dof = None
+        self.revision += 1
+
     def _restore(self, snap: SketchSnapshot) -> None:
         self.sketch = Sketch.from_dict(json.loads(snap.data))
-        self._dof = None
+        self._touch()
 
     @property
     def dirty(self) -> bool:
@@ -520,6 +586,10 @@ class SketchEditSession:
     def dimensions(self) -> list[SketchConstraint]:
         """Length-type dimensional constraints in creation order."""
         return [c for c in self.sketch.constraints if dimension_value_mm(c) is not None]
+
+    def all_dimensions(self) -> list[SketchConstraint]:
+        """Every dimensional constraint (lengths and angles) in creation order."""
+        return [c for c in self.sketch.constraints if dimension_value(c) is not None]
 
     def snap_points(self) -> list[tuple[str, Point2]]:
         """Snap targets in deterministic order: the origin, then entity endpoints and centers."""
@@ -595,8 +665,24 @@ class SketchEditSession:
         return (0.0, 0.0)
 
     def current_measure_mm(self, request: DimensionRequest) -> float:
-        """The geometry's current value for a dimension request (what the dimension starts at)."""
+        """The geometry's current value for a dimension request (what the dimension starts at): mm, or
+        degrees for an ``angle`` request (the unsigned 0..180 angle between the two lines)."""
         sk = self.sketch
+        if request.kind == "angle":
+            la, lb = sk.entities[request.refs[0]], sk.entities[request.refs[1]]
+            if not isinstance(la, SketchLine) or not isinstance(lb, SketchLine):
+                raise ValueError("Angle dimensions need two lines")
+            a1, a2 = sk.points[la.start_id], sk.points[la.end_id]
+            b1, b2 = sk.points[lb.start_id], sk.points[lb.end_id]
+            dax, day, dbx, dby = a2.x - a1.x, a2.y - a1.y, b2.x - b1.x, b2.y - b1.y
+            return math.degrees(math.atan2(abs(dax * dby - day * dbx), dax * dbx + day * dby))
+        if request.kind == "point_line_distance":
+            p = sk.points[request.refs[0]]
+            ln = sk.entities[request.refs[1]]
+            if not isinstance(ln, SketchLine):
+                raise ValueError("Point-to-line distances need a point and a line")
+            a, b = sk.points[ln.start_id], sk.points[ln.end_id]
+            return draw_tools.point_to_line_distance((p.x, p.y), (a.x, a.y), (b.x, b.y))
         if request.kind == "line_length":
             ln = sk.entities[request.refs[0]]
             assert isinstance(ln, SketchLine)
@@ -648,7 +734,7 @@ class SketchEditSession:
         droppable: list[str] = list(info.get("droppable", ()))
         dropped: list[str] = []
 
-        self._dof = None
+        self._touch()
         res = self.sketch.solve(max_nfev=self.max_nfev)
         if res.status == SolveStatus.CONFLICTING:
             # At the solver's best compromise, before rolling back; then shrunk to a minimal core (capped)
@@ -670,7 +756,7 @@ class SketchEditSession:
             dropped.append(cid)
             if cid in constraint_ids:
                 constraint_ids.remove(cid)
-            self._dof = None
+            self._touch()
         if reject_redundant and self._redundancy() > redundant_before:
             diag = self.sketch.diagnose(focus_ids=constraint_ids)
             diag = self.sketch.minimize_diagnosis(diag, focus_ids=constraint_ids)
@@ -748,7 +834,7 @@ class SketchEditSession:
             return None
         frame = self._drag.move(uv)
         if frame.moved:
-            self._dof = None
+            self._touch()
         return frame
 
     def end_drag(self) -> EditOutcome | None:
@@ -757,7 +843,7 @@ class SketchEditSession:
             return None
         self._drag = None
         before, self._drag_before = self._drag_before, None
-        self._dof = None
+        self._touch()
         if before is not None and self.snapshot() == before:
             return EditOutcome(True, "Drag: nothing moved.", solve=self.last_solve)
         res = self.sketch.solve(max_nfev=self.max_nfev)
@@ -777,18 +863,61 @@ class SketchEditSession:
 
     # -- edits -------------------------------------------------------------------
 
-    def add_shape(self, kind: str, clicks: Sequence[ClickInfo]) -> EditOutcome:
+    def add_shape(self, kind: str, clicks: Sequence[ClickInfo], typed: Mapping[str, float] | None = None) -> EditOutcome:
+        """Draw a shape from resolved clicks. ``typed`` (HUD values: lengths in mm, angles in degrees) become
+        named driving dimensions of the shape in the same undo step; the whole edit rolls back if they
+        cannot be satisfied."""
         def mutate() -> dict:
             built = build_shape(self.sketch, kind, clicks)
             for c in built.constraints:
                 self.sketch.add_constraint(c)
+            dims = self._typed_dimensions(built, typed or {})
             return {
                 "entity_ids": built.entity_ids,
-                "constraint_ids": [c.id for c in built.constraints],
+                "constraint_ids": [c.id for c in built.constraints] + dims,
                 "droppable": built.auto_hv_ids,
             }
 
-        return self._apply_edit(f"Draw {kind.title()}", mutate, reject_redundant=False)
+        return self._apply_edit(f"Draw {kind.replace('_', ' ').title()}", mutate, reject_redundant=False)
+
+    def _typed_dimensions(self, built: BuiltShape, typed: Mapping[str, float]) -> list[str]:
+        """Add one named dimension per typed value on the shape's role; returns the constraint ids."""
+        sk = self.sketch
+        roles = built.roles
+        out: list[str] = []
+
+        def add(c: SketchConstraint) -> None:
+            sk.add_constraint(c)
+            out.append(c.id)
+
+        def cid() -> str:
+            return _new_constraint_id(sk, "c_dim", set())
+
+        for key, value in typed.items():
+            if key == "sides":
+                continue  # a shape parameter, not a dimension
+            if key == "angle" and "line" in roles:
+                add(DirectionAngleConstraint(cid(), roles["line"], Angle.from_degrees(float(value)), name=self.next_dimension_name()))
+                continue
+            if not math.isfinite(value) or value <= 0.0:
+                raise ValueError(f"Typed {key} must be positive")
+            val = Length.from_mm(float(value))
+            name = self.next_dimension_name()
+            if key == "length" and "line" in roles:
+                add(LineLengthConstraint(cid(), roles["line"], val, name=name))
+            elif key in ("width", "height") and key in roles:
+                add(LineLengthConstraint(cid(), roles[key], val, name=name))
+            elif key == "diameter" and "diameter" in roles:
+                add(DiameterConstraint(cid(), roles["diameter"], val, name=name))
+            elif key == "radius" and "radius" in roles:
+                add(RadiusConstraint(cid(), roles["radius"], val, name=name))
+            elif key == "length" and "c1" in roles:
+                add(DistanceConstraint(cid(), roles["c1"], roles["c2"], val, name=name))
+            elif key == "width" and "cap" in roles:
+                add(LineLengthConstraint(cid(), roles["cap"], val, name=name))
+            elif key in ("major", "minor") and key in roles:
+                add(DistanceConstraint(cid(), roles["center"], roles[key], val, name=name))
+        return out
 
     def add_dimension(self, request: DimensionRequest, value_mm: float | None = None, *, name: str | None = None) -> EditOutcome:
         """Add a driving dimension. It starts at the current measure (no jump), then is set to ``value_mm``."""
@@ -806,11 +935,23 @@ class SketchEditSession:
             cid = _new_constraint_id(self.sketch, "c_dim", set())
             dim_name = name or self.next_dimension_name()
             val = Length.from_mm(target)
+            if request.kind == "angle":
+                if target >= 180.0:
+                    raise ValueError("Angle must be between 0 and 180 degrees")
+                c: SketchConstraint = AngleConstraint(cid, request.refs[0], request.refs[1], Angle.from_degrees(target), name=dim_name)
+                self.sketch.add_constraint(c)
+                return {"constraint_ids": [cid]}
+            if request.kind == "point_line_distance":
+                if request.refs[0] not in self.sketch.points or not isinstance(self.sketch.entities.get(request.refs[1]), SketchLine):
+                    raise ValueError("Point-to-line distances need a point and a line")
+                c = PointLineDistanceConstraint(cid, request.refs[0], request.refs[1], val, name=dim_name)
+                self.sketch.add_constraint(c)
+                return {"constraint_ids": [cid]}
             if request.kind == "line_length":
                 ent = self.sketch.entities[request.refs[0]]
                 if not isinstance(ent, SketchLine):
                     raise ValueError("Length dimensions need a line")
-                c: SketchConstraint = LineLengthConstraint(cid, ent.id, val, name=dim_name)
+                c = LineLengthConstraint(cid, ent.id, val, name=dim_name)
             elif request.kind == "diameter":
                 ent = self.sketch.entities[request.refs[0]]
                 if not isinstance(ent, (SketchCircle, SketchArc)):
@@ -831,10 +972,20 @@ class SketchEditSession:
         return self._apply_edit(label, mutate, reject_redundant=True)
 
     def set_dimension_value(self, name_or_id: str, value_mm: float) -> EditOutcome:
+        """Change a dimension's value: mm for lengths, degrees for angle dimensions."""
         def mutate() -> dict:
             if not math.isfinite(value_mm) or value_mm <= 0.0:
                 raise ValueError("Dimension value must be positive")
-            if not self.sketch.set_dimension(name_or_id, Length.from_mm(float(value_mm))):
+            target = next(
+                (c for c in self.sketch.constraints if c.id == name_or_id or getattr(c, "name", None) == name_or_id), None
+            )
+            if isinstance(target, (AngleConstraint, DirectionAngleConstraint)):
+                if isinstance(target, AngleConstraint) and value_mm >= 180.0:
+                    raise ValueError("Angle must be between 0 and 180 degrees")
+                value: Length | Angle = Angle.from_degrees(float(value_mm))
+            else:
+                value = Length.from_mm(float(value_mm))
+            if not self.sketch.set_dimension(name_or_id, value):
                 raise KeyError(f"No dimension {name_or_id!r}")
             return {}
 
