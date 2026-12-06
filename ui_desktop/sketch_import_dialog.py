@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import re
 import time
@@ -78,6 +79,8 @@ from sketch_ingest.editing import (
 
 _ACTIVE_THREADS: set[QThread] = set()
 
+_LOG = logging.getLogger("cad3dprint.sketch_import")
+
 PICK_TOLERANCE_PX: float = 14.0
 
 _DRAW_PROMPTS: dict[str, tuple[str, ...]] = {
@@ -116,8 +119,11 @@ class _WorkerThread(QThread):
         try:
             result = self._fn()
             self.finished_ok.emit(result)
-        except Exception as exc:
-            self.failed.emit(str(exc))
+        except BaseException as exc:
+            # The dialog shows only the message: keep the full traceback in logs/cad3dprint.log, and
+            # always emit `failed` (even for non-Exception errors) so the dialog never stays busy.
+            _LOG.error("Background sketch import task failed", exc_info=True)
+            self.failed.emit(str(exc) or type(exc).__name__)
 
 
 def _point_to_segment_dist(px: float, py: float, x0: float, y0: float, x1: float, y1: float) -> float:
@@ -1771,6 +1777,7 @@ class SketchImportDialog(QDialog):
                 height_mm=height_mm,
             )
         except Exception as exc:
+            _LOG.warning("Shape conversion to %s failed", target_shape, exc_info=True)
             QMessageBox.warning(self, "Shape Conversion Failed", str(exc))
             return []
 

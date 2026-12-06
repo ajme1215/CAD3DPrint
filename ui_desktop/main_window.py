@@ -85,6 +85,7 @@ from cad_core.undo import UndoHistory
 from cad_core.units import MM_PER_INCH, DocumentUnits, Length, Unit
 from print_export.exporters import export_3mf, export_step, export_stl
 from print_export.validator import validate_mesh
+from ui_desktop.crash_guard import log_handled_exception
 from ui_desktop.feature_tree import FeatureTreeWidget
 from ui_desktop.inspector import PropertyInspectorWidget
 from ui_desktop.sketch_import_dialog import SketchImportDialog
@@ -764,6 +765,7 @@ class CadMainWindow(QMainWindow):
                 einfo = inspect_edge(self._last_build.shape, sel.entity_id)
                 self.inspector.show_edge_info(einfo, self.document.units)
         except Exception as exc:
+            log_handled_exception("Selection inspection failed")
             self._status_label.setText(f"Selection error: {exc}")
 
     def _on_add_edge_fillet(self, edge_index: int, radius_mm: float) -> None:
@@ -847,6 +849,7 @@ class CadMainWindow(QMainWindow):
             doc = PartDocument.load_json(path)
             self.load_document(doc)
         except Exception as exc:
+            log_handled_exception(f"Open project failed: {path}")
             QMessageBox.critical(self, "Open Failed", str(exc))
 
     def _save_project(self) -> None:
@@ -860,6 +863,7 @@ class CadMainWindow(QMainWindow):
             saved = self.document.save_json(path)
             self._status_label.setText(f"Saved project to {saved}")
         except Exception as exc:
+            log_handled_exception(f"Save project failed: {path}")
             QMessageBox.critical(self, "Save Failed", str(exc))
 
     def _export_dialog(self, fmt: str) -> None:
@@ -889,6 +893,7 @@ class CadMainWindow(QMainWindow):
                 f"Exported {res.format.upper()} ({res.file_size_bytes:,} bytes) to:\n{res.path}",
             )
         except Exception as exc:
+            log_handled_exception(f"Export {fmt} failed")
             QMessageBox.critical(self, "Export Failed", str(exc))
 
     # ------------------------------------------------------------------
