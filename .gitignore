@@ -29,3 +29,6 @@ exports/*.stp
 
 # Local UI screenshots (review only, not committed)
 screenshots/
+
+# Local CAD project files (user work, not committed)
+*.cadproj.json

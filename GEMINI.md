@@ -1,9 +1,10 @@
 # CAD3DPrint — Standing Project Rules & Architecture
 
-## 1. Strict Zero-AI / Zero-ML Requirement
-- This project is a **100% deterministic engineering & CAD application**.
-- **NEVER** add AI, neural network, deep learning, machine learning, or external LLM packages anywhere in code or dependencies (e.g., no `torch`, `tensorflow`, `keras`, `onnx`, `openai`, `anthropic`, `transformers`, `langchain`, `llama`, `scikit-learn`/`sklearn`, `xgboost`, `lightgbm`, `jax`, `diffusers`).
-- Enforced automatically by `test_zero_ai_dependencies_installed` in `tests/test_ui_smoke.py`.
+## 1. No AI / ML in the Core Pipeline
+- **Rule:** No AI/ML in the core pipeline. A future optional LOCAL AI assist (e.g. PaddleOCR/TrOCR for handwritten labels) is allowed, off by default, with all reads still passing the sanity check. Never upload user photos online.
+- The core is a **100% deterministic engineering & CAD application**: **NEVER** add AI, neural network, deep learning, machine learning, or external LLM packages to the core code or its dependencies (e.g., no `torch`, `tensorflow`, `keras`, `onnx`, `openai`, `anthropic`, `transformers`, `langchain`, `llama`, `scikit-learn`/`sklearn`, `xgboost`, `lightgbm`, `jax`, `diffusers`).
+- Enforced automatically for the core install by `test_zero_ai_dependencies_installed` in `tests/test_ui_smoke.py`.
+- **Optional local AI assist (future):** allowed only as a separate, opt-in add-on that runs **locally** (e.g. PaddleOCR / TrOCR for handwritten labels), **off by default**; its reads go through the same parser and `sanity_check_callouts` as Tesseract reads. **Never upload user photos online** (no cloud OCR / AI services).
 
 ## 2. Environment & Deterministic Stack (Windows 11, Python 3.12)
 - **Python virtualenv:** `.\.venv\Scripts\python.exe`

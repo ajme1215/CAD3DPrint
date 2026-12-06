@@ -2,13 +2,13 @@
 
 A standalone, deterministic Windows parametric CAD app for 3D printing: Python 3.12, OpenCascade (OCP) B-Rep kernel,
 SciPy 2D constraint solver, PySide6 (Qt 6) + VTK desktop GUI, and an OpenCV + Tesseract paper-sketch importer.
-**Zero AI / ML anywhere.** Standing rules are in `GEMINI.md` (summarized in `CLAUDE.md`); this file is the current
+**No AI/ML in the core pipeline. A future optional LOCAL AI assist (e.g. PaddleOCR/TrOCR for handwritten labels) is allowed, off by default, with all reads still passing the sanity check. Never upload user photos online.** Standing rules are in `GEMINI.md` (summarized in `CLAUDE.md`); this file is the current
 state, the code map, known issues and the roadmap.
 
 ## 0. Cold-start checklist
 1. Read `GEMINI.md` (hard rules) and this file.
 2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`313 passed`**.
-3. **Next task:** the owner hand-tests the new label reading (§6 "NEXT"); **then** Phase 3B — solids. Propose a
+3. **Next task:** Phase 3B — solids (§6 "NEXT"). Propose a
    design to the owner before building, and **never commit or push without the owner's approval.**
 
 ## 1. Current Status
@@ -16,7 +16,8 @@ state, the code map, known issues and the roadmap.
 - **Phases done:** Phase 1 (core CAD engine, viewer, print export), Phase 2 (paper-sketch ingestion + review dialog),
   Phase 3A (interactive 2D sketching in the main window), **Phase 3A.5 (pro sketching UX)** and the **3A.5 hand-test
   fix round (owner feedback items 1–12, groups A–D)** — hand-tested and **approved by the owner on 2026-12-06,
-  pushed to `origin/main`**.
+  pushed to `origin/main`**; then the **paper-sketch label reading** (`12986a9`, §5 item 6) — hand-tested and
+  approved by the owner on 2026-12-06, pushed.
 - **Tests:** **`313 passed`** (286 after the fix round; the label-reading work added `test_label_reading` 27. 226 after 3A.5; the fix round added `test_handtest_fixes` 21, `test_sketch_commands`
   27, `test_ui_discoverability` 9, `test_import_drive_mode` 7, plus the ingest scoop-shim test). Usually ~15–21 s;
   during the fix round every full run took **4–5 min** (the slow process-launch state, §5 item 4).
@@ -277,16 +278,21 @@ Start: `.\.venv\Scripts\python.exe -m ui_desktop.app`.
 
 ## 6. Roadmap
 - **Phase 1, Phase 2, Phase 3A, Phase 3A.5 + hand-test fix round — Done** (hand-tested, approved, pushed).
-- **Done (local commit, not pushed) — paper-sketch label reading** (`sketch_ingest/label_ocr.py`,
+- **Done (hand-tested, approved, pushed) — paper-sketch label reading** (`sketch_ingest/label_ocr.py`,
   `ocr_dimensions.py`; Tesseract + OpenCV only). Per-label blobs with sketch lines removed, several orientations
   and preprocess variants per blob, whitelisted `--psm 7/8/6` reads batched into one Tesseract launch per config;
   parser splits number / unit / DIA / Ø / R and fixes letter→digit confusions only inside the number; an OpenCV
   glyph check (two stacked loops = 8, thin bar = 1); placement drives binding; a sanity check marks reads that do
   not fit the drawn proportions (or that disagree with similar holes) as red **"Check value"** with a suggestion
   ("Use Suggested Value" in the review dialog; `SketchToCadBinder` ignores such reads). Results: §5 item 6.
-- **NEXT — owner hand-test of the label reading** (import IMG_5991 / IMG_5992: red rows, Use Suggested Value, unbound
-  depth note with an empty target), then push on approval.
-- **THEN — Phase 3B — solids:** interactive 3D feature authoring from sketches / picked faces and edges: **Extrude Boss / Cut**, **Hole**, **Fillet**, **Chamfer**, **Boolean Combine / Cut**, **Mirror / Pattern** (Extrude from a finished sketch is the natural first step: sketches already rebuild into faces). Fix §5 item 8 (face sketches following their face). Also from 3A.5: **linked sketch patterns** (editable count /
+- **NEXT — Phase 3B — solids:** interactive 3D feature authoring from sketches / picked faces and edges: **Extrude Boss / Cut**, **Hole**, **Fillet**, **Chamfer**, **Boolean Combine / Cut**, **Mirror / Pattern** (Extrude from a finished sketch is the natural first step: sketches already rebuild into faces). Fix §5 item 8 (face sketches following their face). Also from 3A.5: **linked sketch patterns** (editable count /
   spacing) and rolling the model back while editing an older sketch (§5 item 9).
+- **Backlog** (not scheduled):
+  - **Local AI label assist** — optional, LOCAL only (e.g. PaddleOCR / TrOCR for handwritten labels), off by default;
+    every read still passes the parser and `sanity_check_callouts`; never upload user photos online (GEMINI.md §1).
+  - **IMG_5988 gapped-outline detection** — its outline has pen gaps and is not vectorized, so its labels have nothing
+    to bind to (§5 item 6).
+  - **Decide on removing `pytesseract` from `pyproject.toml`** — no longer imported (Tesseract runs as a batched
+    subprocess from `sketch_ingest/label_ocr.py`).
 - **Phase 3C — print tools:** 3D-printing–oriented tooling on top of `print_export/` (scope to be agreed with the owner).
 - **Phase 3D — polish:** overall UX / visual polish and robustness (scope to be agreed with the owner).
