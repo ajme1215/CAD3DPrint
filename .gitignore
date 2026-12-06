@@ -32,3 +32,6 @@ screenshots/
 
 # Local CAD project files (user work, not committed)
 *.cadproj.json
+
+# Runtime logs (crash guard: logs/cad3dprint.log)
+logs/

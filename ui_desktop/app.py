@@ -9,6 +9,7 @@ from PySide6.QtCore import QTimer
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QApplication
 
+from ui_desktop.crash_guard import install_crash_guard
 from ui_desktop.main_window import CadMainWindow
 
 _CAD_STYLESHEET = """
@@ -111,14 +112,22 @@ def create_application(argv: list[str] | None = None) -> QApplication:
 
 def main() -> int:
     app = create_application()
-    win = CadMainWindow(init_vtk=True)
+    # Unhandled exceptions -> logs/cad3dprint.log + a friendly dialog (installed here only, never at import)
+    guard = install_crash_guard(app)
+    try:
+        win = CadMainWindow(init_vtk=True)
+    except Exception:
+        guard.report_exception(*sys.exc_info(), source="startup", fatal=True)
+        return 1
     win.show()
     # Smoke-test hook: CAD3DPRINT_EXIT_AFTER_MS=<ms> closes the app after that delay
     exit_after = os.environ.get("CAD3DPRINT_EXIT_AFTER_MS", "").strip()
     if exit_after.isdigit():
         QTimer.singleShot(int(exit_after), win.close)
         QTimer.singleShot(int(exit_after) + 200, app.quit)
-    return app.exec()
+    code = app.exec()
+    guard.logger.info("CAD3DPrint exited with code %s", code)
+    return code
 
 
 if __name__ == "__main__":
