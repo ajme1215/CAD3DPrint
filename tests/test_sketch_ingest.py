@@ -724,3 +724,35 @@ def test_img_5992_small_drawing_on_large_page_still_keeps_border_and_holes(tmp_p
 
     _bind_80x50_and_10mm_holes(res)
     _assert_exact_80x50_plate_with_10mm_holes(res)
+
+
+def test_scoop_shim_resolves_to_real_tesseract_executable(tmp_path, monkeypatch):
+    """A scoop shim costs two process launches per OCR call; discovery calls the target directly (HANDOFF 5.4)."""
+    from sketch_ingest import ocr_dimensions as ocr
+
+    shims = tmp_path / "scoop" / "shims"
+    app = tmp_path / "scoop" / "apps" / "tesseract" / "current"
+    shims.mkdir(parents=True)
+    app.mkdir(parents=True)
+    shim_exe = shims / "tesseract.exe"
+    real_exe = app / "tesseract.exe"
+    shim_exe.write_bytes(b"shim")
+    real_exe.write_bytes(b"real")
+    (shims / "tesseract.shim").write_text(f'path = "{real_exe}"\nargs = \n', encoding="utf-8")
+
+    assert ocr.resolve_scoop_shim(str(shim_exe)) == str(real_exe)
+    # Not a shim / shim without a path line / shim pointing to a missing target: unchanged
+    assert ocr.resolve_scoop_shim(str(real_exe)) == str(real_exe)
+    other = tmp_path / "other.exe"
+    other.write_bytes(b"x")
+    (tmp_path / "other.shim").write_text("args = --foo\n", encoding="utf-8")
+    assert ocr.resolve_scoop_shim(str(other)) == str(other)
+    (shims / "tesseract.shim").write_text(f'path = "{app / "missing.exe"}"\n', encoding="utf-8")
+    assert ocr.resolve_scoop_shim(str(shim_exe)) == str(shim_exe)
+
+    # Discovery via PATH resolves the shim; an explicit command is honoured as given
+    (shims / "tesseract.shim").write_text(f"path = {real_exe}\n", encoding="utf-8")
+    monkeypatch.delenv("TESSERACT_CMD", raising=False)
+    monkeypatch.setattr(ocr.shutil, "which", lambda name: str(shim_exe) if name == "tesseract" else None)
+    assert ocr.find_tesseract_executable() == str(real_exe)
+    assert ocr.find_tesseract_executable(str(shim_exe)) == str(shim_exe)

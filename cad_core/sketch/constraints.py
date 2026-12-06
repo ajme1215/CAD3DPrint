@@ -259,6 +259,136 @@ class AngleConstraint:
         }
 
 
+@dataclass(slots=True)
+class MidpointConstraint:
+    """The point lies at the midpoint of the line (2 equations)."""
+
+    id: str
+    point_id: str
+    line_id: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"type": "midpoint", "id": self.id, "point_id": self.point_id, "line_id": self.line_id}
+
+
+@dataclass(slots=True)
+class SymmetricConstraint:
+    """Points a and b are mirror images about the (infinite) line (2 equations)."""
+
+    id: str
+    point_a_id: str
+    point_b_id: str
+    line_id: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "type": "symmetric",
+            "id": self.id,
+            "point_a_id": self.point_a_id,
+            "point_b_id": self.point_b_id,
+            "line_id": self.line_id,
+        }
+
+
+@dataclass(slots=True)
+class HorizontalPointsConstraint:
+    """Two points share the same y (horizontally aligned)."""
+
+    id: str
+    point_a_id: str
+    point_b_id: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"type": "horizontal_points", "id": self.id, "point_a_id": self.point_a_id, "point_b_id": self.point_b_id}
+
+
+@dataclass(slots=True)
+class VerticalPointsConstraint:
+    """Two points share the same x (vertically aligned)."""
+
+    id: str
+    point_a_id: str
+    point_b_id: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"type": "vertical_points", "id": self.id, "point_a_id": self.point_a_id, "point_b_id": self.point_b_id}
+
+
+@dataclass(slots=True)
+class FixedRadiusConstraint:
+    """Locks a circle's radius (used by Fix on a circle, together with a FixedPoint on its center)."""
+
+    id: str
+    entity_id: str
+    radius: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"type": "fixed_radius", "id": self.id, "entity_id": self.entity_id, "radius": self.radius}
+
+
+@dataclass(slots=True)
+class DirectionAngleConstraint:
+    """Undirected angle of a line against the sketch +X axis, in degrees (a line at 30 deg also satisfies 210)."""
+
+    id: str
+    line_id: str
+    angle: Angle
+    name: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "type": "direction_angle",
+            "id": self.id,
+            "line_id": self.line_id,
+            "angle": self.angle.to_dict(),
+            "name": self.name,
+        }
+
+
+@dataclass(slots=True)
+class PointLineDistanceConstraint:
+    """Perpendicular distance from a point to the (infinite) line through a line entity."""
+
+    id: str
+    point_id: str
+    line_id: str
+    distance: Length
+    name: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "type": "point_line_distance",
+            "id": self.id,
+            "point_id": self.point_id,
+            "line_id": self.line_id,
+            "distance": self.distance.to_dict(),
+            "name": self.name,
+        }
+
+
+@dataclass(slots=True)
+class OffsetConstraint:
+    """One linked offset distance for a whole chain: each (source, offset) entity pair is ``distance`` apart.
+
+    Line pairs: the offset line's start point is ``distance`` from the source line (pair it with a
+    ParallelConstraint). Circle / arc pairs: their radii differ by ``distance`` (pair with Concentric).
+    """
+
+    id: str
+    pairs: list[tuple[str, str]]
+    distance: Length
+    name: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "type": "offset",
+            "id": self.id,
+            "pairs": [list(p) for p in self.pairs],
+            "distance": self.distance.to_dict(),
+            "name": self.name,
+        }
+
+
 SketchConstraint = (
     CoincidentConstraint
     | FixedPointConstraint
@@ -278,6 +408,14 @@ SketchConstraint = (
     | RadiusConstraint
     | DiameterConstraint
     | AngleConstraint
+    | MidpointConstraint
+    | SymmetricConstraint
+    | HorizontalPointsConstraint
+    | VerticalPointsConstraint
+    | FixedRadiusConstraint
+    | DirectionAngleConstraint
+    | PointLineDistanceConstraint
+    | OffsetConstraint
 )
 
 DimensionalConstraint = (
@@ -288,6 +426,23 @@ DimensionalConstraint = (
     | RadiusConstraint
     | DiameterConstraint
     | AngleConstraint
+    | DirectionAngleConstraint
+    | PointLineDistanceConstraint
+    | OffsetConstraint
+)
+
+# Concrete classes of DimensionalConstraint (for isinstance checks).
+DIMENSIONAL_TYPES: tuple[type, ...] = (
+    DistanceConstraint,
+    LineLengthConstraint,
+    HorizontalDistanceConstraint,
+    VerticalDistanceConstraint,
+    RadiusConstraint,
+    DiameterConstraint,
+    AngleConstraint,
+    DirectionAngleConstraint,
+    PointLineDistanceConstraint,
+    OffsetConstraint,
 )
 
 
@@ -368,6 +523,37 @@ def constraint_from_dict(data: dict[str, Any]) -> SketchConstraint:
             line_a_id=data["line_a_id"],
             line_b_id=data["line_b_id"],
             angle=Angle.from_dict(data["angle"]),
+            name=data.get("name"),
+        )
+    if ctype == "midpoint":
+        return MidpointConstraint(id=data["id"], point_id=data["point_id"], line_id=data["line_id"])
+    if ctype == "symmetric":
+        return SymmetricConstraint(
+            id=data["id"], point_a_id=data["point_a_id"], point_b_id=data["point_b_id"], line_id=data["line_id"]
+        )
+    if ctype == "horizontal_points":
+        return HorizontalPointsConstraint(id=data["id"], point_a_id=data["point_a_id"], point_b_id=data["point_b_id"])
+    if ctype == "vertical_points":
+        return VerticalPointsConstraint(id=data["id"], point_a_id=data["point_a_id"], point_b_id=data["point_b_id"])
+    if ctype == "fixed_radius":
+        return FixedRadiusConstraint(id=data["id"], entity_id=data["entity_id"], radius=float(data["radius"]))
+    if ctype == "direction_angle":
+        return DirectionAngleConstraint(
+            id=data["id"], line_id=data["line_id"], angle=Angle.from_dict(data["angle"]), name=data.get("name")
+        )
+    if ctype == "point_line_distance":
+        return PointLineDistanceConstraint(
+            id=data["id"],
+            point_id=data["point_id"],
+            line_id=data["line_id"],
+            distance=Length.from_dict(data["distance"]),
+            name=data.get("name"),
+        )
+    if ctype == "offset":
+        return OffsetConstraint(
+            id=data["id"],
+            pairs=[(str(a), str(b)) for a, b in data["pairs"]],
+            distance=Length.from_dict(data["distance"]),
             name=data.get("name"),
         )
     raise ValueError(f"Unknown constraint type: {ctype!r}")

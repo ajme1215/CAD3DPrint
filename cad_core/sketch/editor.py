@@ -40,24 +40,33 @@ from cad_core.sketch.constraints import (
     CoincidentConstraint,
     ConcentricConstraint,
     DiameterConstraint,
+    DirectionAngleConstraint,
     DistanceConstraint,
     EqualConstraint,
     FixedPointConstraint,
+    FixedRadiusConstraint,
     HorizontalConstraint,
     HorizontalDistanceConstraint,
+    HorizontalPointsConstraint,
     LineLengthConstraint,
+    MidpointConstraint,
+    OffsetConstraint,
     ParallelConstraint,
     PerpendicularConstraint,
+    PointLineDistanceConstraint,
     PointOnCircleConstraint,
     PointOnLineConstraint,
     RadiusConstraint,
     SketchConstraint,
+    SymmetricConstraint,
     TangentConstraint,
     VerticalConstraint,
     VerticalDistanceConstraint,
+    VerticalPointsConstraint,
 )
-from cad_core.sketch.entities import SketchArc, SketchCircle, SketchLine, SketchSpline
-from cad_core.sketch.solver import DofAnalysis, Sketch, SolveResult, SolveStatus
+from cad_core.sketch.drag import GRAB_BODY, GRAB_POINT, GRAB_RIM, DragFrame, DragGrab, DragSolver
+from cad_core.sketch.entities import SketchArc, SketchCircle, SketchEllipse, SketchLine, SketchSpline
+from cad_core.sketch.solver import ConstraintDiagnosis, DofAnalysis, Sketch, SolveResult, SolveStatus
 from cad_core.undo import UndoHistory
 from cad_core.units import Length
 
@@ -99,6 +108,8 @@ class EditOutcome:
     constraint_ids: tuple[str, ...] = ()
     dropped_constraint_ids: tuple[str, ...] = ()
     solve: SolveResult | None = None
+    # Constraints the solver blamed for a rolled-back edit (``Sketch.diagnose``), in sketch order
+    conflict_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -142,14 +153,27 @@ def constraint_references(c: SketchConstraint) -> tuple[set[str], set[str]]:
         return {c.point_id}, {c.circle_or_arc_id}
     if isinstance(c, (DistanceConstraint, HorizontalDistanceConstraint, VerticalDistanceConstraint)):
         return {c.point_a_id, c.point_b_id}, set()
-    if isinstance(c, (RadiusConstraint, DiameterConstraint)):
+    if isinstance(c, (RadiusConstraint, DiameterConstraint, FixedRadiusConstraint)):
         return set(), {c.entity_id}
+    if isinstance(c, (HorizontalPointsConstraint, VerticalPointsConstraint)):
+        return {c.point_a_id, c.point_b_id}, set()
+    if isinstance(c, (MidpointConstraint, PointLineDistanceConstraint)):
+        return {c.point_id}, {c.line_id}
+    if isinstance(c, SymmetricConstraint):
+        return {c.point_a_id, c.point_b_id}, {c.line_id}
+    if isinstance(c, DirectionAngleConstraint):
+        return set(), {c.line_id}
+    if isinstance(c, OffsetConstraint):
+        return set(), {eid for pair in c.pairs for eid in pair}
     return set(), set()
 
 
 def dimension_value_mm(c: SketchConstraint) -> float | None:
     """Driving value of a length-type dimensional constraint in mm (None for non-length constraints)."""
-    if isinstance(c, (DistanceConstraint, HorizontalDistanceConstraint, VerticalDistanceConstraint)):
+    if isinstance(
+        c,
+        (DistanceConstraint, HorizontalDistanceConstraint, VerticalDistanceConstraint, PointLineDistanceConstraint, OffsetConstraint),
+    ):
         return c.distance.mm
     if isinstance(c, LineLengthConstraint):
         return c.length.mm
@@ -158,6 +182,50 @@ def dimension_value_mm(c: SketchConstraint) -> float | None:
     if isinstance(c, DiameterConstraint):
         return c.diameter.mm
     return None
+
+
+_CONSTRAINT_TITLES: dict[type, str] = {
+    CoincidentConstraint: "Coincident",
+    FixedPointConstraint: "Fix",
+    FixedRadiusConstraint: "Fix radius",
+    HorizontalConstraint: "Horizontal",
+    VerticalConstraint: "Vertical",
+    HorizontalPointsConstraint: "Horizontal (points)",
+    VerticalPointsConstraint: "Vertical (points)",
+    PerpendicularConstraint: "Perpendicular",
+    ParallelConstraint: "Parallel",
+    TangentConstraint: "Tangent",
+    EqualConstraint: "Equal",
+    ConcentricConstraint: "Concentric",
+    PointOnLineConstraint: "Point on line",
+    PointOnCircleConstraint: "Point on curve",
+    MidpointConstraint: "Midpoint",
+    SymmetricConstraint: "Symmetric",
+    DistanceConstraint: "Distance",
+    LineLengthConstraint: "Length",
+    HorizontalDistanceConstraint: "Horizontal distance",
+    VerticalDistanceConstraint: "Vertical distance",
+    PointLineDistanceConstraint: "Point-line distance",
+    OffsetConstraint: "Offset",
+    RadiusConstraint: "Radius",
+    DiameterConstraint: "Diameter",
+    AngleConstraint: "Angle",
+    DirectionAngleConstraint: "Angle to X axis",
+}
+
+
+def describe_constraint(c: SketchConstraint) -> str:
+    """Short human-readable name, e.g. ``Horizontal (line_3)`` or ``Length d2 = 40 mm`` (values in mm)."""
+    title = _CONSTRAINT_TITLES.get(type(c), type(c).__name__)
+    value = dimension_value_mm(c)
+    name = getattr(c, "name", None)
+    if value is not None:
+        return f"{title} {name or c.id} = {value:g} mm"
+    if isinstance(c, (AngleConstraint, DirectionAngleConstraint)):
+        return f"{title} {name or c.id} = {c.angle.degrees:g} deg"
+    pts, ents = constraint_references(c)
+    refs = ", ".join(sorted(ents) + sorted(pts))
+    return f"{title} ({refs})" if refs else title
 
 
 def _new_constraint_id(sketch: Sketch, prefix: str, taken: set[str]) -> str:
@@ -332,6 +400,21 @@ def entity_polyline(sketch: Sketch, entity_id: str, steps: int = 48) -> list[Poi
     if isinstance(ent, SketchArc):
         (cx, cy), r, a0, sweep = _arc_geometry(sketch, ent)
         return [(cx + r * math.cos(a0 + sweep * i / steps), cy + r * math.sin(a0 + sweep * i / steps)) for i in range(steps + 1)]
+    if isinstance(ent, SketchEllipse):
+        c, m, n_pt = sketch.points[ent.center_id], sketch.points[ent.major_id], sketch.points[ent.minor_id]
+        ux, uy = m.x - c.x, m.y - c.y
+        a = math.hypot(ux, uy)
+        b = math.hypot(n_pt.x - c.x, n_pt.y - c.y)
+        if a <= 1e-12:
+            return [(c.x, c.y)]
+        ux, uy = ux / a, uy / a
+        n = max(steps, 24) + 24
+        out = []
+        for i in range(n + 1):
+            t = 2 * math.pi * i / n
+            ca, sa = a * math.cos(t), b * math.sin(t)
+            out.append((c.x + ca * ux - sa * uy, c.y + ca * uy + sa * ux))
+        return out
     pts = [sketch.points[pid] for pid in ent.control_point_ids]
     poly = [(p.x, p.y) for p in pts]
     if ent.closed and poly:
@@ -390,6 +473,8 @@ class SketchEditSession:
             self.sketch.add_point(0.0, 0.0, fixed=True, point_id=ORIGIN_POINT_ID)
         self._dof: DofAnalysis | None = None
         self.last_solve: SolveResult | None = None
+        self._drag: DragSolver | None = None
+        self._drag_before: SketchSnapshot | None = None
         if self.sketch.constraints:
             self.last_solve = self.sketch.solve(max_nfev=self.max_nfev)
         self.history: UndoHistory[SketchSnapshot] = UndoHistory(self.snapshot("Open Sketch"))
@@ -459,6 +544,10 @@ class SketchEditSession:
                 add(ent.center_id)
             elif isinstance(ent, SketchCircle):
                 add(ent.center_id)
+            elif isinstance(ent, SketchEllipse):
+                add(ent.center_id)
+                add(ent.major_id)
+                add(ent.minor_id)
             elif isinstance(ent, SketchSpline) and ent.control_point_ids and not ent.closed:
                 add(ent.control_point_ids[0])
                 add(ent.control_point_ids[-1])
@@ -562,8 +651,15 @@ class SketchEditSession:
         self._dof = None
         res = self.sketch.solve(max_nfev=self.max_nfev)
         if res.status == SolveStatus.CONFLICTING:
+            diag = self.sketch.diagnose()  # at the solver's best compromise, before rolling back
+            blame = self._blame(diag)  # names come from the edited sketch (incl. the new constraint)
             self._restore(before)
-            return EditOutcome(False, f"{label} rolled back: the solver could not satisfy the constraints ({res.message}).", solve=res)
+            return EditOutcome(
+                False,
+                f"{label} rolled back: the solver could not satisfy the constraints ({res.message}).{blame}",
+                solve=res,
+                conflict_ids=diag.constraint_ids,
+            )
 
         # Redundant automatic constraints are dropped (newest first) instead of rejecting the edit.
         while droppable and self._redundancy() > redundant_before:
@@ -574,8 +670,15 @@ class SketchEditSession:
                 constraint_ids.remove(cid)
             self._dof = None
         if reject_redundant and self._redundancy() > redundant_before:
+            diag = self.sketch.diagnose(focus_ids=constraint_ids)
+            blame = self._blame(diag)
             self._restore(before)
-            return EditOutcome(False, f"{label} rolled back: it would over-constrain the sketch (redundant with existing constraints).", solve=res)
+            return EditOutcome(
+                False,
+                f"{label} rolled back: it would over-constrain the sketch (redundant with existing constraints).{blame}",
+                solve=res,
+                conflict_ids=diag.constraint_ids,
+            )
 
         self.last_solve = self.sketch.last_solve
         self.history.commit(self.snapshot(label))
@@ -587,6 +690,87 @@ class SketchEditSession:
             dropped_constraint_ids=tuple(dropped),
             solve=self.sketch.last_solve,
         )
+
+    def _blame(self, diag: ConstraintDiagnosis) -> str:
+        """' Conflicting: A, B, C.' naming the diagnosed constraints (empty when none were found)."""
+        by_id = {c.id: c for c in self.sketch.constraints}
+        names = [describe_constraint(by_id[cid]) for cid in diag.constraint_ids if cid in by_id]
+        if not names:
+            return ""
+        what = "Conflicting" if diag.kind == "conflict" else "Redundant with"
+        return f" {what}: {', '.join(names)}."
+
+    # -- drag-solve ---------------------------------------------------------------
+
+    def grab_at(self, p: Point2, tol_mm: float) -> DragGrab | None:
+        """What a Select-mode drag starting at ``p`` would move: the nearest defining point (endpoints,
+        centers, spline points), else the nearest curve -- a circle / arc rim (radius) or a whole line /
+        ellipse / spline. None when nothing is within ``tol_mm``."""
+        sk = self.sketch
+        best: str | None = None
+        best_d = float("inf")
+        for eid in sk.entities:
+            for pid in sk.entity_point_ids(eid):
+                q = sk.points[pid]
+                d = math.hypot(q.x - p[0], q.y - p[1])
+                if d <= tol_mm and d < best_d:
+                    best, best_d = pid, d
+        if best is not None:
+            return DragGrab(GRAB_POINT, best)
+        eid = self.nearest_entity(p, tol_mm)
+        if eid is None:
+            return None
+        ent = sk.entities[eid]
+        if isinstance(ent, (SketchCircle, SketchArc)):
+            return DragGrab(GRAB_RIM, eid)
+        return DragGrab(GRAB_BODY, eid)
+
+    @property
+    def dragging(self) -> bool:
+        return self._drag is not None
+
+    def begin_drag(self, grab: DragGrab, start_uv: Point2) -> bool:
+        """Start dragging ``grab`` from ``start_uv``. False when it cannot move at all (fixed geometry)."""
+        self.cancel_drag()
+        solver = DragSolver(self.sketch, grab, start_uv)
+        if not solver.active:
+            return False
+        self._drag = solver
+        self._drag_before = self.snapshot()
+        return True
+
+    def drag_to(self, uv: Point2) -> DragFrame | None:
+        """One drag frame; the sketch is updated in place when the frame is accepted."""
+        if self._drag is None:
+            return None
+        frame = self._drag.move(uv)
+        if frame.moved:
+            self._dof = None
+        return frame
+
+    def end_drag(self) -> EditOutcome | None:
+        """Finish the drag: one undo step ("Drag") when something moved; refreshes the solve status."""
+        if self._drag is None:
+            return None
+        self._drag = None
+        before, self._drag_before = self._drag_before, None
+        self._dof = None
+        if before is not None and self.snapshot() == before:
+            return EditOutcome(True, "Drag: nothing moved.", solve=self.last_solve)
+        res = self.sketch.solve(max_nfev=self.max_nfev)
+        self.last_solve = res
+        self.history.commit(self.snapshot("Drag"))
+        return EditOutcome(True, f"Drag: {res.message}", solve=res)
+
+    def cancel_drag(self) -> bool:
+        """Esc during a drag: restore the sketch as it was when the drag started."""
+        if self._drag is None:
+            return False
+        self._drag = None
+        if self._drag_before is not None:
+            self._restore(self._drag_before)
+        self._drag_before = None
+        return True
 
     # -- edits -------------------------------------------------------------------
 

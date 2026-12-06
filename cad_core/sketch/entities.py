@@ -144,7 +144,43 @@ class SketchSpline:
         )
 
 
-SketchEntity = SketchLine | SketchCircle | SketchArc | SketchSpline
+@dataclass(slots=True)
+class SketchEllipse:
+    """A 2D ellipse: center, the end of one semi-axis (``major_id``) and the end of the other (``minor_id``).
+
+    The solver keeps the two semi-axes perpendicular (an implicit equation, like an arc's equal radii), so the
+    ellipse has 5 DOF (center 2, axis end 2, other semi-axis length 1). "Major" names the first defining axis;
+    if the user drags the minor semi-axis longer, the wire builder swaps them for OpenCascade.
+    """
+
+    id: str
+    center_id: str
+    major_id: str
+    minor_id: str
+    construction: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "type": "ellipse",
+            "id": self.id,
+            "center_id": self.center_id,
+            "major_id": self.major_id,
+            "minor_id": self.minor_id,
+            "construction": self.construction,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SketchEllipse:
+        return cls(
+            id=data["id"],
+            center_id=data["center_id"],
+            major_id=data["major_id"],
+            minor_id=data["minor_id"],
+            construction=bool(data.get("construction", False)),
+        )
+
+
+SketchEntity = SketchLine | SketchCircle | SketchArc | SketchSpline | SketchEllipse
 
 
 def entity_from_dict(data: dict[str, Any]) -> SketchEntity:
@@ -157,4 +193,6 @@ def entity_from_dict(data: dict[str, Any]) -> SketchEntity:
         return SketchArc.from_dict(data)
     if etype == "spline":
         return SketchSpline.from_dict(data)
+    if etype == "ellipse":
+        return SketchEllipse.from_dict(data)
     raise ValueError(f"Unknown sketch entity type: {etype!r}")

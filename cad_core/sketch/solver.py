@@ -5,43 +5,57 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 import numpy as np
+from numpy.linalg import LinAlgError
+from scipy.linalg import cho_factor, cho_solve
+from scipy.linalg import lstsq as scipy_lstsq
 from scipy.optimize import least_squares
 
 from cad_core.sketch.constraints import (
+    DIMENSIONAL_TYPES,
     AngleConstraint,
     CoincidentConstraint,
     ConcentricConstraint,
     DiameterConstraint,
     DimensionalConstraint,
+    DirectionAngleConstraint,
     DistanceConstraint,
     EqualConstraint,
     FixedPointConstraint,
+    FixedRadiusConstraint,
     HorizontalConstraint,
     HorizontalDistanceConstraint,
+    HorizontalPointsConstraint,
+    MidpointConstraint,
+    OffsetConstraint,
     ParallelConstraint,
     PerpendicularConstraint,
+    PointLineDistanceConstraint,
     PointOnCircleConstraint,
     PointOnLineConstraint,
     RadiusConstraint,
     SketchConstraint,
+    SymmetricConstraint,
     TangentConstraint,
     VerticalConstraint,
     VerticalDistanceConstraint,
+    VerticalPointsConstraint,
     LineLengthConstraint,
     constraint_from_dict,
 )
 from cad_core.sketch.entities import (
     SketchArc,
     SketchCircle,
+    SketchEllipse,
     SketchEntity,
     SketchLine,
     SketchPoint,
     SketchSpline,
     entity_from_dict,
 )
+from cad_core.sketch.equations import IMPLICIT_PREFIX, CompiledEquations, compile_equations
 from cad_core.units import Angle, Length
 
 
@@ -92,7 +106,7 @@ class DofAnalysis:
 
 @dataclass(slots=True)
 class _SolverSystem:
-    """Variables (point x/y pairs, then circle radii), bounds and residual function of a sketch."""
+    """Variables (point x/y pairs, then circle radii), bounds, residual function and exact Jacobian of a sketch."""
 
     pt_index: dict[str, int]
     rad_index: dict[str, int]
@@ -101,6 +115,111 @@ class _SolverSystem:
     ub: np.ndarray
     residuals: Callable[[np.ndarray], np.ndarray]
     n_all_free_vars: int
+    equations: CompiledEquations | None = None
+
+    def evaluate(self, q: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """(residuals, analytic Jacobian) at ``q``."""
+        assert self.equations is not None
+        return self.equations.evaluate(q)
+
+    def jacobian(self, q: np.ndarray) -> np.ndarray:
+        assert self.equations is not None
+        return self.equations.jacobian(q)
+
+
+@dataclass(frozen=True, slots=True)
+class ConstraintDiagnosis:
+    """Result of ``Sketch.diagnose``: which constraints conflict or are redundant (ids in sketch order)."""
+
+    kind: str  # "ok" | "conflict" | "redundant"
+    constraint_ids: tuple[str, ...] = ()
+    implicit_owners: tuple[str, ...] = ()  # "~arc:<id>" / "~ellipse:<id>" entity equations involved
+    max_residual_mm: float = 0.0
+
+    @property
+    def ok(self) -> bool:
+        return self.kind == "ok"
+
+
+def _min_norm_step(jac: np.ndarray, r: np.ndarray, w_inv: np.ndarray | None) -> np.ndarray:
+    """Minimum (weighted) norm solution dq of J dq = -r: dq = -D J^T (J D J^T + mu I)^-1 r, D = W^-1.
+
+    The small Tikhonov term mu (relative 1e-12) keeps rank-deficient (redundant) systems factorizable; its
+    bias is far below the Newton tolerance and is removed by the next iteration. Falls back to an exact
+    QR-based least-squares solve (LAPACK gelsy) if the Cholesky factorization fails. The normal-equations
+    form is ~4x faster than an SVD-based ``lstsq`` on typical sketch systems (measured on 210 x 240).
+    """
+    jd = jac if w_inv is None else jac * w_inv
+    a = jd @ jac.T
+    diag = a.diagonal()
+    mu = 1e-12 * max(float(diag.max()) if diag.size else 1.0, 1.0)
+    a[np.diag_indices_from(a)] += mu
+    try:
+        factor = cho_factor(a, check_finite=False)
+        y = cho_solve(factor, r, check_finite=False)
+        step = -(jd.T @ y)
+        if np.all(np.isfinite(step)):
+            return step
+    except LinAlgError:
+        pass
+    if w_inv is None:
+        return -scipy_lstsq(jac, r, lapack_driver="gelsy", check_finite=False)[0]
+    sw = np.sqrt(w_inv)
+    return -sw * scipy_lstsq(jac * sw, r, lapack_driver="gelsy", check_finite=False)[0]
+
+
+def newton_project(
+    evaluate: Callable[[np.ndarray], tuple[np.ndarray, np.ndarray]],
+    q0: np.ndarray,
+    *,
+    residuals: Callable[[np.ndarray], np.ndarray] | None = None,
+    lb: np.ndarray | None = None,
+    ub: np.ndarray | None = None,
+    weights: np.ndarray | None = None,
+    max_iter: int = 25,
+    tol: float = 1e-10,
+) -> tuple[np.ndarray, bool, int, float]:
+    """Project ``q0`` onto the constraint set r(q) = 0 with damped minimum-norm Newton steps.
+
+    Each step is the minimum (weighted) norm solution of J dq = -r, so variables the constraints do not
+    need to change stay where they are; with ``weights`` (per variable, > 0) heavily weighted variables move
+    least -- the drag solver uses that to keep the dragged geometry under the cursor. A weight of ``inf``
+    locks a variable completely. Steps are halved (up to 5 times) until the residual norm decreases, then
+    clipped to the bounds; the line search uses ``residuals`` (cheaper, no Jacobian) when given.
+
+    Returns (q, converged, iterations, max |r|). ``converged`` means max |r| <= ``tol`` (mm); otherwise the
+    best iterate is returned and the caller decides what to do (the solver falls back to least_squares,
+    the drag solver keeps the previous frame).
+    """
+    q = np.array(q0, dtype=np.float64, copy=True)
+    r, jac = evaluate(q)
+    if r.size == 0:
+        return q, True, 0, 0.0
+    res_fn = residuals if residuals is not None else (lambda x: evaluate(x)[0])
+    max_res = float(np.max(np.abs(r)))
+    w_inv = None if weights is None else 1.0 / np.asarray(weights, dtype=np.float64)
+    for it in range(max_iter):
+        if max_res <= tol:
+            return q, True, it, max_res
+        step = _min_norm_step(jac, r, w_inv)
+        norm0 = float(r @ r)
+        alpha = 1.0
+        accepted = False
+        for _ in range(6):
+            q_new = q + alpha * step
+            if lb is not None and ub is not None:
+                q_new = np.clip(q_new, lb, ub)
+            r_new = res_fn(q_new)
+            if float(r_new @ r_new) < norm0:
+                accepted = True
+                break
+            alpha *= 0.5
+        if not accepted:
+            return q, False, it + 1, max_res
+        q = q_new
+        r, jac = evaluate(q)
+        max_res = float(np.max(np.abs(r)))
+    return q, max_res <= tol, max_iter, max_res
 
 
 @dataclass
@@ -229,18 +348,7 @@ class Sketch:
         """Return all dimensional constraints that carry a parameter name."""
         dims: list[DimensionalConstraint] = []
         for c in self.constraints:
-            if isinstance(
-                c,
-                (
-                    DistanceConstraint,
-                    LineLengthConstraint,
-                    HorizontalDistanceConstraint,
-                    VerticalDistanceConstraint,
-                    RadiusConstraint,
-                    DiameterConstraint,
-                    AngleConstraint,
-                ),
-            ) and c.name:
+            if isinstance(c, DIMENSIONAL_TYPES) and c.name:
                 dims.append(c)
         return dims
 
@@ -248,7 +356,16 @@ class Sketch:
         for c in self.constraints:
             c_name = getattr(c, "name", None)
             if c.id == name_or_id or (c_name and c_name == name_or_id):
-                if isinstance(c, (DistanceConstraint, HorizontalDistanceConstraint, VerticalDistanceConstraint)):
+                if isinstance(
+                    c,
+                    (
+                        DistanceConstraint,
+                        HorizontalDistanceConstraint,
+                        VerticalDistanceConstraint,
+                        PointLineDistanceConstraint,
+                        OffsetConstraint,
+                    ),
+                ):
                     return c.distance
                 if isinstance(c, LineLengthConstraint):
                     return c.length
@@ -256,7 +373,7 @@ class Sketch:
                     return c.radius
                 if isinstance(c, DiameterConstraint):
                     return c.diameter
-                if isinstance(c, AngleConstraint):
+                if isinstance(c, (AngleConstraint, DirectionAngleConstraint)):
                     return c.angle
         return None
 
@@ -265,7 +382,16 @@ class Sketch:
         for c in self.constraints:
             c_name = getattr(c, "name", None)
             if c.id == name_or_id or (c_name and c_name == name_or_id):
-                if isinstance(c, (DistanceConstraint, HorizontalDistanceConstraint, VerticalDistanceConstraint)):
+                if isinstance(
+                    c,
+                    (
+                        DistanceConstraint,
+                        HorizontalDistanceConstraint,
+                        VerticalDistanceConstraint,
+                        PointLineDistanceConstraint,
+                        OffsetConstraint,
+                    ),
+                ):
                     c.distance = value if isinstance(value, Length) else Length.from_mm(float(value))
                     return True
                 if isinstance(c, LineLengthConstraint):
@@ -277,7 +403,7 @@ class Sketch:
                 if isinstance(c, DiameterConstraint):
                     c.diameter = value if isinstance(value, Length) else Length.from_mm(float(value))
                     return True
-                if isinstance(c, AngleConstraint):
+                if isinstance(c, (AngleConstraint, DirectionAngleConstraint)):
                     c.angle = value if isinstance(value, Angle) else Angle.from_degrees(float(value))
                     return True
         return False
@@ -301,12 +427,17 @@ class Sketch:
                 active_pts.add(ent.end_id)
             elif isinstance(ent, SketchSpline):
                 active_pts.update(ent.control_point_ids)
+            elif isinstance(ent, SketchEllipse):
+                active_pts.update((ent.center_id, ent.major_id, ent.minor_id))
 
         for ent in self.entities.values():
             if isinstance(ent, SketchArc):
                 active_pts.add(ent.center_id)
                 active_pts.add(ent.start_id)
                 active_pts.add(ent.end_id)
+            elif isinstance(ent, SketchEllipse):
+                # Implicit perpendicular-axes equation, like an arc's equal radii
+                active_pts.update((ent.center_id, ent.major_id, ent.minor_id))
 
         for c in self.constraints:
             if isinstance(c, CoincidentConstraint):
@@ -331,8 +462,24 @@ class Sketch:
             elif isinstance(c, (DistanceConstraint, HorizontalDistanceConstraint, VerticalDistanceConstraint)):
                 active_pts.add(c.point_a_id)
                 active_pts.add(c.point_b_id)
-            elif isinstance(c, (RadiusConstraint, DiameterConstraint)):
+            elif isinstance(c, (RadiusConstraint, DiameterConstraint, FixedRadiusConstraint)):
                 _touch_entity(c.entity_id)
+            elif isinstance(c, (HorizontalPointsConstraint, VerticalPointsConstraint)):
+                active_pts.add(c.point_a_id)
+                active_pts.add(c.point_b_id)
+            elif isinstance(c, (MidpointConstraint, PointLineDistanceConstraint)):
+                active_pts.add(c.point_id)
+                _touch_entity(c.line_id)
+            elif isinstance(c, SymmetricConstraint):
+                active_pts.add(c.point_a_id)
+                active_pts.add(c.point_b_id)
+                _touch_entity(c.line_id)
+            elif isinstance(c, DirectionAngleConstraint):
+                _touch_entity(c.line_id)
+            elif isinstance(c, OffsetConstraint):
+                for src_id, off_id in c.pairs:
+                    _touch_entity(src_id)
+                    _touch_entity(off_id)
 
         return active_pts, active_circles
 
@@ -374,225 +521,10 @@ class Sketch:
             lb_list.append(1e-4)
             ub_list.append(np.inf)
 
-        # Precompute branch choice for circle-circle tangency based on initial guess
-        tangent_cc_external: dict[str, bool] = {}
-        for c in self.constraints:
-            if isinstance(c, TangentConstraint):
-                ea = self.entities.get(c.entity_a_id)
-                eb = self.entities.get(c.entity_b_id)
-                if isinstance(ea, (SketchCircle, SketchArc)) and isinstance(eb, (SketchCircle, SketchArc)):
-                    ca = self.points[ea.center_id]
-                    cb = self.points[eb.center_id]
-                    ra = ea.radius if isinstance(ea, SketchCircle) else math.hypot(
-                        self.points[ea.start_id].x - ca.x, self.points[ea.start_id].y - ca.y
-                    )
-                    rb = eb.radius if isinstance(eb, SketchCircle) else math.hypot(
-                        self.points[eb.start_id].x - cb.x, self.points[eb.start_id].y - cb.y
-                    )
-                    dist = math.hypot(cb.x - ca.x, cb.y - ca.y)
-                    tangent_cc_external[c.id] = abs(dist - (ra + rb)) <= abs(dist - abs(ra - rb))
-
-        def get_pt(pid: str, q: np.ndarray) -> tuple[float, float]:
-            if pid in pt_index:
-                i = pt_index[pid]
-                return float(q[i]), float(q[i + 1])
-            pt = self.points[pid]
-            return pt.x, pt.y
-
-        def get_radius(ent: SketchCircle | SketchArc, q: np.ndarray) -> float:
-            if isinstance(ent, SketchCircle):
-                if ent.id in rad_index:
-                    return float(q[rad_index[ent.id]])
-                return ent.radius
-            cx, cy = get_pt(ent.center_id, q)
-            sx, sy = get_pt(ent.start_id, q)
-            return math.hypot(sx - cx, sy - cy)
-
-        def residuals(q: np.ndarray) -> np.ndarray:
-            res: list[float] = []
-
-            # Implicit arc constraint: start and end lie on equal radius from center
-            for ent in self.entities.values():
-                if isinstance(ent, SketchArc):
-                    cx, cy = get_pt(ent.center_id, q)
-                    sx, sy = get_pt(ent.start_id, q)
-                    ex, ey = get_pt(ent.end_id, q)
-                    res.append(math.hypot(sx - cx, sy - cy) - math.hypot(ex - cx, ey - cy))
-
-            for c in self.constraints:
-                if isinstance(c, CoincidentConstraint):
-                    ax, ay = get_pt(c.point_a_id, q)
-                    bx, by = get_pt(c.point_b_id, q)
-                    res.extend([ax - bx, ay - by])
-
-                elif isinstance(c, FixedPointConstraint):
-                    px, py = get_pt(c.point_id, q)
-                    res.extend([px - c.x, py - c.y])
-
-                elif isinstance(c, HorizontalConstraint):
-                    line = self.entities[c.line_id]
-                    assert isinstance(line, SketchLine)
-                    _, y1 = get_pt(line.start_id, q)
-                    _, y2 = get_pt(line.end_id, q)
-                    res.append(y2 - y1)
-
-                elif isinstance(c, VerticalConstraint):
-                    line = self.entities[c.line_id]
-                    assert isinstance(line, SketchLine)
-                    x1, _ = get_pt(line.start_id, q)
-                    x2, _ = get_pt(line.end_id, q)
-                    res.append(x2 - x1)
-
-                elif isinstance(c, PerpendicularConstraint):
-                    la = self.entities[c.line_a_id]
-                    lb = self.entities[c.line_b_id]
-                    assert isinstance(la, SketchLine) and isinstance(lb, SketchLine)
-                    ax1, ay1 = get_pt(la.start_id, q)
-                    ax2, ay2 = get_pt(la.end_id, q)
-                    bx1, by1 = get_pt(lb.start_id, q)
-                    bx2, by2 = get_pt(lb.end_id, q)
-                    dax, day = ax2 - ax1, ay2 - ay1
-                    dbx, dby = bx2 - bx1, by2 - by1
-                    la_len = max(math.hypot(dax, day), 1e-6)
-                    lb_len = max(math.hypot(dbx, dby), 1e-6)
-                    res.append(10.0 * (dax * dbx + day * dby) / (la_len * lb_len))
-
-                elif isinstance(c, ParallelConstraint):
-                    la = self.entities[c.line_a_id]
-                    lb = self.entities[c.line_b_id]
-                    assert isinstance(la, SketchLine) and isinstance(lb, SketchLine)
-                    ax1, ay1 = get_pt(la.start_id, q)
-                    ax2, ay2 = get_pt(la.end_id, q)
-                    bx1, by1 = get_pt(lb.start_id, q)
-                    bx2, by2 = get_pt(lb.end_id, q)
-                    dax, day = ax2 - ax1, ay2 - ay1
-                    dbx, dby = bx2 - bx1, by2 - by1
-                    la_len = max(math.hypot(dax, day), 1e-6)
-                    lb_len = max(math.hypot(dbx, dby), 1e-6)
-                    res.append(10.0 * (dax * dby - day * dbx) / (la_len * lb_len))
-
-                elif isinstance(c, TangentConstraint):
-                    ea = self.entities[c.entity_a_id]
-                    eb = self.entities[c.entity_b_id]
-                    if isinstance(ea, SketchLine) and isinstance(eb, (SketchCircle, SketchArc)):
-                        line, circ = ea, eb
-                        x1, y1 = get_pt(line.start_id, q)
-                        x2, y2 = get_pt(line.end_id, q)
-                        cx, cy = get_pt(circ.center_id, q)
-                        r = get_radius(circ, q)
-                        dx, dy = x2 - x1, y2 - y1
-                        llen = max(math.hypot(dx, dy), 1e-6)
-                        dist = abs(dx * (cy - y1) - dy * (cx - x1)) / llen
-                        res.append(dist - r)
-                    elif isinstance(eb, SketchLine) and isinstance(ea, (SketchCircle, SketchArc)):
-                        line, circ = eb, ea
-                        x1, y1 = get_pt(line.start_id, q)
-                        x2, y2 = get_pt(line.end_id, q)
-                        cx, cy = get_pt(circ.center_id, q)
-                        r = get_radius(circ, q)
-                        dx, dy = x2 - x1, y2 - y1
-                        llen = max(math.hypot(dx, dy), 1e-6)
-                        dist = abs(dx * (cy - y1) - dy * (cx - x1)) / llen
-                        res.append(dist - r)
-                    elif isinstance(ea, (SketchCircle, SketchArc)) and isinstance(eb, (SketchCircle, SketchArc)):
-                        cax, cay = get_pt(ea.center_id, q)
-                        cbx, cby = get_pt(eb.center_id, q)
-                        ra = get_radius(ea, q)
-                        rb = get_radius(eb, q)
-                        dist = math.hypot(cbx - cax, cby - cay)
-                        target = (ra + rb) if tangent_cc_external.get(c.id, True) else abs(ra - rb)
-                        res.append(dist - target)
-
-                elif isinstance(c, EqualConstraint):
-                    ea = self.entities[c.entity_a_id]
-                    eb = self.entities[c.entity_b_id]
-                    if isinstance(ea, SketchLine) and isinstance(eb, SketchLine):
-                        ax1, ay1 = get_pt(ea.start_id, q)
-                        ax2, ay2 = get_pt(ea.end_id, q)
-                        bx1, by1 = get_pt(eb.start_id, q)
-                        bx2, by2 = get_pt(eb.end_id, q)
-                        res.append(math.hypot(ax2 - ax1, ay2 - ay1) - math.hypot(bx2 - bx1, by2 - by1))
-                    elif isinstance(ea, (SketchCircle, SketchArc)) and isinstance(eb, (SketchCircle, SketchArc)):
-                        res.append(get_radius(ea, q) - get_radius(eb, q))
-
-                elif isinstance(c, ConcentricConstraint):
-                    ea = self.entities[c.entity_a_id]
-                    eb = self.entities[c.entity_b_id]
-                    assert isinstance(ea, (SketchCircle, SketchArc)) and isinstance(eb, (SketchCircle, SketchArc))
-                    cax, cay = get_pt(ea.center_id, q)
-                    cbx, cby = get_pt(eb.center_id, q)
-                    res.extend([cax - cbx, cay - cby])
-
-                elif isinstance(c, PointOnLineConstraint):
-                    px, py = get_pt(c.point_id, q)
-                    line = self.entities[c.line_id]
-                    assert isinstance(line, SketchLine)
-                    x1, y1 = get_pt(line.start_id, q)
-                    x2, y2 = get_pt(line.end_id, q)
-                    dx, dy = x2 - x1, y2 - y1
-                    llen = max(math.hypot(dx, dy), 1e-6)
-                    res.append((dx * (py - y1) - dy * (px - x1)) / llen)
-
-                elif isinstance(c, PointOnCircleConstraint):
-                    px, py = get_pt(c.point_id, q)
-                    circ = self.entities[c.circle_or_arc_id]
-                    assert isinstance(circ, (SketchCircle, SketchArc))
-                    cx, cy = get_pt(circ.center_id, q)
-                    r = get_radius(circ, q)
-                    res.append(math.hypot(px - cx, py - cy) - r)
-
-                elif isinstance(c, DistanceConstraint):
-                    ax, ay = get_pt(c.point_a_id, q)
-                    bx, by = get_pt(c.point_b_id, q)
-                    res.append(math.hypot(bx - ax, by - ay) - c.distance.mm)
-
-                elif isinstance(c, LineLengthConstraint):
-                    line = self.entities[c.line_id]
-                    assert isinstance(line, SketchLine)
-                    x1, y1 = get_pt(line.start_id, q)
-                    x2, y2 = get_pt(line.end_id, q)
-                    res.append(math.hypot(x2 - x1, y2 - y1) - c.length.mm)
-
-                elif isinstance(c, HorizontalDistanceConstraint):
-                    ax, _ = get_pt(c.point_a_id, q)
-                    bx, _ = get_pt(c.point_b_id, q)
-                    res.append((bx - ax) - c.distance.mm)
-
-                elif isinstance(c, VerticalDistanceConstraint):
-                    _, ay = get_pt(c.point_a_id, q)
-                    _, by = get_pt(c.point_b_id, q)
-                    res.append((by - ay) - c.distance.mm)
-
-                elif isinstance(c, RadiusConstraint):
-                    ent = self.entities[c.entity_id]
-                    assert isinstance(ent, (SketchCircle, SketchArc))
-                    res.append(get_radius(ent, q) - c.radius.mm)
-
-                elif isinstance(c, DiameterConstraint):
-                    ent = self.entities[c.entity_id]
-                    assert isinstance(ent, (SketchCircle, SketchArc))
-                    res.append(2.0 * get_radius(ent, q) - c.diameter.mm)
-
-                elif isinstance(c, AngleConstraint):
-                    la = self.entities[c.line_a_id]
-                    lb = self.entities[c.line_b_id]
-                    assert isinstance(la, SketchLine) and isinstance(lb, SketchLine)
-                    ax1, ay1 = get_pt(la.start_id, q)
-                    ax2, ay2 = get_pt(la.end_id, q)
-                    bx1, by1 = get_pt(lb.start_id, q)
-                    bx2, by2 = get_pt(lb.end_id, q)
-                    dax, day = ax2 - ax1, ay2 - ay1
-                    dbx, dby = bx2 - bx1, by2 - by1
-                    la_len = max(math.hypot(dax, day), 1e-6)
-                    lb_len = max(math.hypot(dbx, dby), 1e-6)
-                    ux, uy = dax / la_len, day / la_len
-                    vx, vy = dbx / lb_len, dby / lb_len
-                    dot = max(-1.0, min(1.0, ux * vx + uy * vy))
-                    cross = abs(ux * vy - uy * vx)
-                    theta = math.atan2(cross, dot)
-                    res.append(10.0 * (theta - c.angle.radians))
-
-            return np.asarray(res, dtype=np.float64)
+        # Residuals + exact Jacobian (cad_core.sketch.equations). The circle-circle tangency branch
+        # (external / internal) is still chosen from the current geometry at build time.
+        n_vars = len(x0_list)
+        equations = compile_equations(self, pt_index, rad_index, n_vars)
 
         return _SolverSystem(
             pt_index=pt_index,
@@ -600,8 +532,9 @@ class Sketch:
             q0=np.asarray(x0_list, dtype=np.float64),
             lb=np.asarray(lb_list, dtype=np.float64),
             ub=np.asarray(ub_list, dtype=np.float64),
-            residuals=residuals,
+            residuals=equations.residuals,
             n_all_free_vars=n_all_free_vars,
+            equations=equations,
         )
 
     def solve(self, *, max_nfev: int = 300, fallback_on_diverge: bool = True) -> SolveResult:
@@ -651,18 +584,11 @@ class Sketch:
         max_res_init = float(np.max(np.abs(r_init)))
         if max_res_init <= 1e-9:
             # Already satisfied: compute rank cheaply without running optimizer iterations
-            if n_vars <= 60:
-                eps = 1e-7
-                jac = np.zeros((r_init.size, n_vars), dtype=np.float64)
-                for j in range(n_vars):
-                    qp = q0.copy()
-                    qp[j] += eps
-                    jac[:, j] = (residuals(qp) - r_init) / eps
-                s = np.linalg.svd(jac, compute_uv=False)
-                tol = 1e-7 * max(float(s[0]), 1.0) if s.size > 0 else 1e-7
-                rank = int(np.sum(s > tol))
-            else:
-                rank = min(n_vars, int(r_init.size))
+            # (exact Jacobian, so this is affordable for any sketch size)
+            jac = system.jacobian(q0)
+            s = np.linalg.svd(jac, compute_uv=False)
+            tol = 1e-7 * max(float(s[0]), 1.0) if s.size > 0 else 1e-7
+            rank = int(np.sum(s > tol))
             dof = (n_all_free_vars - n_vars) + max(0, n_vars - rank)
             n_eqs = int(r_init.size)
             if dof > 0:
@@ -685,18 +611,31 @@ class Sketch:
             return result
 
         effective_nfev = max(1, int(max_nfev))
-        ls_res = least_squares(
-            residuals,
-            q0,
-            bounds=(system.lb, system.ub),
-            method="trf",
-            ftol=1e-12,
-            xtol=1e-12,
-            gtol=1e-12,
-            max_nfev=effective_nfev,
+        # Fast path: damped minimum-norm Newton (converges in a few steps and moves the geometry as little
+        # as possible). SciPy's "trf" crawls on rank-deficient (under-constrained) systems -- ~40 function
+        # evaluations for a single nudged point -- so it is kept as the robust fallback for systems the
+        # Newton iteration cannot satisfy (conflicts, far-off starting points).
+        q_newton, converged, n_newton, _ = newton_project(
+            system.evaluate, q0, residuals=residuals, lb=system.lb, ub=system.ub, max_iter=min(25, effective_nfev)
         )
+        if converged:
+            q_sol = q_newton
+            nfev = n_newton
+        else:
+            ls_res = least_squares(
+                residuals,
+                q0,
+                jac=lambda q: system.jacobian(q),
+                bounds=(system.lb, system.ub),
+                method="trf",
+                ftol=1e-12,
+                xtol=1e-12,
+                gtol=1e-12,
+                max_nfev=effective_nfev,
+            )
+            q_sol = ls_res.x
+            nfev = n_newton + int(ls_res.nfev)
 
-        q_sol = ls_res.x
         r_final = residuals(q_sol)
         max_res = float(np.max(np.abs(r_final))) if r_final.size else 0.0
 
@@ -714,8 +653,8 @@ class Sketch:
             assert isinstance(circle, SketchCircle)
             circle.radius = float(q_sol[idx])
 
-        # Exact DOF via Jacobian singular values
-        jac = ls_res.jac
+        # Exact DOF via Jacobian singular values (at the written-back solution)
+        jac = system.jacobian(q_sol)
         if jac.size > 0:
             s = np.linalg.svd(jac, compute_uv=False)
             tol = 1e-7 * max(float(s[0]), 1.0) if s.size > 0 else 1e-7
@@ -742,7 +681,7 @@ class Sketch:
             status=status,
             dof=dof,
             max_residual_mm=max_res,
-            iterations=int(ls_res.nfev),
+            iterations=int(nfev),
             message=msg,
         )
         self.last_solve = result
@@ -752,7 +691,7 @@ class Sketch:
         """Per-variable degree-of-freedom analysis at the current (solved) geometry.
 
         Builds the Jacobian of every constraint residual with respect to *every* free variable (point
-        x/y and circle radii, no active-variable pruning) by central differences, and takes its null
+        x/y and circle radii, no active-variable pruning) from the exact derivatives, and takes its null
         space via SVD. A variable is still free when it has a component in the null space: it can move
         (to first order) without violating any constraint. ``dof`` = variables - rank, which matches
         ``solve()``'s DOF. Points marked ``fixed`` are not variables and count as constrained.
@@ -770,14 +709,7 @@ class Sketch:
             free_vars = np.ones(n_vars, dtype=bool)
             rank = 0
         else:
-            eps = 1e-6
-            jac = np.zeros((r0.size, n_vars), dtype=np.float64)
-            for j in range(n_vars):
-                qp = q0.copy()
-                qm = q0.copy()
-                qp[j] += eps
-                qm[j] -= eps
-                jac[:, j] = (system.residuals(qp) - system.residuals(qm)) / (2.0 * eps)
+            jac = system.jacobian(q0)
             _, s_vals, vt = np.linalg.svd(jac, full_matrices=True)
             s_tol = 1e-7 * max(float(s_vals[0]) if s_vals.size else 1.0, 1.0)
             rank = int(np.sum(s_vals > s_tol))
@@ -806,7 +738,74 @@ class Sketch:
             return [ent.center_id]
         if isinstance(ent, SketchArc):
             return [ent.center_id, ent.start_id, ent.end_id]
+        if isinstance(ent, SketchEllipse):
+            return [ent.center_id, ent.major_id, ent.minor_id]
         return list(ent.control_point_ids)
+
+    def diagnose(self, focus_ids: Iterable[str] | None = None, *, conflict_tol_mm: float = 1e-4) -> ConstraintDiagnosis:
+        """Name the constraints behind a conflict or a redundancy, at the current geometry.
+
+        Works on the exact Jacobian J and residuals r of the active system. Rows that are linearly
+        dependent on other rows span J's *left null space* (U[:, rank:] of the SVD).
+
+        * **Conflict** (max |r| > ``conflict_tol_mm``, e.g. after a failed solve that left the least-squares
+          compromise in place): at a least-squares optimum r itself lies in the left null space, so the rows
+          carrying r's component there are the ones fighting each other. If the geometry is not at an
+          optimum (the solver fell back to the pre-solve state) the rows with non-zero residuals are used.
+        * **Redundancy** (r ~ 0 but rank-deficient rows): the rows that take part in a dependency. With
+          ``focus_ids`` only the dependencies involving those constraints are reported (e.g. "this new
+          dimension duplicates ... "); without, every dependent row.
+
+        Returns constraint ids in sketch order; implicit entity equations are reported separately.
+        """
+        system = self._build_system()
+        q = system.q0
+        if system.equations is None or system.equations.n_rows == 0:
+            return ConstraintDiagnosis("ok")
+        r, jac = system.evaluate(q)
+        owners = system.equations.row_owner
+        max_res = float(np.max(np.abs(r))) if r.size else 0.0
+        if jac.shape[1] == 0:
+            left_null = np.eye(r.size)
+        else:
+            u, s_vals, _ = np.linalg.svd(jac, full_matrices=True)
+            s_tol = 1e-7 * max(float(s_vals[0]) if s_vals.size else 1.0, 1.0)
+            rank = int(np.sum(s_vals > s_tol))
+            left_null = u[:, rank:]
+
+        involved_rows: set[int] = set()
+        if max_res > conflict_tol_mm:
+            kind = "conflict"
+            w = left_null @ (left_null.T @ r) if left_null.shape[1] else np.zeros_like(r)
+            if float(np.linalg.norm(w)) < 0.5 * float(np.linalg.norm(r)):
+                w = r  # not at a least-squares optimum: fall back to the residuals themselves
+            w_max = float(np.max(np.abs(w)))
+            involved_rows = {i for i in range(r.size) if abs(w[i]) > 1e-3 * w_max}
+        elif left_null.shape[1] > 0:
+            kind = "redundant"
+            if focus_ids is not None:
+                focus = set(focus_ids)
+                focus_rows = [i for i, o in enumerate(owners) if o in focus]
+                if focus_rows:
+                    # Project the focus rows' unit vectors onto the left null space: rows that share a
+                    # dependency with the focus constraints get non-zero weight.
+                    v = left_null @ left_null[focus_rows, :].T
+                    col_max = np.max(np.abs(v), axis=0)
+                    for j in range(v.shape[1]):
+                        if col_max[j] > 1e-6:
+                            involved_rows.update(int(i) for i in np.nonzero(np.abs(v[:, j]) > 1e-3 * col_max[j])[0])
+            else:
+                norms = np.linalg.norm(left_null, axis=1)
+                involved_rows = {i for i in range(r.size) if norms[i] > 1e-6}
+            if not involved_rows:
+                return ConstraintDiagnosis("ok", max_residual_mm=max_res)
+        else:
+            return ConstraintDiagnosis("ok", max_residual_mm=max_res)
+
+        involved_owners = {owners[i] for i in involved_rows}
+        ids = tuple(c.id for c in self.constraints if c.id in involved_owners)
+        implicit = tuple(sorted(o for o in involved_owners if o.startswith(IMPLICIT_PREFIX)))
+        return ConstraintDiagnosis(kind, ids, implicit, max_res)
 
     def fully_constrained_entity_ids(self, analysis: DofAnalysis | None = None) -> set[str]:
         """Entities whose every defining point (and radius, for circles) is fixed by the constraints."""

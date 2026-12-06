@@ -43,8 +43,38 @@ class ParsedDimension:
     ambiguous: bool
 
 
+def resolve_scoop_shim(exe_path: str) -> str:
+    """Return the real executable behind a scoop shim, or ``exe_path`` unchanged.
+
+    A scoop shim (``scoop\\shims\\tesseract.exe``) is a tiny launcher that starts the real program named in
+    the sibling ``tesseract.shim`` file (``path = "C:\\...\\tesseract.exe"``). Every OCR call through the
+    shim therefore costs two process launches; on machines where process creation is slow (real-time
+    antivirus scanning, ~1 s per launch was measured) that doubles the OCR time. Calling the target
+    directly avoids it. Anything unexpected (no ``.shim`` file, no ``path`` line, missing target) keeps
+    the original path.
+    """
+    shim_file = Path(exe_path).with_suffix(".shim")
+    try:
+        if not shim_file.is_file():
+            return exe_path
+        for line in shim_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            key, sep, value = line.partition("=")
+            if sep and key.strip().lower() == "path":
+                target = Path(value.strip().strip('"').strip("'"))
+                if target.is_file():
+                    return str(target)
+                return exe_path
+    except OSError:
+        return exe_path
+    return exe_path
+
+
 def find_tesseract_executable(explicit_cmd: str | None = None) -> str | None:
-    """Locate local Tesseract OCR binary on Windows without network calls."""
+    """Locate local Tesseract OCR binary on Windows without network calls.
+
+    Discovered paths (not an explicit ``explicit_cmd``) that are scoop shims resolve to the real
+    executable (``resolve_scoop_shim``) so each OCR call is a single process launch.
+    """
     if explicit_cmd is not None:
         p = Path(explicit_cmd)
         if p.is_file():
@@ -58,7 +88,7 @@ def find_tesseract_executable(explicit_cmd: str | None = None) -> str | None:
 
     on_path = shutil.which("tesseract")
     if on_path:
-        return on_path
+        return resolve_scoop_shim(on_path)
 
     user_home = Path.home()
     local_app = Path(os.environ.get("LOCALAPPDATA", str(user_home / "AppData" / "Local")))
@@ -73,7 +103,7 @@ def find_tesseract_executable(explicit_cmd: str | None = None) -> str | None:
     ]
     for cand in candidates:
         if cand.is_file():
-            return str(cand)
+            return resolve_scoop_shim(str(cand))
     return None
 
 
