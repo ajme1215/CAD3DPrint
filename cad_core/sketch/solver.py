@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 from scipy.optimize import least_squares
@@ -67,6 +67,40 @@ class SolveResult:
     @property
     def is_valid(self) -> bool:
         return self.status != SolveStatus.CONFLICTING
+
+
+@dataclass(frozen=True, slots=True)
+class DofAnalysis:
+    """Result of ``Sketch.analyze_dof``: remaining DOF and which variables can still move."""
+
+    dof: int
+    free_point_ids: frozenset[str]
+    free_radius_ids: frozenset[str]
+    n_variables: int
+    rank: int
+    n_equations: int = 0
+
+    @property
+    def fully_constrained(self) -> bool:
+        return self.dof == 0
+
+    @property
+    def redundant_equations(self) -> int:
+        """Equations beyond the Jacobian rank (redundant or conflicting constraints)."""
+        return max(0, self.n_equations - self.rank)
+
+
+@dataclass(slots=True)
+class _SolverSystem:
+    """Variables (point x/y pairs, then circle radii), bounds and residual function of a sketch."""
+
+    pt_index: dict[str, int]
+    rad_index: dict[str, int]
+    q0: np.ndarray
+    lb: np.ndarray
+    ub: np.ndarray
+    residuals: Callable[[np.ndarray], np.ndarray]
+    n_all_free_vars: int
 
 
 @dataclass
@@ -302,8 +336,13 @@ class Sketch:
 
         return active_pts, active_circles
 
-    def solve(self, *, max_nfev: int = 300, fallback_on_diverge: bool = True) -> SolveResult:
-        """Solve the 2D constraint system deterministically via SciPy least_squares."""
+    def _build_system(self, *, active_only: bool = True) -> _SolverSystem:
+        """Assemble the solver's variable vector, bounds and residual function.
+
+        With ``active_only`` (the solver's default) only points / circle radii referenced by a constraint or
+        an arc are variables (active-variable pruning); ``analyze_dof`` passes False to see every free
+        variable.
+        """
         all_free_pts = sorted(pid for pid, pt in self.points.items() if not pt.fixed)
         all_free_circles = sorted(
             eid for eid, ent in self.entities.items() if isinstance(ent, SketchCircle)
@@ -311,8 +350,8 @@ class Sketch:
         n_all_free_vars = 2 * len(all_free_pts) + len(all_free_circles)
 
         active_pt_ids, active_circle_ids = self._collect_active_ids()
-        free_pt_ids = [pid for pid in all_free_pts if pid in active_pt_ids]
-        free_circle_ids = [cid for cid in all_free_circles if cid in active_circle_ids]
+        free_pt_ids = [pid for pid in all_free_pts if not active_only or pid in active_pt_ids]
+        free_circle_ids = [cid for cid in all_free_circles if not active_only or cid in active_circle_ids]
 
         pt_index: dict[str, int] = {}
         x0_list: list[float] = []
@@ -555,7 +594,24 @@ class Sketch:
 
             return np.asarray(res, dtype=np.float64)
 
-        q0 = np.asarray(x0_list, dtype=np.float64)
+        return _SolverSystem(
+            pt_index=pt_index,
+            rad_index=rad_index,
+            q0=np.asarray(x0_list, dtype=np.float64),
+            lb=np.asarray(lb_list, dtype=np.float64),
+            ub=np.asarray(ub_list, dtype=np.float64),
+            residuals=residuals,
+            n_all_free_vars=n_all_free_vars,
+        )
+
+    def solve(self, *, max_nfev: int = 300, fallback_on_diverge: bool = True) -> SolveResult:
+        """Solve the 2D constraint system deterministically via SciPy least_squares."""
+        system = self._build_system()
+        pt_index, rad_index = system.pt_index, system.rad_index
+        residuals = system.residuals
+        n_all_free_vars = system.n_all_free_vars
+
+        q0 = system.q0.copy()
         n_vars = len(q0)
 
         if n_vars == 0:
@@ -632,7 +688,7 @@ class Sketch:
         ls_res = least_squares(
             residuals,
             q0,
-            bounds=(np.asarray(lb_list, dtype=np.float64), np.asarray(ub_list, dtype=np.float64)),
+            bounds=(system.lb, system.ub),
             method="trf",
             ftol=1e-12,
             xtol=1e-12,
@@ -691,6 +747,78 @@ class Sketch:
         )
         self.last_solve = result
         return result
+
+    def analyze_dof(self, *, tol: float = 1e-6) -> DofAnalysis:
+        """Per-variable degree-of-freedom analysis at the current (solved) geometry.
+
+        Builds the Jacobian of every constraint residual with respect to *every* free variable (point
+        x/y and circle radii, no active-variable pruning) by central differences, and takes its null
+        space via SVD. A variable is still free when it has a component in the null space: it can move
+        (to first order) without violating any constraint. ``dof`` = variables - rank, which matches
+        ``solve()``'s DOF. Points marked ``fixed`` are not variables and count as constrained.
+        Does not modify the sketch.
+        """
+        system = self._build_system(active_only=False)
+        n_vars = int(system.q0.size)
+        if n_vars == 0:
+            return DofAnalysis(
+                dof=0, free_point_ids=frozenset(), free_radius_ids=frozenset(), n_variables=0, rank=0, n_equations=0
+            )
+        q0 = system.q0
+        r0 = system.residuals(q0)
+        if r0.size == 0:
+            free_vars = np.ones(n_vars, dtype=bool)
+            rank = 0
+        else:
+            eps = 1e-6
+            jac = np.zeros((r0.size, n_vars), dtype=np.float64)
+            for j in range(n_vars):
+                qp = q0.copy()
+                qm = q0.copy()
+                qp[j] += eps
+                qm[j] -= eps
+                jac[:, j] = (system.residuals(qp) - system.residuals(qm)) / (2.0 * eps)
+            _, s_vals, vt = np.linalg.svd(jac, full_matrices=True)
+            s_tol = 1e-7 * max(float(s_vals[0]) if s_vals.size else 1.0, 1.0)
+            rank = int(np.sum(s_vals > s_tol))
+            null_basis = vt[rank:, :]  # rows span the null space
+            if null_basis.shape[0] == 0:
+                free_vars = np.zeros(n_vars, dtype=bool)
+            else:
+                free_vars = np.linalg.norm(null_basis, axis=0) > tol
+        free_pts = {pid for pid, idx in system.pt_index.items() if free_vars[idx] or free_vars[idx + 1]}
+        free_rad = {cid for cid, idx in system.rad_index.items() if free_vars[idx]}
+        return DofAnalysis(
+            dof=n_vars - rank,
+            free_point_ids=frozenset(free_pts),
+            free_radius_ids=frozenset(free_rad),
+            n_variables=n_vars,
+            rank=rank,
+            n_equations=int(r0.size),
+        )
+
+    def entity_point_ids(self, entity_id: str) -> list[str]:
+        """Sketch point IDs an entity is defined by (endpoints, center, spline control points)."""
+        ent = self.entities[entity_id]
+        if isinstance(ent, SketchLine):
+            return [ent.start_id, ent.end_id]
+        if isinstance(ent, SketchCircle):
+            return [ent.center_id]
+        if isinstance(ent, SketchArc):
+            return [ent.center_id, ent.start_id, ent.end_id]
+        return list(ent.control_point_ids)
+
+    def fully_constrained_entity_ids(self, analysis: DofAnalysis | None = None) -> set[str]:
+        """Entities whose every defining point (and radius, for circles) is fixed by the constraints."""
+        dof = analysis if analysis is not None else self.analyze_dof()
+        out: set[str] = set()
+        for eid, ent in self.entities.items():
+            if any(pid in dof.free_point_ids for pid in self.entity_point_ids(eid)):
+                continue
+            if isinstance(ent, SketchCircle) and eid in dof.free_radius_ids:
+                continue
+            out.add(eid)
+        return out
 
     def to_dict(self) -> dict[str, Any]:
         return {

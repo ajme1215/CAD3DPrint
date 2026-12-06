@@ -20,8 +20,10 @@
 ## 3. Repository Architecture
 - **`cad_core/`** — Parametric B-Rep modeling engine & 2D solver:
   - `units.py`: `Unit`, `Length`, `Angle`, `DocumentUnits`
-  - `sketch/`: `entities.py`, `constraints.py`, `solver.py` (SciPy `least_squares` with active-variable pruning & bounded `max_nfev`), `wire_builder.py` (OpenCascade wire/face reconstruction)
-  - `modeling/`: `planes.py`, `features.py`, `operations.py`, `document.py` (`PartDocument` feature tree & `.cadproj.json` persistence)
+  - `sketch/`: `entities.py`, `constraints.py`, `solver.py` (SciPy `least_squares` with active-variable pruning & bounded `max_nfev`; `analyze_dof` per-point/radius freedom), `wire_builder.py` (OpenCascade wire/face reconstruction)
+    - Phase 3A sketch mode (GUI-free): `draw_tools.py` (shared draw-tool roles, snapping, Shift H/V, previews, arc/slot geometry), `picking.py` (camera ray -> plane picking), `editor.py` (`SketchEditSession`: shapes -> entities + constraints, solve/rollback, dimensions, undo), `tool_state.py` (Select / Draw / Dimension state machine)
+  - `undo.py`: generic `UndoHistory` (import dialog, sketch session, main-window document history)
+  - `modeling/`: `planes.py` (datum / face planes, plane <-> world transforms, ray intersection, camera pose), `features.py`, `operations.py`, `document.py` (`PartDocument` feature tree & `.cadproj.json` persistence)
   - `tessellation.py`: adaptive B-Rep-to-triangle-mesh conversion (`tessellate_shape`)
   - `sample_parts.py`: built-in parametric test bracket (`create_mounting_bracket_document`)
 - **`print_export/`** — 3D printing validation & exporters:
@@ -32,12 +34,13 @@
   - `preprocess.py`: page-quad perspective deskew, illumination normalization, blue/ruled notebook line suppression, pen-gap bridging (disc closing, escalating to H/V line closings for end-to-end stroke gaps; outline floor `MIN_OUTER_CAVITY_FRAC`), structural vs. text/dimension-bar separation, multi-stroke hole coalescing
   - `vectorizer.py`: jitter-smoothed corner/curvature splitting, line/circle/arc/spline fitting (`fit_circle_kasa`, `fit_circle_taubin`), orthogonal & collinear cleanup, leader-tick pruning, `HoughCircles` fallback, and interactive shape conversion (`convert_selected_primitives`)
   - `ocr_dimensions.py`: multi-PSM Tesseract OCR (`--psm 7` / `--psm 6`), dimension unit/fraction/hand-print parsing, spatial binding & outlier-filtered calibration
-  - `editing.py`: GUI-free review-dialog editing helpers: px↔mm mapping (`PxMmMapper`), draw-tool shape builders (line / rectangle / circle / 3-point arc / slot), endpoint + Shift H/V snapping, rubber-band preview polylines, `delete_primitives`, per-hole `convert_selection_grouped`, and the deep-copy snapshot `EditHistory` (undo/redo, 100 steps)
+  - `editing.py`: GUI-free review-dialog editing helpers: px↔mm mapping (`PxMmMapper`), draw-tool shape builders (line / rectangle / circle / 3-point arc / slot), `delete_primitives`, per-hole `convert_selection_grouped`, and the deep-copy snapshot `EditHistory` (undo/redo, 100 steps; `UndoHistory[EditSnapshot]`). Snapping / preview / H/V helpers are re-exported from `cad_core/sketch/draw_tools.py`.
   - `pipeline.py`: `SketchIngestPipeline`, `SketchToCadBinder` (proportional X/Y pre-scaling, `(0,0)` origin normalization, interior hole clearance guard, named parameters, divergence fallback), `ingest_to_part_document`
 - **`ui_desktop/`** — Qt 6 desktop GUI:
-  - `app.py`, `main_window.py` (`CadMainWindow`), `vtk_viewport.py`, `feature_tree.py`, `inspector.py`
+  - `app.py`, `main_window.py` (`CadMainWindow`: sketch mode state machine, Sketch menu/toolbars, document undo/redo), `viewport.py`, `feature_tree.py`, `inspector.py`
+  - `sketch_mode.py`: sketch-mode presentation only (`SketchOverlay` VTK actors on an overlay renderer layer, `SketchPanel` with the "DOF remaining" readout and dimension table)
   - `sketch_import_dialog.py`: background `QThread` import & review dialog with ~14 px picking, hover/selection halos, left-drag rubber-band box selection, Shapes conversion toolbar, Draw toolbar (Select / Line / Rectangle / Circle / Arc / Slot), Undo / Redo (`Ctrl+Z`, `Ctrl+Y` / `Ctrl+Shift+Z`), Delete Selected, and batch hole/dimension assignment; editing logic lives in `sketch_ingest/editing.py`
-- **`tests/`** & **`tests/fixtures/`** — `pytest` suite (`test_units.py`, `test_sketch_solver.py`, `test_modeling.py`, `test_print_export.py`, `test_sketch_ingest.py`, `test_sketch_editing.py`, `test_ui_smoke.py`).
+- **`tests/`** & **`tests/fixtures/`** — `pytest` suite (`test_units.py`, `test_sketch_solver.py`, `test_modeling.py`, `test_print_export.py`, `test_sketch_ingest.py`, `test_sketch_editing.py`, `test_ui_smoke.py`, `test_sketch_mode_core.py`, `test_ui_sketch_mode.py`).
 
 ## 4. Mandatory Verification
 - Always run the full test suite after making changes:

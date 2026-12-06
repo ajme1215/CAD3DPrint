@@ -7,18 +7,34 @@ Everything here is pure geometry and bookkeeping on ``IngestResult`` data, so it
 * Draw-on-canvas shape builders (line, rectangle, circle, 3-point arc, slot) that emit the same
   ``VectorLine`` / ``VectorCircle`` / ``VectorArc`` primitives the vectorizer produces.
 * Draw-tool snapping (endpoint snap within the pick tolerance, Shift H/V ortho constraint) and the live
-  rubber-band preview polylines.
-* Primitive deletion, Shapes-conversion grouping, and a capped deep-copy snapshot undo/redo history.
+  rubber-band preview polylines (re-exported from the shared ``cad_core.sketch.draw_tools``).
+* Primitive deletion, Shapes-conversion grouping, and a capped deep-copy snapshot undo/redo history
+  (``EditHistory`` is the generic ``cad_core.undo.UndoHistory`` over ``EditSnapshot``).
 """
 
 from __future__ import annotations
 
 import copy
 import math
-from collections import deque
 from dataclasses import dataclass, field
 from typing import Callable, Iterable, Sequence
 
+from cad_core.sketch.draw_tools import (
+    DRAW_TOOL_STEPS,
+    DRAW_TOOLS,
+    circumcircle_3pts as _circumcircle_3pts,
+    constrain_hv,
+    dist as _dist,
+    draw_points_required,
+    passes_through_ccw as _passes_through_ccw,
+    point_to_line_distance as _point_to_line_distance,
+    preview_polylines,
+    slot_corner_points as _slot_corner_points,
+    snap_draw_point,
+    step_allows_hv,
+    step_snaps_to_endpoints,
+)
+from cad_core.undo import UNDO_LIMIT, UndoHistory
 from sketch_ingest.contracts import (
     DimensionBinding,
     DimensionCallout,
@@ -28,50 +44,18 @@ from sketch_ingest.contracts import (
     VectorLine,
     VectorSpline,
 )
-from sketch_ingest.vectorizer import _circumcircle_3pts, _next_primitive_id, convert_selected_primitives
+from sketch_ingest.vectorizer import _next_primitive_id, convert_selected_primitives
 
 PointPx = tuple[float, float]
 PointMm = tuple[float, float]
 Primitive = VectorLine | VectorCircle | VectorArc | VectorSpline
 
-# Click roles per draw tool, in click order:
-#   "point"   - a geometric point: snaps to existing endpoints and may be Shift-constrained to H/V
-#   "radius"  - circle rim point: only its distance from the center matters
-#   "through" - 3-point arc pass-through point: sets the bulge between the start and end points
-#   "width"   - slot side point: twice its distance from the center axis is the slot width
-DRAW_TOOL_STEPS: dict[str, tuple[str, ...]] = {
-    "line": ("point", "point"),
-    "rectangle": ("point", "point"),
-    "circle": ("point", "radius"),
-    "arc": ("point", "point", "through"),
-    "slot": ("point", "point", "width"),
-}
-DRAW_TOOLS: tuple[str, ...] = tuple(DRAW_TOOL_STEPS)
-
-# Shift = H/V applies to the second defining point of a line, an arc chord, or a slot axis.
-# (A rectangle is axis-aligned by construction; H/V on its opposite corner would make it degenerate.)
-_HV_STEPS: frozenset[tuple[str, int]] = frozenset({("line", 1), ("arc", 1), ("slot", 1)})
+# Draw-tool click roles, Shift H/V steps, snapping, previews and arc/slot geometry live in the shared
+# GUI-free module ``cad_core.sketch.draw_tools`` (also used by the main window's sketch mode) and are
+# re-exported here unchanged. The generic undo history lives in ``cad_core.undo``.
 
 # Shapes smaller than this in image pixels are rejected as accidental double-clicks.
 MIN_DRAW_SIZE_PX: float = 2.0
-
-UNDO_LIMIT: int = 100
-
-
-def draw_points_required(kind: str) -> int:
-    """Number of canvas clicks that complete a shape of the given draw tool."""
-    return len(DRAW_TOOL_STEPS[kind.lower()])
-
-
-def step_snaps_to_endpoints(kind: str, step: int) -> bool:
-    """True when click number ``step`` (0-based) of ``kind`` snaps to existing endpoints."""
-    roles = DRAW_TOOL_STEPS[kind.lower()]
-    return 0 <= step < len(roles) and roles[step] == "point"
-
-
-def step_allows_hv(kind: str, step: int) -> bool:
-    """True when Shift constrains click number ``step`` (0-based) of ``kind`` to H/V from the previous click."""
-    return (kind.lower(), step) in _HV_STEPS
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,67 +77,6 @@ class PxMmMapper:
 
     def length_to_mm(self, length_px: float) -> float:
         return float(length_px) * self.mm_per_px
-
-
-# ---------------------------------------------------------------------------
-# Small geometry helpers
-# ---------------------------------------------------------------------------
-
-
-def _dist(a: Sequence[float], b: Sequence[float]) -> float:
-    return math.hypot(float(b[0]) - float(a[0]), float(b[1]) - float(a[1]))
-
-
-def _point_to_line_distance(p: Sequence[float], a: Sequence[float], b: Sequence[float]) -> float:
-    """Perpendicular distance from p to the infinite line through a and b."""
-    dx, dy = float(b[0]) - float(a[0]), float(b[1]) - float(a[1])
-    length = math.hypot(dx, dy)
-    if length <= 1e-12:
-        return _dist(p, a)
-    return abs(dx * (float(p[1]) - float(a[1])) - dy * (float(p[0]) - float(a[0]))) / length
-
-
-def _passes_through_ccw(center: Sequence[float], start: Sequence[float], through: Sequence[float], end: Sequence[float]) -> bool:
-    """True when the arc start -> end that contains ``through`` runs counter-clockwise (math-positive)."""
-    cx, cy = float(center[0]), float(center[1])
-    a0 = math.atan2(float(start[1]) - cy, float(start[0]) - cx)
-    am = math.atan2(float(through[1]) - cy, float(through[0]) - cx)
-    a1 = math.atan2(float(end[1]) - cy, float(end[0]) - cx)
-    d_ccw = (a1 - a0) % (2.0 * math.pi)
-    dm_ccw = (am - a0) % (2.0 * math.pi)
-    return 0.0 < dm_ccw < d_ccw
-
-
-def _sample_arc(
-    center: Sequence[float], radius: float, start: Sequence[float], through: Sequence[float], end: Sequence[float], steps: int = 32
-) -> list[PointPx]:
-    cx, cy = float(center[0]), float(center[1])
-    a0 = math.atan2(float(start[1]) - cy, float(start[0]) - cx)
-    a1 = math.atan2(float(end[1]) - cy, float(end[0]) - cx)
-    if _passes_through_ccw(center, start, through, end):
-        sweep = (a1 - a0) % (2.0 * math.pi)
-    else:
-        sweep = -((a0 - a1) % (2.0 * math.pi))
-    return [
-        (cx + radius * math.cos(a0 + sweep * (i / steps)), cy + radius * math.sin(a0 + sweep * (i / steps)))
-        for i in range(steps + 1)
-    ]
-
-
-def _slot_corner_points(
-    c1: Sequence[float], c2: Sequence[float], half_width: float
-) -> tuple[PointPx, PointPx, PointPx, PointPx, tuple[float, float]]:
-    """Return slot side points p1..p4 (right side c1->c2, then left side c2->c1) and the axis unit vector."""
-    ux, uy = float(c2[0]) - float(c1[0]), float(c2[1]) - float(c1[1])
-    length = math.hypot(ux, uy)
-    ux, uy = ux / length, uy / length
-    nx, ny = uy, -ux  # right-hand normal (math-positive axes)
-    r = float(half_width)
-    p1 = (float(c1[0]) + r * nx, float(c1[1]) + r * ny)
-    p2 = (float(c2[0]) + r * nx, float(c2[1]) + r * ny)
-    p3 = (float(c2[0]) - r * nx, float(c2[1]) - r * ny)
-    p4 = (float(c1[0]) - r * nx, float(c1[1]) - r * ny)
-    return p1, p2, p3, p4, (ux, uy)
 
 
 # ---------------------------------------------------------------------------
@@ -266,45 +189,9 @@ def preview_polylines_px(kind: str, points_px: Sequence[Sequence[float]]) -> lis
     """Live rubber-band preview polylines (image px) for committed clicks plus the current cursor point.
 
     Returns an empty list while fewer than 2 points are known or when the partial shape is degenerate.
+    Thin alias of ``cad_core.sketch.draw_tools.preview_polylines`` (the geometry is unit-agnostic).
     """
-    tool = kind.strip().lower()
-    pts: list[PointPx] = [(float(p[0]), float(p[1])) for p in points_px][: draw_points_required(tool)]
-    if len(pts) < 2:
-        return []
-    if tool == "line":
-        return [[pts[0], pts[1]]]
-    if tool == "rectangle":
-        (ax, ay), (bx, by) = pts[0], pts[1]
-        return [[(ax, ay), (bx, ay), (bx, by), (ax, by), (ax, ay)]]
-    if tool == "circle":
-        r = _dist(pts[0], pts[1])
-        if r <= 1e-9:
-            return []
-        cx, cy = pts[0]
-        return [[(cx + r * math.cos(2.0 * math.pi * i / 72), cy + r * math.sin(2.0 * math.pi * i / 72)) for i in range(73)]]
-    if tool == "arc":
-        if len(pts) == 2 or _point_to_line_distance(pts[2], pts[0], pts[1]) < 1e-6:
-            return [[pts[0], pts[1]]]
-        circ = _circumcircle_3pts(pts[0], pts[2], pts[1])
-        if circ is None:
-            return [[pts[0], pts[1]]]
-        cx, cy, r = circ
-        return [_sample_arc((cx, cy), r, pts[0], pts[2], pts[1])]
-    if tool == "slot":
-        if len(pts) == 2 or _dist(pts[0], pts[1]) <= 1e-9:
-            return [[pts[0], pts[1]]]
-        half_w = _point_to_line_distance(pts[2], pts[0], pts[1])
-        if half_w <= 1e-9:
-            return [[pts[0], pts[1]]]
-        p1, p2, p3, p4, (ux, uy) = _slot_corner_points(pts[0], pts[1], half_w)
-        cap2_mid = (pts[1][0] + half_w * ux, pts[1][1] + half_w * uy)
-        cap1_mid = (pts[0][0] - half_w * ux, pts[0][1] - half_w * uy)
-        outline = [p1, p2]
-        outline.extend(_sample_arc(pts[1], half_w, p2, cap2_mid, p3)[1:])
-        outline.append(p4)
-        outline.extend(_sample_arc(pts[0], half_w, p4, cap1_mid, p1)[1:])
-        return [outline]
-    raise ValueError(f"Unsupported draw tool: {kind!r}")
+    return preview_polylines(kind, points_px)
 
 
 # ---------------------------------------------------------------------------
@@ -327,45 +214,6 @@ def collect_snap_endpoints_px(result: IngestResult) -> list[PointPx]:
             pts.append(mapper.to_px(sp.control_points_mm[0]))
             pts.append(mapper.to_px(sp.control_points_mm[-1]))
     return pts
-
-
-def constrain_hv(anchor: Sequence[float], pt: Sequence[float]) -> PointPx:
-    """Project ``pt`` onto the horizontal or vertical line through ``anchor``, whichever is closer."""
-    dx = float(pt[0]) - float(anchor[0])
-    dy = float(pt[1]) - float(anchor[1])
-    if abs(dx) >= abs(dy):
-        return (float(pt[0]), float(anchor[1]))
-    return (float(anchor[0]), float(pt[1]))
-
-
-def snap_draw_point(
-    raw: Sequence[float],
-    *,
-    endpoints: Iterable[Sequence[float]] = (),
-    tolerance_px: float = 0.0,
-    anchor: Sequence[float] | None = None,
-    constrain: bool = False,
-) -> tuple[PointPx, str]:
-    """Resolve a draw click: nearest endpoint within ``tolerance_px`` wins, else optional H/V constraint.
-
-    Endpoint snap takes priority over the H/V constraint (as object snaps override ortho mode in CAD),
-    because exact endpoint coincidence is what closes a sketch profile. Ties resolve to the first
-    endpoint in iteration order, so the result is deterministic. Returns (point, "endpoint" | "hv" | "").
-    """
-    rx, ry = float(raw[0]), float(raw[1])
-    best: PointPx | None = None
-    best_d = float("inf")
-    if tolerance_px > 0.0:
-        for ep in endpoints:
-            d = math.hypot(float(ep[0]) - rx, float(ep[1]) - ry)
-            if d <= tolerance_px and d < best_d:
-                best_d = d
-                best = (float(ep[0]), float(ep[1]))
-    if best is not None:
-        return best, "endpoint"
-    if constrain and anchor is not None:
-        return constrain_hv(anchor, (rx, ry)), "hv"
-    return (rx, ry), ""
 
 
 # ---------------------------------------------------------------------------
@@ -520,80 +368,11 @@ def restore_snapshot(result: IngestResult, snapshot: EditSnapshot) -> list[Dimen
     return list(copy.deepcopy(snapshot.rows))
 
 
-class EditHistory:
-    """Linear undo/redo history of committed snapshots, capped at ``limit`` undo steps.
+class EditHistory(UndoHistory[EditSnapshot]):
+    """Linear undo/redo history of committed ``EditSnapshot`` states, capped at ``limit`` undo steps.
 
     ``commit`` is called *after* each edit with the new state; the previous current state becomes
     undoable and the redo branch is discarded. Committing a state equal to the current one is a no-op.
-    When more than ``limit`` steps exist, the oldest are dropped first.
+    When more than ``limit`` steps exist, the oldest are dropped first. (Implementation: the generic
+    ``cad_core.undo.UndoHistory``.)
     """
-
-    def __init__(self, initial: EditSnapshot | None = None, *, limit: int = UNDO_LIMIT) -> None:
-        if limit < 1:
-            raise ValueError("Undo history limit must be >= 1")
-        self._limit = int(limit)
-        self._undo: deque[EditSnapshot] = deque(maxlen=self._limit)
-        self._redo: list[EditSnapshot] = []
-        self._current: EditSnapshot | None = initial
-
-    @property
-    def limit(self) -> int:
-        return self._limit
-
-    @property
-    def current(self) -> EditSnapshot | None:
-        return self._current
-
-    @property
-    def can_undo(self) -> bool:
-        return bool(self._undo)
-
-    @property
-    def can_redo(self) -> bool:
-        return bool(self._redo)
-
-    @property
-    def undo_depth(self) -> int:
-        return len(self._undo)
-
-    @property
-    def redo_depth(self) -> int:
-        return len(self._redo)
-
-    @property
-    def undo_label(self) -> str:
-        """Label of the edit that ``undo`` would revert."""
-        return self._current.label if (self._undo and self._current is not None) else ""
-
-    @property
-    def redo_label(self) -> str:
-        """Label of the edit that ``redo`` would re-apply."""
-        return self._redo[-1].label if self._redo else ""
-
-    def reset(self, state: EditSnapshot | None) -> None:
-        self._undo.clear()
-        self._redo.clear()
-        self._current = state
-
-    def commit(self, state: EditSnapshot) -> bool:
-        if self._current is not None and state == self._current:
-            return False
-        if self._current is not None:
-            self._undo.append(self._current)
-        self._current = state
-        self._redo.clear()
-        return True
-
-    def undo(self) -> EditSnapshot | None:
-        if not self._undo or self._current is None:
-            return None
-        self._redo.append(self._current)
-        self._current = self._undo.pop()
-        return self._current
-
-    def redo(self) -> EditSnapshot | None:
-        if not self._redo or self._current is None:
-            return None
-        self._undo.append(self._current)
-        self._current = self._redo.pop()
-        return self._current

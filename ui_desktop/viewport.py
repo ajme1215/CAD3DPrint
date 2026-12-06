@@ -28,8 +28,39 @@ from vtkmodules.vtkRenderingCore import (  # noqa: E402
 )
 from vtkmodules.vtkInteractionWidgets import vtkOrientationMarkerWidget  # noqa: E402
 
+from cad_core.modeling.planes import SketchPlane
+from cad_core.sketch.picking import CameraState
 from cad_core.tessellation import DisplayMesh
 from cad_core.units import MM_PER_INCH, Unit
+
+
+def fill_polyline_polydata(
+    poly: vtkPolyData, polylines: list[np.ndarray], vertices: np.ndarray | None = None
+) -> None:
+    """Replace ``poly``'s contents with world polylines (each (N, 3), N >= 2) and optional vertex points."""
+    pts = vtkPoints()
+    lines = vtkCellArray()
+    verts = vtkCellArray()
+    idx = 0
+    for pl in polylines:
+        arr = np.asarray(pl, dtype=np.float64)
+        if arr.ndim != 2 or len(arr) < 2:
+            continue
+        lines.InsertNextCell(len(arr))
+        for p in arr:
+            pts.InsertNextPoint(float(p[0]), float(p[1]), float(p[2]))
+            lines.InsertCellPoint(idx)
+            idx += 1
+    if vertices is not None:
+        for p in np.asarray(vertices, dtype=np.float64).reshape(-1, 3):
+            pts.InsertNextPoint(float(p[0]), float(p[1]), float(p[2]))
+            verts.InsertNextCell(1)
+            verts.InsertCellPoint(idx)
+            idx += 1
+    poly.SetPoints(pts)
+    poly.SetLines(lines)
+    poly.SetVerts(verts)
+    poly.Modified()
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,7 +72,11 @@ class SelectionInfo:
 
 
 class _CadInteractorStyle(vtkInteractorStyleTrackballCamera):
-    """CAD navigation style: Left-click picks face/edge, Left/Right-drag orbits, Shift+drag/Middle-drag pans."""
+    """CAD navigation style: Left-click picks face/edge, Left/Right-drag orbits, Shift+drag/Middle-drag pans.
+
+    In sketch mode the left button never orbits: a left click is forwarded as a sketch click and every
+    mouse move as a sketch hover (display coordinates); right / middle drag still orbit / pan.
+    """
 
     def __init__(self, viewport: CadViewportWidget) -> None:
         super().__init__()
@@ -54,14 +89,32 @@ class _CadInteractorStyle(vtkInteractorStyleTrackballCamera):
         self.AddObserver("RightButtonReleaseEvent", self._on_right_up)
         self.AddObserver("MiddleButtonPressEvent", self._on_middle_down)
         self.AddObserver("MiddleButtonReleaseEvent", self._on_middle_up)
+        self.AddObserver("MouseMoveEvent", self._on_mouse_move)
+
+    def _on_mouse_move(self, obj: object, event: str) -> None:
+        if self._vp.sketch_input_enabled:
+            inter = self.GetInteractor()
+            x, y = inter.GetEventPosition()
+            self._vp.sketch_hovered.emit(float(x), float(y), bool(inter.GetShiftKey()))
+        self.OnMouseMove()
 
     def _on_left_down(self, obj: object, event: str) -> None:
         self._left_down = True
         self._press_pos = self.GetInteractor().GetEventPosition()
+        if self._vp.sketch_input_enabled:
+            return
         self.OnLeftButtonDown()
 
     def _on_left_up(self, obj: object, event: str) -> None:
-        pos = self.GetInteractor().GetEventPosition()
+        inter = self.GetInteractor()
+        pos = inter.GetEventPosition()
+        if self._vp.sketch_input_enabled:
+            if self._left_down:
+                self._left_down = False
+                self._vp.sketch_clicked.emit(
+                    float(pos[0]), float(pos[1]), bool(inter.GetShiftKey()), bool(inter.GetControlKey())
+                )
+            return
         self.OnLeftButtonUp()
         if self._left_down:
             self._left_down = False
@@ -97,6 +150,8 @@ class CadViewportWidget(QWidget):
     """Native hardware-accelerated OpenGL 3D CAD viewport."""
 
     entity_selected = Signal(object)  # emits SelectionInfo
+    sketch_clicked = Signal(float, float, bool, bool)  # display x, y (VTK, origin bottom-left), shift, ctrl
+    sketch_hovered = Signal(float, float, bool)  # display x, y, shift
 
     def __init__(self, parent: QWidget | None = None, *, init_vtk: bool = True) -> None:
         super().__init__(parent)
@@ -105,6 +160,8 @@ class CadViewportWidget(QWidget):
         self._selection_mode: str = "auto"
         self._unit: Unit = Unit.MM
         self._initialized = False
+        self.sketch_input_enabled = False
+        self._saved_camera: tuple | None = None
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -117,6 +174,16 @@ class CadViewportWidget(QWidget):
         self.renderer.SetBackground2(0.20, 0.24, 0.30)
         self.renderer.GradientBackgroundOn()
         self.vtk_widget.GetRenderWindow().AddRenderer(self.renderer)
+
+        # Overlay layer drawn after the model with a cleared depth buffer and the same camera: sketch-mode
+        # geometry stays visible even where it lies inside / under the solid.
+        self.overlay_renderer = vtkRenderer()
+        self.overlay_renderer.SetLayer(1)
+        self.overlay_renderer.SetActiveCamera(self.renderer.GetActiveCamera())
+        self.overlay_renderer.InteractiveOff()
+        self.overlay_renderer.PreserveColorBufferOn()
+        self.vtk_widget.GetRenderWindow().SetNumberOfLayers(2)
+        self.vtk_widget.GetRenderWindow().AddRenderer(self.overlay_renderer)
 
         # Primary shaded B-Rep mesh actor
         self._face_poly = vtkPolyData()
@@ -186,6 +253,19 @@ class CadViewportWidget(QWidget):
         self.renderer.AddActor(self._hl_face_actor)
         self.renderer.AddActor(self._hl_edge_actor)
 
+        # Finished sketches that no feature consumes yet (thin reference wires)
+        self._ref_sketch_poly = vtkPolyData()
+        self._ref_sketch_mapper = vtkPolyDataMapper()
+        self._ref_sketch_mapper.SetInputData(self._ref_sketch_poly)
+        self._ref_sketch_mapper.SetResolveCoincidentTopologyToPolygonOffset()
+        self._ref_sketch_mapper.SetRelativeCoincidentTopologyLineOffsetParameters(-2, -2)
+        self._ref_sketch_actor = vtkActor()
+        self._ref_sketch_actor.SetMapper(self._ref_sketch_mapper)
+        self._ref_sketch_actor.GetProperty().SetColor(0.95, 0.80, 0.35)
+        self._ref_sketch_actor.GetProperty().SetLineWidth(1.6)
+        self._ref_sketch_actor.PickableOff()
+        self.renderer.AddActor(self._ref_sketch_actor)
+
         self._rebuild_grid()
 
         self._picker = vtkCellPicker()
@@ -243,6 +323,83 @@ class CadViewportWidget(QWidget):
         self._grid_poly.SetPoints(pts)
         self._grid_poly.SetLines(lines)
         self._grid_poly.Modified()
+
+    # ------------------------------------------------------------------
+    # Sketch-mode support
+    # ------------------------------------------------------------------
+
+    def display_size(self) -> tuple[int, int]:
+        """Viewport size in display (device) pixels, the space interactor event positions live in."""
+        w, h = (int(v) for v in self.vtk_widget.GetRenderWindow().GetSize())
+        if self._initialized and w > 0 and h > 0:
+            return w, h
+        ratio = float(self.vtk_widget.devicePixelRatioF()) if hasattr(self.vtk_widget, "devicePixelRatioF") else 1.0
+        return max(1, int(round(self.vtk_widget.width() * ratio))), max(1, int(round(self.vtk_widget.height() * ratio)))
+
+    def camera_state(self) -> CameraState:
+        """Snapshot of the active VTK camera for GUI-free ray picking (``cad_core.sketch.picking``)."""
+        cam = self.renderer.GetActiveCamera()
+        w, h = self.display_size()
+        return CameraState(
+            position=tuple(float(v) for v in cam.GetPosition()),  # type: ignore[arg-type]
+            focal_point=tuple(float(v) for v in cam.GetFocalPoint()),  # type: ignore[arg-type]
+            view_up=tuple(float(v) for v in cam.GetViewUp()),  # type: ignore[arg-type]
+            width_px=w,
+            height_px=h,
+            parallel=bool(cam.GetParallelProjection()),
+            parallel_scale=float(cam.GetParallelScale()),
+            view_angle_deg=float(cam.GetViewAngle()),
+        )
+
+    def begin_sketch_view(self, plane: SketchPlane, center_uv: tuple[float, float], half_extent_mm: float) -> None:
+        """Save the camera, then look straight at ``plane`` (parallel projection, plane +Y up)."""
+        cam = self.renderer.GetActiveCamera()
+        if self._saved_camera is None:
+            self._saved_camera = (
+                cam.GetPosition(),
+                cam.GetFocalPoint(),
+                cam.GetViewUp(),
+                cam.GetParallelProjection(),
+                cam.GetParallelScale(),
+            )
+        half = max(float(half_extent_mm), 5.0)
+        pos, focal, up = plane.camera_pose(center_uv, distance=4.0 * half + 500.0)
+        cam.SetFocalPoint(*focal)
+        cam.SetPosition(*pos)
+        cam.SetViewUp(*up)
+        cam.ParallelProjectionOn()
+        cam.SetParallelScale(half)
+        self.renderer.ResetCameraClippingRange()
+        self._grid_actor.VisibilityOff()
+        self._face_actor.GetProperty().SetOpacity(0.35)
+        self.sketch_input_enabled = True
+        self.clear_selection()
+        self._render()
+
+    def end_sketch_view(self) -> None:
+        """Leave sketch mode: restore the saved camera, the world grid and the opaque model."""
+        self.sketch_input_enabled = False
+        cam = self.renderer.GetActiveCamera()
+        if self._saved_camera is not None:
+            pos, focal, up, parallel, scale = self._saved_camera
+            cam.SetPosition(*pos)
+            cam.SetFocalPoint(*focal)
+            cam.SetViewUp(*up)
+            cam.SetParallelProjection(parallel)
+            cam.SetParallelScale(scale)
+            self._saved_camera = None
+        self._grid_actor.VisibilityOn()
+        self._face_actor.GetProperty().SetOpacity(1.0)
+        self.renderer.ResetCameraClippingRange()
+        self._render()
+
+    def set_reference_sketches(self, polylines_world: list[np.ndarray]) -> None:
+        """Show finished sketch curves (world (N, 3) polylines) as thin reference wires."""
+        fill_polyline_polydata(self._ref_sketch_poly, polylines_world)
+        self._render()
+
+    def render(self) -> None:
+        self._render()
 
     def set_unit(self, unit: Unit) -> None:
         self._unit = unit
@@ -335,6 +492,7 @@ class CadViewportWidget(QWidget):
 
     def _handle_pick(self, x: int, y: int) -> None:
         if self._display_mesh is None:
+            self.entity_selected.emit(SelectionInfo(kind="none", entity_id=-1))
             return
 
         picked_edge_id: int | None = None

@@ -1,0 +1,700 @@
+"""GUI-free interactive sketch editing session (Phase 3A sketch mode).
+
+``SketchEditSession`` owns a *working copy* of a ``Sketch`` on a ``SketchPlane``. The document is not
+touched until ``build_feature`` is called at Finish Sketch, so Cancel simply drops the session.
+
+Every edit (drawing a shape, adding / changing a dimension, deleting) runs through ``_apply_edit``:
+
+1. snapshot the sketch,
+2. mutate it (shape -> points + entities + generated constraints, see ``build_shape``),
+3. run the existing bounded solver (``Sketch.solve``),
+4. roll back to the snapshot when the solve is CONFLICTING (diverged / contradictory constraints) or, for
+   manual dimensions, when the edit adds redundant equations; redundant *automatic* H/V constraints are
+   dropped instead of rejecting the drawn shape,
+5. commit the new state to the session's undo history.
+
+Constraint generation rules (``build_shape``):
+
+* Points within one shape are shared (rectangle corners, slot ends), so a shape is closed by construction.
+* A click that snapped onto an existing sketch point adds a ``CoincidentConstraint`` to it.
+* Line: Horizontal / Vertical when Shift forced it or the line came out exactly axis-aligned (snaps/grid).
+* Rectangle: 2 Horizontal + 2 Vertical. Circle: none. 3-point arc: none (the solver keeps it circular).
+* Slot: 2 side lines + 2 end arcs + 2 construction cap diameters; each center lies on its cap diameter
+  (the arc keeps it equidistant -> midpoint) and both diameters / the second side line are perpendicular
+  to the first side line: 5 DOF (two centers and the radius), tangent by construction. Shift on the axis
+  adds Horizontal / Vertical on the first side line.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from dataclasses import dataclass, field
+from typing import Iterable, Sequence
+
+from cad_core.modeling.features import SketchFeature
+from cad_core.modeling.planes import SketchPlane
+from cad_core.sketch import draw_tools
+from cad_core.sketch.constraints import (
+    AngleConstraint,
+    CoincidentConstraint,
+    ConcentricConstraint,
+    DiameterConstraint,
+    DistanceConstraint,
+    EqualConstraint,
+    FixedPointConstraint,
+    HorizontalConstraint,
+    HorizontalDistanceConstraint,
+    LineLengthConstraint,
+    ParallelConstraint,
+    PerpendicularConstraint,
+    PointOnCircleConstraint,
+    PointOnLineConstraint,
+    RadiusConstraint,
+    SketchConstraint,
+    TangentConstraint,
+    VerticalConstraint,
+    VerticalDistanceConstraint,
+)
+from cad_core.sketch.entities import SketchArc, SketchCircle, SketchLine, SketchSpline
+from cad_core.sketch.solver import DofAnalysis, Sketch, SolveResult, SolveStatus
+from cad_core.undo import UndoHistory
+from cad_core.units import Length
+
+Point2 = tuple[float, float]
+
+ORIGIN_POINT_ID = "origin"
+# Drawn shapes smaller than this (mm) are rejected as accidental double-clicks.
+MIN_SHAPE_SIZE_MM = 1e-3
+DIMENSION_KINDS = ("line_length", "diameter", "radius", "distance")
+
+
+# ---------------------------------------------------------------------------
+# Value types exchanged with the tool state machine and the UI
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class ClickInfo:
+    """One resolved draw click in sketch-plane mm: where it landed and how it was snapped."""
+
+    pos: Point2
+    snap_point_id: str | None = None  # existing sketch point it snapped onto (-> coincident)
+    hv: str | None = None  # "h" / "v" when Shift forced it horizontal / vertical to the previous click
+
+
+@dataclass(frozen=True, slots=True)
+class DimensionRequest:
+    """A dimension the user picked: ``kind`` in DIMENSION_KINDS, ``refs`` = entity id or two point ids."""
+
+    kind: str
+    refs: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class EditOutcome:
+    ok: bool
+    message: str
+    entity_ids: tuple[str, ...] = ()
+    constraint_ids: tuple[str, ...] = ()
+    dropped_constraint_ids: tuple[str, ...] = ()
+    solve: SolveResult | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SketchSnapshot:
+    """Canonical JSON of the sketch; equality ignores the label (for ``UndoHistory``)."""
+
+    data: str
+    label: str = field(default="", compare=False)
+
+
+@dataclass(slots=True)
+class BuiltShape:
+    """Result of ``build_shape``: what was added to the sketch and the constraints generated for it."""
+
+    point_ids: list[str]
+    entity_ids: list[str]
+    constraints: list[SketchConstraint]
+    auto_hv_ids: list[str]  # generated H/V constraints that may be dropped if redundant
+
+
+# ---------------------------------------------------------------------------
+# Constraint reference bookkeeping
+# ---------------------------------------------------------------------------
+
+
+def constraint_references(c: SketchConstraint) -> tuple[set[str], set[str]]:
+    """(point ids, entity ids) a constraint refers to directly."""
+    if isinstance(c, CoincidentConstraint):
+        return {c.point_a_id, c.point_b_id}, set()
+    if isinstance(c, FixedPointConstraint):
+        return {c.point_id}, set()
+    if isinstance(c, (HorizontalConstraint, VerticalConstraint, LineLengthConstraint)):
+        return set(), {c.line_id}
+    if isinstance(c, (PerpendicularConstraint, ParallelConstraint, AngleConstraint)):
+        return set(), {c.line_a_id, c.line_b_id}
+    if isinstance(c, (TangentConstraint, EqualConstraint, ConcentricConstraint)):
+        return set(), {c.entity_a_id, c.entity_b_id}
+    if isinstance(c, PointOnLineConstraint):
+        return {c.point_id}, {c.line_id}
+    if isinstance(c, PointOnCircleConstraint):
+        return {c.point_id}, {c.circle_or_arc_id}
+    if isinstance(c, (DistanceConstraint, HorizontalDistanceConstraint, VerticalDistanceConstraint)):
+        return {c.point_a_id, c.point_b_id}, set()
+    if isinstance(c, (RadiusConstraint, DiameterConstraint)):
+        return set(), {c.entity_id}
+    return set(), set()
+
+
+def dimension_value_mm(c: SketchConstraint) -> float | None:
+    """Driving value of a length-type dimensional constraint in mm (None for non-length constraints)."""
+    if isinstance(c, (DistanceConstraint, HorizontalDistanceConstraint, VerticalDistanceConstraint)):
+        return c.distance.mm
+    if isinstance(c, LineLengthConstraint):
+        return c.length.mm
+    if isinstance(c, RadiusConstraint):
+        return c.radius.mm
+    if isinstance(c, DiameterConstraint):
+        return c.diameter.mm
+    return None
+
+
+def _new_constraint_id(sketch: Sketch, prefix: str, taken: set[str]) -> str:
+    existing = {c.id for c in sketch.constraints} | taken
+    while True:
+        cid = sketch._next_id(prefix)
+        if cid not in existing:
+            taken.add(cid)
+            return cid
+
+
+# ---------------------------------------------------------------------------
+# Shape -> entities + constraints
+# ---------------------------------------------------------------------------
+
+
+def build_shape(sketch: Sketch, kind: str, clicks: Sequence[ClickInfo]) -> BuiltShape:
+    """Add the points/entities of a completed draw-tool shape to ``sketch``; return them plus the generated
+    constraints (not yet added). Raises ValueError for degenerate input. See the module docstring."""
+    tool = kind.strip().lower()
+    if tool not in draw_tools.DRAW_TOOL_STEPS:
+        raise ValueError(f"Unsupported draw tool: {kind!r}")
+    need = draw_tools.draw_points_required(tool)
+    if len(clicks) != need:
+        raise ValueError(f"{tool.title()} needs {need} points, got {len(clicks)}.")
+    pts = [(float(c.pos[0]), float(c.pos[1])) for c in clicks]
+    taken: set[str] = set()
+    constraints: list[SketchConstraint] = []
+    auto_hv: list[str] = []
+
+    def coincide(new_pid: str, click: ClickInfo) -> None:
+        if click.snap_point_id and click.snap_point_id in sketch.points and click.snap_point_id != new_pid:
+            constraints.append(CoincidentConstraint(_new_constraint_id(sketch, "c_coin", taken), new_pid, click.snap_point_id))
+
+    def hv(line_id: str, which: str) -> None:
+        if which == "h":
+            cid = _new_constraint_id(sketch, "c_h", taken)
+            constraints.append(HorizontalConstraint(cid, line_id))
+        else:
+            cid = _new_constraint_id(sketch, "c_v", taken)
+            constraints.append(VerticalConstraint(cid, line_id))
+        auto_hv.append(cid)
+
+    if tool == "line":
+        if draw_tools.dist(pts[0], pts[1]) < MIN_SHAPE_SIZE_MM:
+            raise ValueError("Line is too short.")
+        p0 = sketch.add_point(*pts[0])
+        p1 = sketch.add_point(*pts[1])
+        ln = sketch.add_line(p0, p1)
+        coincide(p0.id, clicks[0])
+        coincide(p1.id, clicks[1])
+        direction = clicks[1].hv
+        if direction is None:
+            if abs(pts[1][1] - pts[0][1]) <= 1e-9:
+                direction = "h"
+            elif abs(pts[1][0] - pts[0][0]) <= 1e-9:
+                direction = "v"
+        if direction:
+            hv(ln.id, direction)
+        return BuiltShape([p0.id, p1.id], [ln.id], constraints, auto_hv)
+
+    if tool == "rectangle":
+        (ax, ay), (cx, cy) = pts
+        if abs(cx - ax) < MIN_SHAPE_SIZE_MM or abs(cy - ay) < MIN_SHAPE_SIZE_MM:
+            raise ValueError("Rectangle needs a non-zero width and height.")
+        a = sketch.add_point(ax, ay)
+        b = sketch.add_point(cx, ay)
+        c = sketch.add_point(cx, cy)
+        d = sketch.add_point(ax, cy)
+        lines = [sketch.add_line(a, b), sketch.add_line(b, c), sketch.add_line(c, d), sketch.add_line(d, a)]
+        coincide(a.id, clicks[0])
+        coincide(c.id, clicks[1])
+        constraints.append(HorizontalConstraint(_new_constraint_id(sketch, "c_h", taken), lines[0].id))
+        constraints.append(VerticalConstraint(_new_constraint_id(sketch, "c_v", taken), lines[1].id))
+        constraints.append(HorizontalConstraint(_new_constraint_id(sketch, "c_h", taken), lines[2].id))
+        constraints.append(VerticalConstraint(_new_constraint_id(sketch, "c_v", taken), lines[3].id))
+        return BuiltShape([a.id, b.id, c.id, d.id], [ln.id for ln in lines], constraints, auto_hv)
+
+    if tool == "circle":
+        r = draw_tools.dist(pts[0], pts[1])
+        if r < MIN_SHAPE_SIZE_MM:
+            raise ValueError("Circle radius is too small.")
+        ctr = sketch.add_point(*pts[0])
+        circ = sketch.add_circle(ctr, r)
+        coincide(ctr.id, clicks[0])
+        return BuiltShape([ctr.id], [circ.id], constraints, auto_hv)
+
+    if tool == "arc":
+        start, end, through = pts
+        if draw_tools.dist(start, end) < MIN_SHAPE_SIZE_MM:
+            raise ValueError("Arc start and end points coincide.")
+        circ = draw_tools.circumcircle_3pts(start, through, end)
+        if circ is None or draw_tools.point_to_line_distance(through, start, end) < MIN_SHAPE_SIZE_MM:
+            raise ValueError("Arc points are collinear; click a pass-through point off the chord.")
+        cx, cy, _ = circ
+        ccw = draw_tools.passes_through_ccw((cx, cy), start, through, end)
+        ctr = sketch.add_point(cx, cy)
+        ps = sketch.add_point(*start)
+        pe = sketch.add_point(*end)
+        arc = sketch.add_arc(ctr, ps, pe, ccw=ccw)
+        coincide(ps.id, clicks[0])
+        coincide(pe.id, clicks[1])
+        return BuiltShape([ctr.id, ps.id, pe.id], [arc.id], constraints, auto_hv)
+
+    # Slot: cap centers c1, c2 and a side point setting the half width
+    c1_pt, c2_pt, side = pts
+    if draw_tools.dist(c1_pt, c2_pt) < MIN_SHAPE_SIZE_MM:
+        raise ValueError("Slot centers coincide.")
+    half_w = draw_tools.point_to_line_distance(side, c1_pt, c2_pt)
+    if 2.0 * half_w < MIN_SHAPE_SIZE_MM:
+        raise ValueError("Slot width is too small.")
+    p1, p2, p3, p4, _ = draw_tools.slot_corner_points(c1_pt, c2_pt, half_w)
+    c1 = sketch.add_point(*c1_pt)
+    c2 = sketch.add_point(*c2_pt)
+    q1, q2, q3, q4 = (sketch.add_point(*p) for p in (p1, p2, p3, p4))
+    l1 = sketch.add_line(q1, q2)
+    a1 = sketch.add_arc(c2, q2, q3, ccw=True)
+    l2 = sketch.add_line(q3, q4)
+    a2 = sketch.add_arc(c1, q4, q1, ccw=True)
+    # Construction cap diameters (q2-q3 through c2, q4-q1 through c1). They make the slot a *regular*
+    # constraint system: line/arc distance tangency is singular exactly at the tangent point (a double
+    # root), which would hide the true DOF. They are also handy targets for a slot-width dimension.
+    e2 = sketch.add_line(q2, q3, construction=True)
+    e1 = sketch.add_line(q4, q1, construction=True)
+    coincide(c1.id, clicks[0])
+    coincide(c2.id, clicks[1])
+    constraints.append(PointOnLineConstraint(_new_constraint_id(sketch, "c_pol", taken), c2.id, e2.id))
+    constraints.append(PointOnLineConstraint(_new_constraint_id(sketch, "c_pol", taken), c1.id, e1.id))
+    constraints.append(PerpendicularConstraint(_new_constraint_id(sketch, "c_perp", taken), l1.id, e2.id))
+    constraints.append(PerpendicularConstraint(_new_constraint_id(sketch, "c_perp", taken), l1.id, e1.id))
+    constraints.append(PerpendicularConstraint(_new_constraint_id(sketch, "c_perp", taken), l2.id, e2.id))
+    if clicks[1].hv:
+        hv(l1.id, clicks[1].hv)
+    return BuiltShape(
+        [c1.id, c2.id, q1.id, q2.id, q3.id, q4.id],
+        [l1.id, a1.id, l2.id, a2.id, e2.id, e1.id],
+        constraints,
+        auto_hv,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Geometry queries on a sketch
+# ---------------------------------------------------------------------------
+
+
+def _arc_geometry(sketch: Sketch, arc: SketchArc) -> tuple[Point2, float, float, float]:
+    """(center, radius, start angle, signed sweep) of an arc; sweep > 0 is CCW."""
+    c = sketch.points[arc.center_id]
+    s = sketch.points[arc.start_id]
+    e = sketch.points[arc.end_id]
+    r = math.hypot(s.x - c.x, s.y - c.y)
+    a0 = math.atan2(s.y - c.y, s.x - c.x)
+    a1 = math.atan2(e.y - c.y, e.x - c.x)
+    if arc.ccw:
+        sweep = (a1 - a0) % (2.0 * math.pi) or 2.0 * math.pi
+    else:
+        sweep = -((a0 - a1) % (2.0 * math.pi) or 2.0 * math.pi)
+    return (c.x, c.y), r, a0, sweep
+
+
+def entity_polyline(sketch: Sketch, entity_id: str, steps: int = 48) -> list[Point2]:
+    """Sampled 2D polyline of an entity in sketch mm (for display and picking)."""
+    ent = sketch.entities[entity_id]
+    if isinstance(ent, SketchLine):
+        a, b = sketch.points[ent.start_id], sketch.points[ent.end_id]
+        return [(a.x, a.y), (b.x, b.y)]
+    if isinstance(ent, SketchCircle):
+        c = sketch.points[ent.center_id]
+        n = max(steps, 24) + 24
+        return [(c.x + ent.radius * math.cos(2 * math.pi * i / n), c.y + ent.radius * math.sin(2 * math.pi * i / n)) for i in range(n + 1)]
+    if isinstance(ent, SketchArc):
+        (cx, cy), r, a0, sweep = _arc_geometry(sketch, ent)
+        return [(cx + r * math.cos(a0 + sweep * i / steps), cy + r * math.sin(a0 + sweep * i / steps)) for i in range(steps + 1)]
+    pts = [sketch.points[pid] for pid in ent.control_point_ids]
+    poly = [(p.x, p.y) for p in pts]
+    if ent.closed and poly:
+        poly.append(poly[0])
+    return poly
+
+
+def distance_to_entity(sketch: Sketch, entity_id: str, p: Point2) -> float:
+    """Distance (mm) from a sketch-plane point to an entity's curve."""
+    ent = sketch.entities[entity_id]
+    if isinstance(ent, SketchLine):
+        a, b = sketch.points[ent.start_id], sketch.points[ent.end_id]
+        return draw_tools.point_to_segment_distance(p, (a.x, a.y), (b.x, b.y))
+    if isinstance(ent, SketchCircle):
+        c = sketch.points[ent.center_id]
+        return abs(math.hypot(p[0] - c.x, p[1] - c.y) - ent.radius)
+    if isinstance(ent, SketchArc):
+        (cx, cy), r, a0, sweep = _arc_geometry(sketch, ent)
+        ang = math.atan2(p[1] - cy, p[0] - cx)
+        rel = (ang - a0) % (2 * math.pi) if sweep > 0 else (a0 - ang) % (2 * math.pi)
+        if rel <= abs(sweep):
+            return abs(math.hypot(p[0] - cx, p[1] - cy) - r)
+        s, e = sketch.points[ent.start_id], sketch.points[ent.end_id]
+        return min(math.hypot(p[0] - s.x, p[1] - s.y), math.hypot(p[0] - e.x, p[1] - e.y))
+    poly = entity_polyline(sketch, entity_id)
+    return min(draw_tools.point_to_segment_distance(p, poly[i], poly[i + 1]) for i in range(len(poly) - 1)) if len(poly) > 1 else float("inf")
+
+
+# ---------------------------------------------------------------------------
+# Editing session
+# ---------------------------------------------------------------------------
+
+
+class SketchEditSession:
+    """Working copy of one sketch being edited in sketch mode, with solve/rollback and undo/redo."""
+
+    def __init__(
+        self,
+        plane: SketchPlane,
+        sketch: Sketch | None = None,
+        *,
+        feature_id: str | None = None,
+        name: str = "Sketch",
+        max_nfev: int = 300,
+    ) -> None:
+        self.plane = plane
+        self.feature_id = feature_id  # None -> Finish creates a new SketchFeature
+        self.name = name
+        self.max_nfev = int(max_nfev)
+        if sketch is None:
+            self.sketch = Sketch(id=feature_id or "sketch", name=name)
+        else:
+            self.sketch = Sketch.from_dict(json.loads(json.dumps(sketch.to_dict())))
+        # Fixed origin point: a snap target that anchors geometry (coincident -> fully constrained).
+        if ORIGIN_POINT_ID not in self.sketch.points:
+            self.sketch.add_point(0.0, 0.0, fixed=True, point_id=ORIGIN_POINT_ID)
+        self._dof: DofAnalysis | None = None
+        self.last_solve: SolveResult | None = None
+        if self.sketch.constraints:
+            self.last_solve = self.sketch.solve(max_nfev=self.max_nfev)
+        self.history: UndoHistory[SketchSnapshot] = UndoHistory(self.snapshot("Open Sketch"))
+        self._initial = self.history.current
+
+    # -- snapshots / undo ---------------------------------------------------
+
+    def snapshot(self, label: str = "") -> SketchSnapshot:
+        return SketchSnapshot(json.dumps(self.sketch.to_dict(), sort_keys=True), label)
+
+    def _restore(self, snap: SketchSnapshot) -> None:
+        self.sketch = Sketch.from_dict(json.loads(snap.data))
+        self._dof = None
+
+    @property
+    def dirty(self) -> bool:
+        return self.snapshot() != self._initial
+
+    def undo(self) -> bool:
+        state = self.history.undo()
+        if state is None:
+            return False
+        self._restore(state)
+        return True
+
+    def redo(self) -> bool:
+        state = self.history.redo()
+        if state is None:
+            return False
+        self._restore(state)
+        return True
+
+    # -- analysis -------------------------------------------------------------
+
+    def dof_analysis(self) -> DofAnalysis:
+        if self._dof is None:
+            self._dof = self.sketch.analyze_dof()
+        return self._dof
+
+    def constrained_entity_ids(self) -> set[str]:
+        return self.sketch.fully_constrained_entity_ids(self.dof_analysis())
+
+    def dimensions(self) -> list[SketchConstraint]:
+        """Length-type dimensional constraints in creation order."""
+        return [c for c in self.sketch.constraints if dimension_value_mm(c) is not None]
+
+    def snap_points(self) -> list[tuple[str, Point2]]:
+        """Snap targets in deterministic order: the origin, then entity endpoints and centers."""
+        out: list[tuple[str, Point2]] = []
+        seen: set[str] = set()
+
+        def add(pid: str) -> None:
+            if pid in seen or pid not in self.sketch.points:
+                return
+            seen.add(pid)
+            p = self.sketch.points[pid]
+            out.append((pid, (p.x, p.y)))
+
+        add(ORIGIN_POINT_ID)
+        for ent in self.sketch.entities.values():
+            if isinstance(ent, SketchLine):
+                add(ent.start_id)
+                add(ent.end_id)
+            elif isinstance(ent, SketchArc):
+                add(ent.start_id)
+                add(ent.end_id)
+                add(ent.center_id)
+            elif isinstance(ent, SketchCircle):
+                add(ent.center_id)
+            elif isinstance(ent, SketchSpline) and ent.control_point_ids and not ent.closed:
+                add(ent.control_point_ids[0])
+                add(ent.control_point_ids[-1])
+        return out
+
+    def nearest_point(self, p: Point2, tol_mm: float) -> tuple[str, Point2] | None:
+        """Closest snap point within ``tol_mm`` (ties -> first in ``snap_points`` order)."""
+        best: tuple[str, Point2] | None = None
+        best_d = float("inf")
+        for pid, q in self.snap_points():
+            d = math.hypot(q[0] - p[0], q[1] - p[1])
+            if d <= tol_mm and d < best_d:
+                best, best_d = (pid, q), d
+        return best
+
+    def nearest_entity(self, p: Point2, tol_mm: float) -> str | None:
+        best: str | None = None
+        best_d = float("inf")
+        for eid in self.sketch.entities:
+            d = distance_to_entity(self.sketch, eid, p)
+            if d <= tol_mm and d < best_d:
+                best, best_d = eid, d
+        return best
+
+    def dimension_anchor(self, c: SketchConstraint) -> Point2:
+        """Where a dimension's label is drawn (sketch mm)."""
+        pts_ids, ent_ids = constraint_references(c)
+        sk = self.sketch
+        if isinstance(c, LineLengthConstraint) and c.line_id in sk.entities:
+            ln = sk.entities[c.line_id]
+            a, b = sk.points[ln.start_id], sk.points[ln.end_id]
+            return ((a.x + b.x) / 2.0, (a.y + b.y) / 2.0)
+        if isinstance(c, (DiameterConstraint, RadiusConstraint)) and c.entity_id in sk.entities:
+            ent = sk.entities[c.entity_id]
+            ctr = sk.points[ent.center_id]
+            if isinstance(ent, SketchCircle):
+                r = ent.radius
+            else:
+                s = sk.points[ent.start_id]
+                r = math.hypot(s.x - ctr.x, s.y - ctr.y)
+            return (ctr.x + r * math.sqrt(0.5), ctr.y + r * math.sqrt(0.5))
+        coords = [(sk.points[pid].x, sk.points[pid].y) for pid in sorted(pts_ids) if pid in sk.points]
+        if coords:
+            return (sum(q[0] for q in coords) / len(coords), sum(q[1] for q in coords) / len(coords))
+        return (0.0, 0.0)
+
+    def current_measure_mm(self, request: DimensionRequest) -> float:
+        """The geometry's current value for a dimension request (what the dimension starts at)."""
+        sk = self.sketch
+        if request.kind == "line_length":
+            ln = sk.entities[request.refs[0]]
+            assert isinstance(ln, SketchLine)
+            a, b = sk.points[ln.start_id], sk.points[ln.end_id]
+            return math.hypot(b.x - a.x, b.y - a.y)
+        if request.kind in ("diameter", "radius"):
+            ent = sk.entities[request.refs[0]]
+            if isinstance(ent, SketchCircle):
+                r = ent.radius
+            elif isinstance(ent, SketchArc):
+                c, s = sk.points[ent.center_id], sk.points[ent.start_id]
+                r = math.hypot(s.x - c.x, s.y - c.y)
+            else:
+                raise ValueError("Diameter/radius dimensions need a circle or an arc")
+            return 2.0 * r if request.kind == "diameter" else r
+        if request.kind == "distance":
+            a, b = sk.points[request.refs[0]], sk.points[request.refs[1]]
+            return math.hypot(b.x - a.x, b.y - a.y)
+        raise ValueError(f"Unknown dimension kind: {request.kind!r}")
+
+    def next_dimension_name(self) -> str:
+        names = {getattr(c, "name", None) for c in self.sketch.constraints}
+        i = 1
+        while f"d{i}" in names:
+            i += 1
+        return f"d{i}"
+
+    # -- the edit pipeline ------------------------------------------------------
+
+    def _redundancy(self) -> int:
+        return self.dof_analysis().redundant_equations
+
+    def _apply_edit(
+        self,
+        label: str,
+        mutate,
+        *,
+        reject_redundant: bool,
+    ) -> EditOutcome:
+        before = self.snapshot()
+        redundant_before = self._redundancy()
+        try:
+            info = mutate()
+        except (ValueError, KeyError) as exc:
+            self._restore(before)
+            return EditOutcome(False, f"{label} failed: {exc}")
+        entity_ids: tuple[str, ...] = tuple(info.get("entity_ids", ()))
+        constraint_ids: list[str] = list(info.get("constraint_ids", ()))
+        droppable: list[str] = list(info.get("droppable", ()))
+        dropped: list[str] = []
+
+        self._dof = None
+        res = self.sketch.solve(max_nfev=self.max_nfev)
+        if res.status == SolveStatus.CONFLICTING:
+            self._restore(before)
+            return EditOutcome(False, f"{label} rolled back: the solver could not satisfy the constraints ({res.message}).", solve=res)
+
+        # Redundant automatic constraints are dropped (newest first) instead of rejecting the edit.
+        while droppable and self._redundancy() > redundant_before:
+            cid = droppable.pop()
+            self.sketch.constraints = [c for c in self.sketch.constraints if c.id != cid]
+            dropped.append(cid)
+            if cid in constraint_ids:
+                constraint_ids.remove(cid)
+            self._dof = None
+        if reject_redundant and self._redundancy() > redundant_before:
+            self._restore(before)
+            return EditOutcome(False, f"{label} rolled back: it would over-constrain the sketch (redundant with existing constraints).", solve=res)
+
+        self.last_solve = self.sketch.last_solve
+        self.history.commit(self.snapshot(label))
+        return EditOutcome(
+            True,
+            f"{label}: {res.message}",
+            entity_ids=entity_ids,
+            constraint_ids=tuple(constraint_ids),
+            dropped_constraint_ids=tuple(dropped),
+            solve=self.sketch.last_solve,
+        )
+
+    # -- edits -------------------------------------------------------------------
+
+    def add_shape(self, kind: str, clicks: Sequence[ClickInfo]) -> EditOutcome:
+        def mutate() -> dict:
+            built = build_shape(self.sketch, kind, clicks)
+            for c in built.constraints:
+                self.sketch.add_constraint(c)
+            return {
+                "entity_ids": built.entity_ids,
+                "constraint_ids": [c.id for c in built.constraints],
+                "droppable": built.auto_hv_ids,
+            }
+
+        return self._apply_edit(f"Draw {kind.title()}", mutate, reject_redundant=False)
+
+    def add_dimension(self, request: DimensionRequest, value_mm: float | None = None, *, name: str | None = None) -> EditOutcome:
+        """Add a driving dimension. It starts at the current measure (no jump), then is set to ``value_mm``."""
+        label = f"Dimension ({request.kind.replace('_', ' ')})"
+
+        def mutate() -> dict:
+            if request.kind not in DIMENSION_KINDS:
+                raise ValueError(f"Unknown dimension kind {request.kind!r}")
+            for ref in request.refs:
+                if ref not in self.sketch.entities and ref not in self.sketch.points:
+                    raise KeyError(f"Unknown sketch reference {ref!r}")
+            target = self.current_measure_mm(request) if value_mm is None else float(value_mm)
+            if not math.isfinite(target) or target <= 0.0:
+                raise ValueError("Dimension value must be positive")
+            cid = _new_constraint_id(self.sketch, "c_dim", set())
+            dim_name = name or self.next_dimension_name()
+            val = Length.from_mm(target)
+            if request.kind == "line_length":
+                ent = self.sketch.entities[request.refs[0]]
+                if not isinstance(ent, SketchLine):
+                    raise ValueError("Length dimensions need a line")
+                c: SketchConstraint = LineLengthConstraint(cid, ent.id, val, name=dim_name)
+            elif request.kind == "diameter":
+                ent = self.sketch.entities[request.refs[0]]
+                if not isinstance(ent, (SketchCircle, SketchArc)):
+                    raise ValueError("Diameter dimensions need a circle or an arc")
+                c = DiameterConstraint(cid, ent.id, val, name=dim_name)
+            elif request.kind == "radius":
+                ent = self.sketch.entities[request.refs[0]]
+                if not isinstance(ent, (SketchCircle, SketchArc)):
+                    raise ValueError("Radius dimensions need a circle or an arc")
+                c = RadiusConstraint(cid, ent.id, val, name=dim_name)
+            else:
+                if len(request.refs) != 2 or request.refs[0] == request.refs[1]:
+                    raise ValueError("Distance dimensions need two different points")
+                c = DistanceConstraint(cid, request.refs[0], request.refs[1], val, name=dim_name)
+            self.sketch.add_constraint(c)
+            return {"constraint_ids": [cid]}
+
+        return self._apply_edit(label, mutate, reject_redundant=True)
+
+    def set_dimension_value(self, name_or_id: str, value_mm: float) -> EditOutcome:
+        def mutate() -> dict:
+            if not math.isfinite(value_mm) or value_mm <= 0.0:
+                raise ValueError("Dimension value must be positive")
+            if not self.sketch.set_dimension(name_or_id, Length.from_mm(float(value_mm))):
+                raise KeyError(f"No dimension {name_or_id!r}")
+            return {}
+
+        return self._apply_edit(f"Set {name_or_id}", mutate, reject_redundant=False)
+
+    def delete(self, entity_ids: Iterable[str] = (), constraint_ids: Iterable[str] = ()) -> EditOutcome:
+        """Delete entities (with their constraints and now-unused points) and/or constraints."""
+        ent_sel = {e for e in entity_ids if e in self.sketch.entities}
+        con_sel = set(constraint_ids)
+
+        def mutate() -> dict:
+            if not ent_sel and not any(c.id in con_sel for c in self.sketch.constraints):
+                raise ValueError("Nothing selected")
+            sk = self.sketch
+            removed_pts_candidates: set[str] = set()
+            for eid in ent_sel:
+                removed_pts_candidates.update(sk.entity_point_ids(eid))
+                del sk.entities[eid]
+            used: set[str] = {ORIGIN_POINT_ID}
+            for eid in sk.entities:
+                used.update(sk.entity_point_ids(eid))
+            dead_pts = {pid for pid in removed_pts_candidates if pid not in used}
+            for pid in dead_pts:
+                sk.points.pop(pid, None)
+            kept: list[SketchConstraint] = []
+            for c in sk.constraints:
+                p_refs, e_refs = constraint_references(c)
+                if c.id in con_sel or (p_refs & dead_pts) or (e_refs & ent_sel):
+                    continue
+                kept.append(c)
+            sk.constraints = kept
+            return {}
+
+        return self._apply_edit("Delete", mutate, reject_redundant=False)
+
+    # -- finish ---------------------------------------------------------------------
+
+    def build_feature(self, feature_id: str, name: str | None = None) -> SketchFeature:
+        """The finished ``SketchFeature`` (a copy; the unreferenced helper origin point is dropped)."""
+        sk = Sketch.from_dict(json.loads(json.dumps(self.sketch.to_dict())))
+        sk.id = feature_id
+        sk.name = name or self.name
+        referenced: set[str] = set()
+        for eid in sk.entities:
+            referenced.update(sk.entity_point_ids(eid))
+        for c in sk.constraints:
+            referenced.update(constraint_references(c)[0])
+        if ORIGIN_POINT_ID in sk.points and ORIGIN_POINT_ID not in referenced:
+            del sk.points[ORIGIN_POINT_ID]
+        return SketchFeature(id=feature_id, name=name or self.name, plane=self.plane, sketch=sk)

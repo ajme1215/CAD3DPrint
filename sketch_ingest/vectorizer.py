@@ -9,6 +9,7 @@ from typing import Sequence
 import cv2
 import numpy as np
 
+from cad_core.sketch.draw_tools import circumcircle_3pts as _circumcircle_3pts
 from sketch_ingest.contracts import (
     DimensionBinding,
     IngestResult,
@@ -1171,26 +1172,6 @@ def _order_selected_chains_mm(
         else:
             ordered = list(reversed(nxt)) + ordered
     return ordered
-
-
-def _circumcircle_3pts(
-    p1: tuple[float, float], p2: tuple[float, float], p3: tuple[float, float]
-) -> tuple[float, float, float] | None:
-    ax, ay = p1
-    bx, by = p2
-    cx, cy = p3
-    d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
-    if abs(d) < 1e-9:
-        return None
-    a2 = ax * ax + ay * ay
-    b2 = bx * bx + by * by
-    c2 = cx * cx + cy * cy
-    ux = (a2 * (by - cy) + b2 * (cy - ay) + c2 * (ay - by)) / d
-    uy = (a2 * (cx - bx) + b2 * (ax - cx) + c2 * (bx - ax)) / d
-    r = math.hypot(ax - ux, ay - uy)
-    if not math.isfinite(r) or r <= 1e-6:
-        return None
-    return (ux, uy, r)
 
 
 def _next_primitive_id(prefix: str, existing_ids: set[str]) -> str:

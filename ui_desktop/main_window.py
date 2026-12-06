@@ -2,35 +2,87 @@
 
 from __future__ import annotations
 
+import json
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Callable
 
+import numpy as np
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QAction
+from PySide6.QtGui import QAction, QActionGroup, QKeySequence
 from PySide6.QtWidgets import (
     QComboBox,
     QDockWidget,
     QFileDialog,
+    QInputDialog,
     QLabel,
     QMainWindow,
     QMessageBox,
+    QStackedWidget,
     QToolBar,
+    QWidget,
 )
 
 from cad_core.modeling.document import BuildResult, PartDocument
-from cad_core.modeling.features import ChamferFeature, EdgeSelector, FilletFeature
+from cad_core.modeling.features import (
+    ChamferFeature,
+    EdgeSelector,
+    ExtrudeFeature,
+    FilletFeature,
+    RevolveFeature,
+    SketchFeature,
+)
 from cad_core.modeling.operations import inspect_edge, inspect_face
+from cad_core.modeling.planes import SketchPlane
+from cad_core.sketch.editor import (
+    ORIGIN_POINT_ID,
+    DimensionRequest,
+    EditOutcome,
+    SketchEditSession,
+    entity_polyline,
+)
+from cad_core.sketch.picking import mm_per_pixel_on_plane, pick_on_plane, world_to_display
+from cad_core.sketch.tool_state import (
+    DIMENSION,
+    SELECT,
+    SKETCH_TOOLS,
+    DimensionAction,
+    DrawAction,
+    PreviewState,
+    SelectAction,
+    SketchToolState,
+)
 from cad_core.sample_parts import (
     create_flanged_pulley_document,
     create_mounting_bracket_document,
 )
 from cad_core.tessellation import PrintMesh, tessellate_shape
-from cad_core.units import DocumentUnits, Length, Unit
+from cad_core.undo import UndoHistory
+from cad_core.units import MM_PER_INCH, DocumentUnits, Length, Unit
 from print_export.exporters import export_3mf, export_step, export_stl
 from print_export.validator import validate_mesh
 from ui_desktop.feature_tree import FeatureTreeWidget
 from ui_desktop.inspector import PropertyInspectorWidget
 from ui_desktop.sketch_import_dialog import SketchImportDialog
+from ui_desktop.sketch_mode import SketchOverlay, SketchPanel
 from ui_desktop.viewport import CadViewportWidget, SelectionInfo
+
+# Screen-pixel pick / snap tolerance in sketch mode (same as the import dialog's draw tools).
+SKETCH_PICK_TOLERANCE_PX = 14.0
+
+DATUM_PLANES: dict[str, Callable[[], SketchPlane]] = {
+    "XY": SketchPlane.XY,
+    "XZ": SketchPlane.XZ,
+    "YZ": SketchPlane.YZ,
+}
+
+
+@dataclass(frozen=True, slots=True)
+class DocumentSnapshot:
+    """Canonical JSON of the document's name + feature tree (display units are not part of undo)."""
+
+    data: str
+    label: str = field(default="", compare=False)
 
 
 class CadMainWindow(QMainWindow):
@@ -65,12 +117,17 @@ class CadMainWindow(QMainWindow):
 
         # Right Dock: Property & Dimension Inspector
         self.inspector = PropertyInspectorWidget(self)
+        self.sketch_panel = SketchPanel(self)
+        self._right_stack = QStackedWidget(self)
+        self._right_stack.addWidget(self.inspector)
+        self._right_stack.addWidget(self.sketch_panel)
         right_dock = QDockWidget("Property & Dimension Inspector", self)
-        right_dock.setWidget(self.inspector)
+        right_dock.setWidget(self._right_stack)
+        self._right_dock = right_dock
         right_dock.setMinimumWidth(315)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, right_dock)
 
-        self.inspector.feature_modified.connect(self.rebuild_document)
+        self.inspector.feature_modified.connect(self._on_inspector_modified)
         self.inspector.add_fillet_on_edge_requested.connect(self._on_add_edge_fillet)
         self.inspector.add_chamfer_on_edge_requested.connect(self._on_add_edge_chamfer)
 
@@ -78,11 +135,40 @@ class CadMainWindow(QMainWindow):
         self._status_label = QLabel("Ready")
         self.statusBar().addWidget(self._status_label, 1)
 
+        # Sketch mode (Phase 3A): "idle" | "pick_face" | "editing"
+        self.sketch_state: str = "idle"
+        self.sketch_session: SketchEditSession | None = None
+        self.sketch_tools = SketchToolState()
+        self.sketch_selection: set[str] = set()
+        self._sketch_title = ""
+        self._saved_pick_mode = "auto"
+        self.last_sketch_outcome: EditOutcome | None = None
+        # Hook for the Dimension tool's value prompt: (request, current_mm) -> value_mm or None (cancel).
+        # None uses a QInputDialog in display units; tests replace it.
+        self.sketch_value_provider: Callable[[DimensionRequest, float], float | None] | None = None
+        # Hook for the unsaved-changes question at Cancel Sketch; None asks with a QMessageBox.
+        self.sketch_cancel_confirm: Callable[[], bool] | None = None
+        self.sketch_overlay = SketchOverlay(self.viewport.renderer, self.viewport.overlay_renderer)
+        self.viewport.sketch_clicked.connect(self.sketch_click_display)
+        self.viewport.sketch_hovered.connect(self.sketch_hover_display)
+        self.feature_tree.feature_edit_requested.connect(self._on_feature_edit_requested)
+        self.feature_tree.plane_sketch_requested.connect(self.start_sketch_on_plane)
+        self.sketch_panel.finish_requested.connect(self.finish_sketch)
+        self.sketch_panel.cancel_requested.connect(self.cancel_sketch)
+        self.sketch_panel.dimension_value_edited.connect(self.set_sketch_dimension_value)
+        self.sketch_panel.dimension_delete_requested.connect(self._on_delete_dimension)
+
+        # Document-level undo/redo (feature tree edits; a finished sketch is one step)
+        self.doc_history: UndoHistory[DocumentSnapshot] = UndoHistory()
+
         self._build_menus_and_toolbar()
         self.rebuild_document(reset_camera=True)
+        self._reset_doc_history()
 
     def _build_menus_and_toolbar(self) -> None:
         menubar = self.menuBar()
+        # Actions / widgets that change the document outside sketch mode; disabled while sketching
+        self._sketch_locked: list[QAction | QWidget] = [self.feature_tree]
 
         # File Menu
         file_menu = menubar.addMenu("&File")
@@ -125,10 +211,25 @@ class CadMainWindow(QMainWindow):
         act_exp_step.triggered.connect(lambda: self._export_dialog("step"))
         file_menu.addAction(act_exp_step)
 
+        self._sketch_locked.extend(a for a in file_menu.actions() if not a.isSeparator())
         file_menu.addSeparator()
         act_exit = QAction("Exit", self)
         act_exit.triggered.connect(self.close)
         file_menu.addAction(act_exit)
+
+        # Edit Menu: Undo / Redo go to the sketch while sketching, otherwise to the document
+        edit_menu = menubar.addMenu("&Edit")
+        self.act_undo = QAction("Undo", self)
+        self.act_undo.setShortcut(QKeySequence("Ctrl+Z"))
+        self.act_undo.triggered.connect(self.undo)
+        edit_menu.addAction(self.act_undo)
+        self.act_redo = QAction("Redo", self)
+        self.act_redo.setShortcuts([QKeySequence("Ctrl+Y"), QKeySequence("Ctrl+Shift+Z")])
+        self.act_redo.triggered.connect(self.redo)
+        edit_menu.addAction(self.act_redo)
+        for act in (self.act_undo, self.act_redo):
+            act.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+            self.addAction(act)
 
         # Model Menu
         model_menu = menubar.addMenu("&Model")
@@ -136,6 +237,94 @@ class CadMainWindow(QMainWindow):
         act_rebuild.setShortcut("F5")
         act_rebuild.triggered.connect(self.rebuild_document)
         model_menu.addAction(act_rebuild)
+        self._sketch_locked.append(act_rebuild)
+
+        # Sketch Menu
+        sketch_menu = menubar.addMenu("&Sketch")
+        self._act_new_sketch: dict[str, QAction] = {}
+        for plane_name in DATUM_PLANES:
+            act = QAction(f"New Sketch on {plane_name} Plane", self)
+            act.triggered.connect(lambda _=False, pn=plane_name: self.start_sketch_on_plane(pn))
+            sketch_menu.addAction(act)
+            self._act_new_sketch[plane_name] = act
+            self._sketch_locked.append(act)
+        self.act_sketch_on_face = QAction("Sketch on Face...", self)
+        self.act_sketch_on_face.triggered.connect(self.start_sketch_on_face)
+        sketch_menu.addAction(self.act_sketch_on_face)
+        self._sketch_locked.append(self.act_sketch_on_face)
+        sketch_menu.addSeparator()
+        self.act_finish_sketch = QAction("Finish Sketch", self)
+        self.act_finish_sketch.triggered.connect(self.finish_sketch)
+        sketch_menu.addAction(self.act_finish_sketch)
+        self.act_cancel_sketch = QAction("Cancel Sketch", self)
+        self.act_cancel_sketch.triggered.connect(lambda: self.cancel_sketch())
+        sketch_menu.addAction(self.act_cancel_sketch)
+
+        # Esc / Delete only act while sketching (Esc also cancels Sketch on Face picking)
+        self.act_sketch_escape = QAction("Cancel Current Shape / Select Tool", self)
+        self.act_sketch_escape.setShortcut(QKeySequence(Qt.Key.Key_Escape))
+        self.act_sketch_escape.triggered.connect(self.sketch_escape)
+        self.act_sketch_delete = QAction("Delete Selected", self)
+        self.act_sketch_delete.setShortcut(QKeySequence(Qt.Key.Key_Delete))
+        self.act_sketch_delete.triggered.connect(self.delete_sketch_selection)
+        for act in (self.act_sketch_escape, self.act_sketch_delete):
+            act.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+            self.addAction(act)
+
+        # Sketch toolbar (start a sketch) and Sketch Tools toolbar (visible while sketching)
+        sk_tb = QToolBar("Sketch", self)
+        sk_tb.setMovable(False)
+        for plane_name, act in self._act_new_sketch.items():
+            tb_act = QAction(f"Sketch {plane_name}", self)
+            tb_act.setToolTip(act.text())
+            tb_act.triggered.connect(act.trigger)
+            sk_tb.addAction(tb_act)
+            self._sketch_locked.append(tb_act)
+        tb_face = QAction("Sketch on Face", self)
+        tb_face.triggered.connect(self.act_sketch_on_face.trigger)
+        sk_tb.addAction(tb_face)
+        self._sketch_locked.append(tb_face)
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, sk_tb)
+        self.addToolBarBreak(Qt.ToolBarArea.TopToolBarArea)
+
+        self.sketch_toolbar = QToolBar("Sketch Tools", self)
+        self.sketch_toolbar.setMovable(False)
+        self._sketch_tool_group = QActionGroup(self)
+        self._sketch_tool_group.setExclusive(True)
+        self.sketch_tool_actions: dict[str, QAction] = {}
+        tool_labels = {
+            "select": "Select", "line": "Line", "rectangle": "Rectangle", "circle": "Circle",
+            "arc": "3-Pt Arc", "slot": "Slot", "dimension": "Dimension",
+        }
+        for tool in SKETCH_TOOLS:
+            act = QAction(tool_labels.get(tool, tool.title()), self)
+            act.setCheckable(True)
+            act.triggered.connect(lambda _=False, t=tool: self.set_sketch_tool(t))
+            self._sketch_tool_group.addAction(act)
+            self.sketch_toolbar.addAction(act)
+            self.sketch_tool_actions[tool] = act
+        self.sketch_tool_actions[SELECT].setChecked(True)
+        self.sketch_toolbar.addSeparator()
+        self.act_grid_snap = QAction("Grid Snap", self)
+        self.act_grid_snap.setCheckable(True)
+        self.act_grid_snap.setChecked(True)
+        self.act_grid_snap.toggled.connect(self._on_grid_snap_toggled)
+        self.sketch_toolbar.addAction(self.act_grid_snap)
+        self.sketch_toolbar.addSeparator()
+        tb_undo = QAction("Undo", self)
+        tb_undo.triggered.connect(self.undo)
+        self.sketch_toolbar.addAction(tb_undo)
+        tb_redo = QAction("Redo", self)
+        tb_redo.triggered.connect(self.redo)
+        self.sketch_toolbar.addAction(tb_redo)
+        tb_del = QAction("Delete", self)
+        tb_del.triggered.connect(self.delete_sketch_selection)
+        self.sketch_toolbar.addAction(tb_del)
+        self.sketch_toolbar.addSeparator()
+        self.sketch_toolbar.addAction(self.act_finish_sketch)
+        self.sketch_toolbar.addAction(self.act_cancel_sketch)
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.sketch_toolbar)
+        self.sketch_toolbar.setVisible(False)
 
         # View Menu
         view_menu = menubar.addMenu("&View")
@@ -201,6 +390,7 @@ class CadMainWindow(QMainWindow):
         self._cmb_units.addItem("in", Unit.INCH.value)
         self._cmb_units.currentIndexChanged.connect(self._on_unit_changed)
         tb.addWidget(self._cmb_units)
+        self._sketch_locked.append(self._cmb_units)
 
         tb.addSeparator()
         act_tb_import = QAction("Import Sketch", self)
@@ -222,8 +412,12 @@ class CadMainWindow(QMainWindow):
         act_tb_step = QAction("Export .STEP", self)
         act_tb_step.triggered.connect(lambda: self._export_dialog("step"))
         tb.addAction(act_tb_step)
+        self._sketch_locked.extend([act_tb_import, act_tb_val, act_tb_3mf, act_tb_stl, act_tb_step])
+        self._update_sketch_ui()
 
     def load_document(self, doc: PartDocument) -> None:
+        if self.sketch_state != "idle":
+            self._exit_sketch_mode()
         self.document = doc
         idx = self._cmb_units.findData(doc.units.display_unit.value)
         if idx >= 0:
@@ -231,6 +425,7 @@ class CadMainWindow(QMainWindow):
         self.inspector.clear_geometry_selection()
         self.inspector.set_feature(self.document, None)
         self.rebuild_document(reset_camera=True)
+        self._reset_doc_history()
 
     def _new_empty_document(self) -> None:
         self.load_document(PartDocument(name="New Part", units=DocumentUnits()))
@@ -250,6 +445,8 @@ class CadMainWindow(QMainWindow):
         if sel_fid is None and self.document.features:
             sel_fid = self.document.features[0].id
         self.inspector.set_feature(self.document, self.document.get_feature(sel_fid) if sel_fid else None)
+
+        self._update_reference_sketches()
 
         if result.shape is not None:
             disp_mesh, print_mesh = tessellate_shape(result.shape)
@@ -280,13 +477,22 @@ class CadMainWindow(QMainWindow):
     def _on_feature_suppressed(self, feature_id: str, suppressed: bool) -> None:
         self.document.set_suppressed(feature_id, suppressed)
         self.rebuild_document()
+        self._commit_document("Unsuppress Feature" if not suppressed else "Suppress Feature")
 
     def _on_feature_deleted(self, feature_id: str) -> None:
         self.document.remove_feature(feature_id)
         self.inspector.set_feature(self.document, None)
         self.rebuild_document()
+        self._commit_document("Delete Feature")
+
+    def _on_inspector_modified(self) -> None:
+        self.rebuild_document()
+        self._commit_document("Edit Feature")
 
     def _on_entity_selected(self, sel: SelectionInfo) -> None:
+        if self.sketch_state == "pick_face":
+            self._on_face_picked_for_sketch(sel)
+            return
         if self._last_build is None or self._last_build.shape is None or sel.kind == "none":
             self.inspector.clear_geometry_selection()
             return
@@ -313,6 +519,7 @@ class CadMainWindow(QMainWindow):
             )
         )
         self.rebuild_document()
+        self._commit_document("Add Fillet")
 
     def _on_add_edge_chamfer(self, edge_index: int, distance_mm: float) -> None:
         self._feature_seq += 1
@@ -327,6 +534,7 @@ class CadMainWindow(QMainWindow):
             )
         )
         self.rebuild_document()
+        self._commit_document("Add Chamfer")
 
     def _on_unit_changed(self) -> None:
         raw_val = self._cmb_units.currentData()
@@ -422,6 +630,477 @@ class CadMainWindow(QMainWindow):
             )
         except Exception as exc:
             QMessageBox.critical(self, "Export Failed", str(exc))
+
+    # ------------------------------------------------------------------
+    # Document-level undo / redo
+    # ------------------------------------------------------------------
+
+    def _doc_state(self, label: str = "") -> DocumentSnapshot:
+        data = self.document.to_dict()
+        payload = {"name": data["name"], "features": data["features"]}
+        return DocumentSnapshot(json.dumps(payload, sort_keys=True), label)
+
+    def _reset_doc_history(self) -> None:
+        self.doc_history.reset(self._doc_state("Open"))
+        self._update_undo_actions()
+
+    def _commit_document(self, label: str) -> bool:
+        """Record the document state after an edit as one undo step (no-op if nothing changed)."""
+        changed = self.doc_history.commit(self._doc_state(label))
+        self._update_undo_actions()
+        return changed
+
+    def _apply_doc_state(self, state: DocumentSnapshot) -> None:
+        payload = json.loads(state.data)
+        restored = PartDocument.from_dict(
+            {"name": payload["name"], "units": self.document.units.to_dict(), "features": payload["features"]}
+        )
+        self.document.name = restored.name
+        self.document.features = restored.features
+        self.inspector.set_feature(self.document, None)
+        self.rebuild_document()
+
+    def undo(self) -> bool:
+        """Ctrl+Z: undo the last sketch edit while sketching, else the last document edit."""
+        if self.sketch_state == "editing" and self.sketch_session is not None:
+            label = self.sketch_session.history.undo_label
+            if not self.sketch_session.undo():
+                return False
+            self.sketch_tools.clear_pending()
+            self.sketch_selection.clear()
+            self._refresh_sketch_view(f"Undo {label}")
+            return True
+        if self.sketch_state != "idle":
+            return False
+        label = self.doc_history.undo_label
+        state = self.doc_history.undo()
+        if state is None:
+            return False
+        self._apply_doc_state(state)
+        self._update_undo_actions()
+        self._status_label.setText(f"Undo {label}")
+        return True
+
+    def redo(self) -> bool:
+        """Ctrl+Y / Ctrl+Shift+Z: redo in the sketch while sketching, else in the document."""
+        if self.sketch_state == "editing" and self.sketch_session is not None:
+            label = self.sketch_session.history.redo_label
+            if not self.sketch_session.redo():
+                return False
+            self.sketch_tools.clear_pending()
+            self.sketch_selection.clear()
+            self._refresh_sketch_view(f"Redo {label}")
+            return True
+        if self.sketch_state != "idle":
+            return False
+        label = self.doc_history.redo_label
+        state = self.doc_history.redo()
+        if state is None:
+            return False
+        self._apply_doc_state(state)
+        self._update_undo_actions()
+        self._status_label.setText(f"Redo {label}")
+        return True
+
+    def _update_undo_actions(self) -> None:
+        if not hasattr(self, "act_undo"):
+            return
+        if self.sketch_state == "editing" and self.sketch_session is not None:
+            hist = self.sketch_session.history
+            scope = "Sketch"
+        else:
+            hist = self.doc_history
+            scope = ""
+        can_undo = hist.can_undo and self.sketch_state != "pick_face"
+        can_redo = hist.can_redo and self.sketch_state != "pick_face"
+        self.act_undo.setEnabled(can_undo)
+        self.act_redo.setEnabled(can_redo)
+        self.act_undo.setText(f"Undo {hist.undo_label}".strip() + (f" ({scope})" if scope and can_undo else ""))
+        self.act_redo.setText(f"Redo {hist.redo_label}".strip() + (f" ({scope})" if scope and can_redo else ""))
+
+    # ------------------------------------------------------------------
+    # Sketch mode: enter / leave
+    # ------------------------------------------------------------------
+
+    @property
+    def in_sketch_mode(self) -> bool:
+        return self.sketch_state == "editing"
+
+    def _next_sketch_id(self) -> tuple[str, str]:
+        ids = {f.id for f in self.document.features}
+        n = sum(1 for f in self.document.features if isinstance(f, SketchFeature)) + 1
+        while f"sk_{n}" in ids:
+            n += 1
+        return f"sk_{n}", f"Sketch {n}"
+
+    def start_sketch_on_plane(self, plane_name: str) -> bool:
+        """New Sketch on a datum plane ("XY", "XZ" or "YZ")."""
+        if self.sketch_state != "idle":
+            return False
+        factory = DATUM_PLANES.get(plane_name.strip().upper())
+        if factory is None:
+            self._status_label.setText(f"Unknown datum plane {plane_name!r}")
+            return False
+        _, name = self._next_sketch_id()
+        self._enter_sketch(SketchEditSession(factory(), name=name), f"{name} (new)")
+        return True
+
+    def start_sketch_on_face(self) -> bool:
+        """Sketch on Face: the next viewport click must pick a planar face (Esc cancels)."""
+        if self.sketch_state != "idle":
+            return False
+        if self._last_build is None or self._last_build.shape is None:
+            self._status_label.setText("Sketch on Face: there is no solid to pick a face on. Use a datum plane.")
+            return False
+        self.sketch_state = "pick_face"
+        self._saved_pick_mode = self.viewport._selection_mode
+        self.viewport.set_selection_mode("face")
+        self._update_sketch_ui()
+        self._status_label.setText("Sketch on Face: click a planar face (Esc cancels).")
+        return True
+
+    def _on_face_picked_for_sketch(self, sel: SelectionInfo) -> None:
+        if sel.kind != "face":
+            self._status_label.setText("Sketch on Face: no face under the cursor; click a planar face (Esc cancels).")
+            return
+        self.sketch_on_face_index(sel.entity_id)
+
+    def sketch_on_face_index(self, face_index: int) -> bool:
+        """Start a sketch on B-Rep face ``face_index`` of the current solid (non-planar faces are rejected)."""
+        if self.sketch_state not in ("idle", "pick_face") or self._last_build is None or self._last_build.shape is None:
+            return False
+        try:
+            plane = SketchPlane.from_shape_face(self._last_build.shape, face_index)
+        except ValueError:
+            self._status_label.setText(
+                f"Sketch on Face: face #{face_index} is not planar. Pick a planar face (Esc cancels)."
+            )
+            return False
+        except IndexError as exc:
+            self._status_label.setText(f"Sketch on Face: {exc}")
+            return False
+        if self.sketch_state == "pick_face":
+            self.viewport.set_selection_mode(self._saved_pick_mode)
+            self.sketch_state = "idle"
+        _, name = self._next_sketch_id()
+        self._enter_sketch(SketchEditSession(plane, name=name), f"{name} (new, on face #{face_index})")
+        return True
+
+    def _on_feature_edit_requested(self, feature_id: str) -> None:
+        feat = self.document.get_feature(feature_id)
+        if isinstance(feat, SketchFeature):
+            self.edit_sketch(feature_id)
+
+    def edit_sketch(self, feature_id: str) -> bool:
+        """Re-enter sketch mode on an existing SketchFeature (works on a copy until Finish)."""
+        if self.sketch_state != "idle":
+            return False
+        feat = self.document.get_feature(feature_id)
+        if not isinstance(feat, SketchFeature):
+            return False
+        session = SketchEditSession(feat.plane, feat.sketch, feature_id=feat.id, name=feat.name)
+        self._enter_sketch(session, f"Editing {feat.name}")
+        return True
+
+    def _sketch_view_extent(self, session: SketchEditSession) -> tuple[tuple[float, float], float]:
+        """Camera center (plane mm) and half extent: the sketch's geometry, else the model, else 60 mm."""
+        sk = session.sketch
+        pts = [(p.x, p.y) for pid, p in sk.points.items() if pid != ORIGIN_POINT_ID]
+        if pts:
+            arr = np.asarray(pts)
+            lo, hi = arr.min(axis=0), arr.max(axis=0)
+            radii = [e.radius for e in sk.entities.values() if hasattr(e, "radius")]
+            pad = max(radii) if radii else 0.0
+            half = 0.65 * float(max(hi[0] - lo[0], hi[1] - lo[1])) + pad + 10.0
+            return ((float(lo[0] + hi[0]) / 2.0, float(lo[1] + hi[1]) / 2.0), half)
+        if self._last_build is not None and self._last_build.metrics is not None:
+            m = self._last_build.metrics
+            lo3, hi3 = np.asarray(m.bbox_min_mm), np.asarray(m.bbox_max_mm)
+            corners = np.array([[x, y, z] for x in (lo3[0], hi3[0]) for y in (lo3[1], hi3[1]) for z in (lo3[2], hi3[2])])
+            uv = session.plane.to_local(corners)
+            lo, hi = uv.min(axis=0), uv.max(axis=0)
+            half = 0.65 * float(max(hi[0] - lo[0], hi[1] - lo[1])) + 10.0
+            return ((float(lo[0] + hi[0]) / 2.0, float(lo[1] + hi[1]) / 2.0), half)
+        return ((0.0, 0.0), 60.0)
+
+    def _enter_sketch(self, session: SketchEditSession, title: str) -> None:
+        self.sketch_session = session
+        self.sketch_state = "editing"
+        self._sketch_title = title
+        self.sketch_selection.clear()
+        self.sketch_tools = SketchToolState(grid_step_mm=self._grid_snap_step(), grid_snap=self.act_grid_snap.isChecked())
+        self.sketch_tool_actions[SELECT].setChecked(True)
+        center, half = self._sketch_view_extent(session)
+        self.viewport.begin_sketch_view(session.plane, center, half)
+        self.sketch_overlay.set_plane(session.plane, center, half, self.document.units.display_unit)
+        self._right_stack.setCurrentWidget(self.sketch_panel)
+        self._right_dock.setWindowTitle("Sketch")
+        self._update_sketch_ui()
+        self._update_reference_sketches()
+        self._refresh_sketch_view(f"Sketching on {session.plane.name}. Pick a tool from the Sketch Tools toolbar.")
+
+    def _exit_sketch_mode(self) -> None:
+        if self.sketch_state == "pick_face":
+            self.viewport.set_selection_mode(self._saved_pick_mode)
+        was_editing = self.sketch_state == "editing"
+        self.sketch_state = "idle"
+        self.sketch_session = None
+        self.sketch_selection.clear()
+        self.sketch_tools.clear_pending()
+        self.sketch_overlay.clear()
+        if was_editing:
+            self.viewport.end_sketch_view()
+        self._right_stack.setCurrentWidget(self.inspector)
+        self._right_dock.setWindowTitle("Property & Dimension Inspector")
+        self._update_sketch_ui()
+
+    def finish_sketch(self) -> str | None:
+        """Finish Sketch: create or update the SketchFeature, rebuild, and record one document undo step.
+
+        Returns the feature id, or None when there was nothing to finish (an empty new sketch is discarded).
+        """
+        if self.sketch_state != "editing" or self.sketch_session is None:
+            return None
+        session = self.sketch_session
+        fid = session.feature_id
+        if fid is not None:
+            old = self.document.get_feature(fid)
+            if not session.dirty or not isinstance(old, SketchFeature):
+                self._exit_sketch_mode()
+                self._update_reference_sketches()
+                self._status_label.setText(f"{session.name}: no changes.")
+                return fid
+            new_feat = session.build_feature(fid, old.name)
+            new_feat.suppressed = old.suppressed
+            idx = self.document.features.index(old)
+            self.document.features[idx] = new_feat
+            label = f"Edit {old.name}"
+        else:
+            if not session.sketch.entities:
+                self._exit_sketch_mode()
+                self._update_reference_sketches()
+                self._status_label.setText("Empty sketch discarded.")
+                return None
+            fid, name = self._next_sketch_id()
+            new_feat = session.build_feature(fid, name)
+            self.document.add_feature(new_feat)
+            label = f"Add {name}"
+        self._exit_sketch_mode()
+        self.rebuild_document()
+        self._commit_document(label)
+        item = self.feature_tree.item_for_feature(fid)
+        if item is not None:
+            self.feature_tree.tree.setCurrentItem(item)
+            self.inspector.set_feature(self.document, new_feat)
+        return fid
+
+    def cancel_sketch(self, confirm: bool = True) -> bool:
+        """Cancel Sketch (or a pending Sketch on Face pick): the document is left untouched."""
+        if self.sketch_state == "idle":
+            return False
+        if self.sketch_state == "editing" and confirm and self.sketch_session is not None and self.sketch_session.dirty:
+            if self.sketch_cancel_confirm is not None:
+                ok = self.sketch_cancel_confirm()
+            else:
+                ok = (
+                    QMessageBox.question(self, "Cancel Sketch", "Discard the changes made in this sketch?")
+                    == QMessageBox.StandardButton.Yes
+                )
+            if not ok:
+                return False
+        self._exit_sketch_mode()
+        self._update_reference_sketches()
+        self._status_label.setText("Sketch cancelled; the document is unchanged.")
+        return True
+
+    def _update_sketch_ui(self) -> None:
+        editing = self.sketch_state == "editing"
+        idle = self.sketch_state == "idle"
+        for obj in self._sketch_locked:
+            obj.setEnabled(idle)
+        self.sketch_toolbar.setVisible(editing)
+        self.act_finish_sketch.setEnabled(editing)
+        self.act_cancel_sketch.setEnabled(not idle)
+        self.act_sketch_escape.setEnabled(not idle)
+        self.act_sketch_delete.setEnabled(editing)
+        self._update_undo_actions()
+
+    def _update_reference_sketches(self) -> None:
+        """Draw finished sketches that no Extrude / Revolve consumes yet (so a new sketch stays visible)."""
+        consumed = {f.sketch_id for f in self.document.features if isinstance(f, (ExtrudeFeature, RevolveFeature))}
+        editing_id = self.sketch_session.feature_id if self.sketch_session is not None else None
+        polys: list[np.ndarray] = []
+        for f in self.document.features:
+            if not isinstance(f, SketchFeature) or f.suppressed or f.id in consumed or f.id == editing_id:
+                continue
+            for eid, ent in f.sketch.entities.items():
+                if ent.construction:
+                    continue
+                polys.append(f.plane.to_world(np.asarray(entity_polyline(f.sketch, eid))))
+        self.viewport.set_reference_sketches(polys)
+
+    # ------------------------------------------------------------------
+    # Sketch mode: tools and input
+    # ------------------------------------------------------------------
+
+    def _grid_snap_step(self) -> float:
+        return 1.0 if self.document.units.display_unit == Unit.MM else MM_PER_INCH / 16.0
+
+    def _on_grid_snap_toggled(self, on: bool) -> None:
+        self.sketch_tools.grid_snap = bool(on)
+
+    def set_sketch_tool(self, tool: str) -> None:
+        if self.sketch_state != "editing":
+            return
+        self.sketch_tools.set_tool(tool)
+        act = self.sketch_tool_actions.get(self.sketch_tools.tool)
+        if act is not None and not act.isChecked():
+            act.setChecked(True)
+        self.sketch_panel.set_prompt(self.sketch_tools.prompt())
+        if self.sketch_session is not None:
+            self.sketch_overlay.set_preview(self.sketch_session, None)
+        self.viewport.render()
+
+    def sketch_escape(self) -> None:
+        if self.sketch_state == "pick_face":
+            self._exit_sketch_mode()
+            self._status_label.setText("Sketch on Face cancelled.")
+            return
+        if self.sketch_state != "editing":
+            return
+        what = self.sketch_tools.escape()
+        if what == "select":
+            self.sketch_tool_actions[SELECT].setChecked(True)
+        elif what == "" and self.sketch_selection:
+            self.sketch_selection.clear()
+        self.sketch_panel.set_prompt(self.sketch_tools.prompt())
+        self._refresh_sketch_view()
+
+    def _tolerance_mm(self, x: float, y: float) -> float:
+        assert self.sketch_session is not None
+        return SKETCH_PICK_TOLERANCE_PX * mm_per_pixel_on_plane(self.viewport.camera_state(), self.sketch_session.plane, x, y)
+
+    def display_point_for_uv(self, u: float, v: float) -> tuple[float, float]:
+        """Display pixel (VTK convention) where sketch point (u, v) appears; the inverse of click picking."""
+        assert self.sketch_session is not None
+        return world_to_display(self.viewport.camera_state(), self.sketch_session.plane.to_world((u, v)))
+
+    def sketch_click_display(self, x: float, y: float, shift: bool = False, ctrl: bool = False) -> None:
+        """A left click in the viewport (display pixels) while sketching: ray -> plane -> active tool."""
+        if self.sketch_state != "editing" or self.sketch_session is None:
+            return
+        uv = pick_on_plane(self.viewport.camera_state(), self.sketch_session.plane, x, y)
+        if uv is None:
+            self._status_label.setText("The view is edge-on to the sketch plane; rotate back to pick on it.")
+            return
+        action = self.sketch_tools.click(self.sketch_session, uv, tol_mm=self._tolerance_mm(x, y), shift=shift, ctrl=ctrl)
+        if action is not None:
+            self._apply_sketch_action(action)
+        else:
+            self.sketch_hover_display(x, y, shift)
+        self.sketch_panel.set_prompt(self.sketch_tools.prompt())
+
+    def sketch_hover_display(self, x: float, y: float, shift: bool = False) -> None:
+        if self.sketch_state != "editing" or self.sketch_session is None:
+            return
+        uv = pick_on_plane(self.viewport.camera_state(), self.sketch_session.plane, x, y)
+        if uv is None:
+            return
+        tol = self._tolerance_mm(x, y)
+        preview = self.sketch_tools.hover(self.sketch_session, uv, tol_mm=tol, shift=shift)
+        self.sketch_overlay.set_preview(self.sketch_session, preview, marker_half_mm=tol * 0.4)
+        self.viewport.render()
+
+    def _apply_sketch_action(self, action: object) -> None:
+        assert self.sketch_session is not None
+        session = self.sketch_session
+        if isinstance(action, SelectAction):
+            if action.entity_id is None:
+                if not action.additive:
+                    self.sketch_selection.clear()
+            elif action.additive:
+                self.sketch_selection ^= {action.entity_id}
+            else:
+                self.sketch_selection = {action.entity_id}
+            self._refresh_sketch_view()
+            return
+        if isinstance(action, DrawAction):
+            outcome = session.add_shape(action.kind, list(action.clicks))
+            self._after_sketch_edit(outcome)
+            return
+        if isinstance(action, DimensionAction):
+            self.add_sketch_dimension(action.request)
+
+    def add_sketch_dimension(self, request: DimensionRequest) -> EditOutcome | None:
+        """Dimension tool result: ask for the value (display units), then add it with solve/rollback."""
+        assert self.sketch_session is not None
+        current = self.sketch_session.current_measure_mm(request)
+        value = self._request_dimension_value(request, current)
+        if value is None:
+            self._status_label.setText("Dimension cancelled.")
+            return None
+        outcome = self.sketch_session.add_dimension(request, value)
+        self._after_sketch_edit(outcome)
+        return outcome
+
+    def _request_dimension_value(self, request: DimensionRequest, current_mm: float) -> float | None:
+        if self.sketch_value_provider is not None:
+            return self.sketch_value_provider(request, current_mm)
+        units = self.document.units
+        kind = {"line_length": "Length", "diameter": "Diameter", "radius": "Radius", "distance": "Distance"}[request.kind]
+        val, ok = QInputDialog.getDouble(
+            self,
+            "Dimension",
+            f"{kind} ({units.display_unit.value}):",
+            units.to_display(current_mm),
+            units.to_display(1e-3),
+            units.to_display(1e6),
+            4,
+        )
+        return units.from_display(val).mm if ok else None
+
+    def set_sketch_dimension_value(self, constraint_id: str, value_mm: float) -> EditOutcome | None:
+        if self.sketch_state != "editing" or self.sketch_session is None:
+            return None
+        outcome = self.sketch_session.set_dimension_value(constraint_id, value_mm)
+        self._after_sketch_edit(outcome)
+        return outcome
+
+    def _on_delete_dimension(self, constraint_id: str) -> None:
+        if self.sketch_session is not None:
+            self._after_sketch_edit(self.sketch_session.delete(constraint_ids=[constraint_id]))
+
+    def delete_sketch_selection(self) -> EditOutcome | None:
+        if self.sketch_state != "editing" or self.sketch_session is None or not self.sketch_selection:
+            return None
+        outcome = self.sketch_session.delete(entity_ids=sorted(self.sketch_selection))
+        self.sketch_selection.clear()
+        self._after_sketch_edit(outcome)
+        return outcome
+
+    def _after_sketch_edit(self, outcome: EditOutcome) -> None:
+        msg = outcome.message
+        if outcome.dropped_constraint_ids:
+            msg += f" (skipped {len(outcome.dropped_constraint_ids)} redundant H/V constraint(s))"
+        self.last_sketch_outcome = outcome
+        self._refresh_sketch_view(msg)
+        # Rolled-back edits are reported in the sketch panel (red) and the status bar, not a modal box
+        self.sketch_panel.set_status_error(not outcome.ok)
+
+    def _refresh_sketch_view(self, status: str = "") -> None:
+        """Redraw the sketch overlay and the sketch panel (DOF readout, dimensions) after any change."""
+        if self.sketch_session is None:
+            return
+        session = self.sketch_session
+        self.sketch_selection &= set(session.sketch.entities)
+        self.sketch_overlay.update(session, self.document.units, selected=self.sketch_selection)
+        self.sketch_panel.refresh(session, self.document.units, title=self._sketch_title, status=status)
+        self.sketch_panel.set_prompt(self.sketch_tools.prompt())
+        dof = session.dof_analysis().dof
+        if status:
+            self._status_label.setText(f"{status} | DOF remaining: {dof}")
+        self._update_undo_actions()
+        self.viewport.render()
 
     def closeEvent(self, event) -> None:
         self.viewport.shutdown()

@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Sequence
+
+import numpy as np
 
 from OCP.BRepAdaptor import BRepAdaptor_Surface
 from OCP.GeomAbs import GeomAbs_Plane
-from OCP.TopoDS import TopoDS_Face
+from OCP.TopAbs import TopAbs_REVERSED
+from OCP.TopoDS import TopoDS_Face, TopoDS_Shape
 from OCP.gp import gp_Ax2, gp_Ax3, gp_Dir, gp_Pnt, gp_Vec
 
 from cad_core.units import Length
@@ -19,6 +22,12 @@ def _normalize(v: tuple[float, float, float]) -> tuple[float, float, float]:
     if mag < 1e-12:
         raise ValueError(f"Zero-length vector cannot be normalized: {v!r}")
     return (v[0] / mag, v[1] / mag, v[2] / mag)
+
+
+def _reject(v: tuple[float, float, float], n: tuple[float, float, float]) -> tuple[float, float, float]:
+    """Component of v perpendicular to the unit vector n."""
+    d = v[0] * n[0] + v[1] * n[1] + v[2] * n[2]
+    return (v[0] - d * n[0], v[1] - d * n[1], v[2] - d * n[2])
 
 
 def _cross(a: tuple[float, float, float], b: tuple[float, float, float]) -> tuple[float, float, float]:
@@ -90,20 +99,105 @@ class SketchPlane:
 
     @classmethod
     def from_planar_face(cls, face: TopoDS_Face, name: str = "FacePlane") -> SketchPlane:
+        """Sketch plane on a planar B-Rep face, with a deterministic, readable local frame.
+
+        * Normal: the face's outward normal (the surface normal, flipped for REVERSED faces), so an
+          Extrude in the NORMAL direction grows away from the solid.
+        * Origin: the world origin projected onto the plane, so a sketch on a top face at Z=h uses the
+          same X/Y coordinates as the XY datum plane.
+        * Axes: for faces closer to horizontal (|n.z| > cos 45 deg), local X is world +X projected
+          onto the plane; otherwise local Y is world +Z projected (sketch "up" is world up) and
+          X = Y x N. This reproduces the XY / XZ / YZ datum frames for faces parallel to them.
+
+        Raises ValueError for non-planar faces.
+        """
         adaptor = BRepAdaptor_Surface(face, True)
         if adaptor.GetType() != GeomAbs_Plane:
             raise ValueError("Selected face is not planar")
         pln = adaptor.Plane()
         ax3 = pln.Position()
         loc = ax3.Location()
-        n = ax3.Direction()
-        x = ax3.XDirection()
-        return cls(
-            origin_mm=(loc.X(), loc.Y(), loc.Z()),
-            normal=(n.X(), n.Y(), n.Z()),
-            x_dir=(x.X(), x.Y(), x.Z()),
-            name=name,
+        nd = ax3.Direction()
+        n = (nd.X(), nd.Y(), nd.Z())
+        if face.Orientation() == TopAbs_REVERSED:
+            n = (-n[0], -n[1], -n[2])
+        n = _normalize(n)
+        d = loc.X() * n[0] + loc.Y() * n[1] + loc.Z() * n[2]
+        origin = (d * n[0], d * n[1], d * n[2])
+        if abs(n[2]) > math.sqrt(0.5):
+            x_dir = _reject((1.0, 0.0, 0.0), n)
+        else:
+            y_dir = _normalize(_reject((0.0, 0.0, 1.0), n))
+            x_dir = _cross(y_dir, n)
+        return cls(origin_mm=origin, normal=n, x_dir=x_dir, name=name)
+
+    @classmethod
+    def from_shape_face(cls, shape: TopoDS_Shape, face_index: int, name: str | None = None) -> SketchPlane:
+        """Plane of the ``face_index``-th face (``get_indexed_faces`` order, as the viewport picks it)."""
+        from cad_core.modeling.operations import get_indexed_faces
+
+        faces = get_indexed_faces(shape)
+        if not 0 <= face_index < len(faces):
+            raise IndexError(f"Face index {face_index} out of range (shape has {len(faces)} faces)")
+        return cls.from_planar_face(faces[face_index], name=name or f"Face {face_index}")
+
+    # ------------------------------------------------------------------
+    # Plane <-> world transforms (numpy, batched) and ray picking
+    # ------------------------------------------------------------------
+
+    def to_world(self, uv: Sequence[Sequence[float]] | np.ndarray) -> np.ndarray:
+        """Map local (u, v) points, shape (N, 2) or (2,), to world XYZ (N, 3) or (3,)."""
+        arr = np.asarray(uv, dtype=np.float64)
+        single = arr.ndim == 1
+        arr = np.atleast_2d(arr)
+        out = (
+            np.asarray(self.origin_mm)[None, :]
+            + arr[:, 0:1] * np.asarray(self.x_dir)[None, :]
+            + arr[:, 1:2] * np.asarray(self.y_dir)[None, :]
         )
+        return out[0] if single else out
+
+    def to_local(self, xyz: Sequence[Sequence[float]] | np.ndarray) -> np.ndarray:
+        """Project world points, shape (N, 3) or (3,), onto the plane: local (u, v) (N, 2) or (2,)."""
+        arr = np.asarray(xyz, dtype=np.float64)
+        single = arr.ndim == 1
+        rel = np.atleast_2d(arr) - np.asarray(self.origin_mm)[None, :]
+        out = np.stack([rel @ np.asarray(self.x_dir), rel @ np.asarray(self.y_dir)], axis=1)
+        return out[0] if single else out
+
+    def signed_distance(self, xyz: Sequence[float]) -> float:
+        """Signed distance (mm) of a world point from the plane, positive on the normal side."""
+        return float(np.dot(np.asarray(xyz, dtype=np.float64) - np.asarray(self.origin_mm), np.asarray(self.normal)))
+
+    def intersect_ray(
+        self, origin: Sequence[float], direction: Sequence[float], *, allow_behind: bool = False
+    ) -> tuple[float, float] | None:
+        """Intersect a world ray with the plane; return the hit in local (u, v) mm, or None.
+
+        None when the ray is parallel to the plane (|n.d| < 1e-9 * |d|) or, unless ``allow_behind``,
+        when the hit lies behind the ray origin (t < 0).
+        """
+        o = np.asarray(origin, dtype=np.float64)
+        d = np.asarray(direction, dtype=np.float64)
+        n = np.asarray(self.normal)
+        denom = float(np.dot(n, d))
+        d_len = float(np.linalg.norm(d))
+        if d_len <= 1e-15 or abs(denom) < 1e-9 * d_len:
+            return None
+        t = float(np.dot(n, np.asarray(self.origin_mm) - o)) / denom
+        if t < 0.0 and not allow_behind:
+            return None
+        u, v = self.to_local(o + t * d)
+        return (float(u), float(v))
+
+    def camera_pose(
+        self, center_uv: Sequence[float] = (0.0, 0.0), distance: float = 500.0
+    ) -> tuple[tuple[float, float, float], tuple[float, float, float], tuple[float, float, float]]:
+        """(position, focal_point, view_up) looking straight down -normal at ``center_uv``, local +Y up."""
+        focal = self.to_3d_tuple(float(center_uv[0]), float(center_uv[1]))
+        n = self.normal
+        pos = (focal[0] + distance * n[0], focal[1] + distance * n[1], focal[2] + distance * n[2])
+        return pos, focal, self.y_dir
 
     def to_3d_tuple(self, x: float, y: float, z_local: float = 0.0) -> tuple[float, float, float]:
         yd = self.y_dir

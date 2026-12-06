@@ -30,7 +30,7 @@ from cad_core.sketch.entities import (
     SketchPoint,
     SketchSpline,
 )
-from cad_core.sketch.solver import Sketch, SolveResult, SolveStatus
+from cad_core.sketch.solver import DofAnalysis, Sketch, SolveResult, SolveStatus
 from cad_core.sketch.wire_builder import sketch_to_faces
 
 __all__ = [
@@ -40,6 +40,7 @@ __all__ = [
     "DiameterConstraint",
     "DimensionalConstraint",
     "DistanceConstraint",
+    "DofAnalysis",
     "EqualConstraint",
     "FixedPointConstraint",
     "HorizontalConstraint",
