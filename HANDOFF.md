@@ -8,16 +8,15 @@ state, the code map, known issues and the roadmap.
 ## 0. Cold-start checklist
 1. Read `GEMINI.md` (hard rules) and this file.
 2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`286 passed`**.
-3. **First:** the owner hand-tests the Phase 3A.5 fix round with the checklist in §4 ("Hand-test checklist"); fix
-   what they report. **Then:** Phase 3B — solids (§6). Propose a design to the owner before building, and
-   **never commit or push without the owner's approval.**
+3. **Next task:** improve the paper-sketch dimension-label OCR (§6 "NEXT"); **then** Phase 3B — solids. Propose a
+   design to the owner before building, and **never commit or push without the owner's approval.**
 
 ## 1. Current Status
 - **Workspace:** `C:\Projects\CAD3DPrint` · **Remote:** `https://github.com/ajme1215/CAD3DPrint.git` (public) · branch `main`.
 - **Phases done:** Phase 1 (core CAD engine, viewer, print export), Phase 2 (paper-sketch ingestion + review dialog),
   Phase 3A (interactive 2D sketching in the main window), **Phase 3A.5 (pro sketching UX)** and the **3A.5 hand-test
-  fix round (owner feedback items 1–12, groups A–D)** — **all committed locally, not pushed** (the owner decides when
-  to push). The fix round has **not been hand-tested yet** (see §0).
+  fix round (owner feedback items 1–12, groups A–D)** — hand-tested and **approved by the owner on 2026-12-06,
+  pushed to `origin/main`**.
 - **Tests:** **`286 passed`** (226 after 3A.5; the fix round added `test_handtest_fixes` 21, `test_sketch_commands`
   27, `test_ui_discoverability` 9, `test_import_drive_mode` 7, plus the ingest scoop-shim test). Usually ~15–21 s;
   during the fix round every full run took **4–5 min** (the slow process-launch state, §5 item 4).
@@ -25,8 +24,8 @@ state, the code map, known issues and the roadmap.
   milestone, `ff193ab` docs, `583c6c4` Phase 3A, then the Phase 3A.5 checkpoints `a7c3e4e` (step 1: solver core +
   drag), `a0c32a1` (minimal conflict core), `ea67e69` (step 2: inference + HUD), `ec9c470` (step 3: tools / modify /
   constraints), `18bbe5d` (step 4: UI wiring), then the hand-test fix round `0562de3` (A: bugs 1–7), `abf5ce2`
-  (B: layout 8–10), `b3e8fc9` (C: discoverability 11), `aca0b53` (D: dimension-driven import 12) and the HANDOFF
-  commit. History was rewritten once on 2026-12-05 to purge
+  (B: layout 8–10), `b3e8fc9` (C: discoverability 11), `aca0b53` (D: dimension-driven import 12), `947d8bb`
+  (HANDOFF) and the approval / roadmap HANDOFF commit, all pushed. History was rewritten once on 2026-12-05 to purge
   GPS photos (§5 item 3): the old ids `64cdc25` / `3c34dfa` / `40981d2` no longer exist, so any clone made before that
   must be re-cloned (or `git fetch` + `git reset --hard origin/main`).
 
@@ -263,9 +262,17 @@ Start: `.\.venv\Scripts\python.exe -m ui_desktop.app`.
 ---
 
 ## 6. Roadmap
-- **Phase 1, Phase 2, Phase 3A, Phase 3A.5 + hand-test fix round — Done** (committed locally, not pushed).
-- **NOW — owner hand-test** of the fix round (§4 checklist); fix what they find.
-- **NEXT — Phase 3B — solids:** interactive 3D feature authoring from sketches / picked faces and edges: **Extrude Boss / Cut**, **Hole**, **Fillet**, **Chamfer**, **Boolean Combine / Cut**, **Mirror / Pattern** (Extrude from a finished sketch is the natural first step: sketches already rebuild into faces). Fix §5 item 8 (face sketches following their face). Also from 3A.5: **linked sketch patterns** (editable count /
+- **Phase 1, Phase 2, Phase 3A, Phase 3A.5 + hand-test fix round — Done** (hand-tested, approved, pushed).
+- **NEXT — improve paper-sketch label OCR** (`sketch_ingest/ocr_dimensions.py`: `_prepare_ocr_crops`,
+  `_ocr_single_crop`, `parse_dimension_text`, `TesseractDimensionExtractor`). Today hand-printed labels are often
+  misread or missed (§5 item 6: IMG_5992 `7`, `GS 5 50 O Q` → 5.0) and the owner types them in by hand. Ideas, all
+  deterministic (Tesseract + OpenCV only, **no ML packages**): better crop preprocessing (deskew, stroke
+  thickening, adaptive threshold, padding / upscaling), digit-only whitelists / `--psm` choices per crop, voting
+  across crop variants, stricter plausibility checks against the bound line / circle size, and batching crops into
+  fewer Tesseract launches (also fixes the slow-run cost, §5 item 4). Measure first: build a small labelled set of
+  label crops from `IMG_5991` / `IMG_5992` / `tests/fixtures` and report read accuracy before and after; keep
+  `needs_review` for anything uncertain.
+- **THEN — Phase 3B — solids:** interactive 3D feature authoring from sketches / picked faces and edges: **Extrude Boss / Cut**, **Hole**, **Fillet**, **Chamfer**, **Boolean Combine / Cut**, **Mirror / Pattern** (Extrude from a finished sketch is the natural first step: sketches already rebuild into faces). Fix §5 item 8 (face sketches following their face). Also from 3A.5: **linked sketch patterns** (editable count /
   spacing) and rolling the model back while editing an older sketch (§5 item 9).
 - **Phase 3C — print tools:** 3D-printing–oriented tooling on top of `print_export/` (scope to be agreed with the owner).
 - **Phase 3D — polish:** overall UX / visual polish and robustness (scope to be agreed with the owner).
