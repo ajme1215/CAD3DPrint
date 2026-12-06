@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Callable
 
 import numpy as np
-from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QTimer
+from PySide6.QtCore import QEvent, QObject, QPoint, QSettings, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QGuiApplication, QKeyEvent, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -21,10 +21,12 @@ from PySide6.QtWidgets import (
     QLabel,
     QMainWindow,
     QLineEdit,
+    QMenu,
     QMessageBox,
     QPlainTextEdit,
     QTextEdit,
     QToolBar,
+    QVBoxLayout,
     QWidget,
 )
 
@@ -40,6 +42,18 @@ from cad_core.modeling.features import (
 from cad_core.modeling.operations import inspect_edge, inspect_face
 from cad_core.modeling.planes import SketchPlane
 from cad_core.sketch.annotations import dimension_at, entities_in_polygon, glyph_at
+from cad_core.sketch.commands import (
+    DIMENSION_TITLES,
+    SKETCH_COMMANDS,
+    ConstraintPick,
+    classify_ref,
+    describe_constraint,
+    describe_ref,
+    match_constraint,
+    rich_tooltip,
+    valid_constraints,
+    valid_dimensions,
+)
 from cad_core.sketch.editor import (
     CONSTRAINT_KINDS,
     ORIGIN_POINT_ID,
@@ -52,6 +66,7 @@ from cad_core.sketch.editor import (
 from cad_core.sketch.picking import mm_per_pixel_on_plane, pick_on_plane, world_to_display
 from cad_core.sketch.tool_state import (
     DIMENSION,
+    MODIFY_TOOLS,
     SELECT,
     SKETCH_TOOLS,
     DimensionAction,
@@ -74,6 +89,7 @@ from ui_desktop.feature_tree import FeatureTreeWidget
 from ui_desktop.inspector import PropertyInspectorWidget
 from ui_desktop.sketch_import_dialog import SketchImportDialog
 from ui_desktop.sketch_mode import HudWidget, InlineValueEditor, ShortcutsDialog, SketchOverlay, SketchPanel
+from ui_desktop.sketch_ui import CommandLine, HoverTip, QuickTipsPanel, SketchRibbon, command_icon
 from ui_desktop.viewport import CadViewportWidget, SelectionInfo
 
 # Screen-pixel pick / snap tolerance in sketch mode (same as the import dialog's draw tools).
@@ -131,7 +147,26 @@ class CadMainWindow(QMainWindow):
 
         # Central 3D viewport
         self.viewport = CadViewportWidget(self, init_vtk=init_vtk)
-        self.setCentralWidget(self.viewport)
+        # Centre: sketch tool panel (while sketching) / viewport / command prompt line
+        central = QWidget(self)
+        cbox = QVBoxLayout(central)
+        cbox.setContentsMargins(0, 0, 0, 0)
+        cbox.setSpacing(0)
+        cbox.addWidget(self.viewport, 1)
+        self.command_line = CommandLine(central)
+        cbox.addWidget(self.command_line)
+        self.setCentralWidget(central)
+        # Sketch tool panel: a title-less top dock spanning the whole window width (shown while sketching)
+        self.sketch_ribbon = SketchRibbon(self)
+        self.ribbon_dock = QDockWidget("Sketch Tools", self)
+        self.ribbon_dock.setObjectName("dock_sketch_tools")
+        self.ribbon_dock.setTitleBarWidget(QWidget(self.ribbon_dock))
+        self.ribbon_dock.setFeatures(QDockWidget.DockWidgetFeature.NoDockWidgetFeatures)
+        self.ribbon_dock.setWidget(self.sketch_ribbon)
+        self.setCorner(Qt.Corner.TopLeftCorner, Qt.DockWidgetArea.TopDockWidgetArea)
+        self.setCorner(Qt.Corner.TopRightCorner, Qt.DockWidgetArea.TopDockWidgetArea)
+        self.addDockWidget(Qt.DockWidgetArea.TopDockWidgetArea, self.ribbon_dock)
+        self.ribbon_dock.hide()
         self.viewport.entity_selected.connect(self._on_entity_selected)
 
         # Left Dock: Feature History Tree
@@ -202,6 +237,17 @@ class CadMainWindow(QMainWindow):
         self.inline_editor = InlineValueEditor(self.viewport)
         self.inline_editor.accepted.connect(self._on_inline_accepted)
         self.inline_editor.cancelled.connect(self._close_inline_editor)
+        self.hover_tip = HoverTip(self.viewport)
+        self.hover_tip_text = ""
+        self.constraint_pick: ConstraintPick | None = None  # "tool first, then pick" constraint command
+        self.last_context_menu: QMenu | None = None
+        # Persistent UI preferences (Quick tips dismissal)
+        self.settings = QSettings()
+        self.quick_tips = QuickTipsPanel(self.viewport)
+        self.quick_tips.dismissed.connect(self._on_quick_tips_dismissed)
+        self._quick_tips_closed = False
+        self.viewport.sketch_context_requested.connect(self.sketch_context_display)
+        self.command_line.shortcuts_requested.connect(self.show_shortcuts)
         self._sketch_sel_order: list[str] = []  # selection in click order (constraints need it)
         self._sketch_conflict_ids: tuple[str, ...] = ()  # constraints blamed by the last rolled-back edit
         self._sketch_press: dict | None = None  # left press in Select: display pos, uv, grab, mode
@@ -324,10 +370,12 @@ class CadMainWindow(QMainWindow):
         sketch_menu.addAction(self.act_sketch_on_face)
         self._sketch_locked.append(self.act_sketch_on_face)
         sketch_menu.addSeparator()
-        self.act_finish_sketch = QAction("Finish Sketch", self)
+        self.act_finish_sketch = QAction(command_icon("finish"), "Finish Sketch", self)
+        self.act_finish_sketch.setToolTip(rich_tooltip("finish"))
         self.act_finish_sketch.triggered.connect(self.finish_sketch)
         sketch_menu.addAction(self.act_finish_sketch)
-        self.act_cancel_sketch = QAction("Cancel Sketch", self)
+        self.act_cancel_sketch = QAction(command_icon("cancel"), "Cancel Sketch", self)
+        self.act_cancel_sketch.setToolTip(rich_tooltip("cancel"))
         self.act_cancel_sketch.triggered.connect(lambda: self.cancel_sketch())
         sketch_menu.addAction(self.act_cancel_sketch)
 
@@ -335,23 +383,26 @@ class CadMainWindow(QMainWindow):
         constraints_menu = sketch_menu.addMenu("Constraints")
         self.sketch_constraint_actions: dict[str, QAction] = {}
         for kind in CONSTRAINT_KINDS:
-            act = QAction(kind.title(), self)
-            act.setToolTip(f"{kind.title()}: apply to the selection (in click order)")
+            act = QAction(command_icon(kind), SKETCH_COMMANDS[kind].name, self)
+            act.setToolTip(rich_tooltip(kind) + "<br><i>Select first then click, or click then pick.</i>")
             act.triggered.connect(lambda _=False, k=kind: self.apply_sketch_constraint(k))
             constraints_menu.addAction(act)
             self.sketch_constraint_actions[kind] = act
-        self.act_toggle_construction = QAction("Toggle Construction (X)", self)
+        self.act_toggle_construction = QAction(command_icon("construction"), "Construction", self)
+        self.act_toggle_construction.setToolTip(rich_tooltip("construction"))
         self.act_toggle_construction.triggered.connect(self.toggle_sketch_construction)
         sketch_menu.addAction(self.act_toggle_construction)
-        self.act_linear_pattern = QAction("Linear Pattern...", self)
+        self.act_linear_pattern = QAction(command_icon("linear_pattern"), "Linear Pattern...", self)
+        self.act_linear_pattern.setToolTip(rich_tooltip("linear_pattern"))
         self.act_linear_pattern.triggered.connect(lambda: self.sketch_pattern("linear"))
         sketch_menu.addAction(self.act_linear_pattern)
-        self.act_circular_pattern = QAction("Circular Pattern...", self)
+        self.act_circular_pattern = QAction(command_icon("circular_pattern"), "Circular Pattern...", self)
+        self.act_circular_pattern.setToolTip(rich_tooltip("circular_pattern"))
         self.act_circular_pattern.triggered.connect(lambda: self.sketch_pattern("circular"))
         sketch_menu.addAction(self.act_circular_pattern)
         sketch_menu.addSeparator()
-        self.act_look_at = QAction("Look At Sketch Plane (N)", self)
-        self.act_look_at.setToolTip("Look At (N): view straight down onto the sketch plane")
+        self.act_look_at = QAction(command_icon("look_at"), "Look At", self)
+        self.act_look_at.setToolTip(rich_tooltip("look_at"))
         self.act_look_at.triggered.connect(self.look_at_sketch)
         sketch_menu.addAction(self.act_look_at)
 
@@ -367,8 +418,13 @@ class CadMainWindow(QMainWindow):
 
         help_menu = menubar.addMenu("&Help")
         self.act_shortcuts = QAction("Keyboard Shortcuts...", self)
+        self.act_shortcuts.setShortcut(QKeySequence("F1"))
+        self.act_shortcuts.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
         self.act_shortcuts.triggered.connect(self.show_shortcuts)
         help_menu.addAction(self.act_shortcuts)
+        self.act_quick_tips = QAction("Quick Tips", self)
+        self.act_quick_tips.triggered.connect(self.show_quick_tips)
+        help_menu.addAction(self.act_quick_tips)
 
         # Esc / Delete only act while sketching (Esc also cancels Sketch on Face picking)
         self.act_sketch_escape = QAction("Cancel Current Shape / Select Tool", self)
@@ -397,58 +453,66 @@ class CadMainWindow(QMainWindow):
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, sk_tb)
         self.addToolBarBreak(Qt.ToolBarArea.TopToolBarArea)
 
-        self.sketch_toolbar = QToolBar("Sketch Tools", self)
-        self.sketch_toolbar.setMovable(False)
+        # Sketch tool panel (visible while sketching): labeled groups, icon + text, wraps instead of hiding
         self._sketch_tool_group = QActionGroup(self)
         self._sketch_tool_group.setExclusive(True)
         self.sketch_tool_actions: dict[str, QAction] = {}
-        tool_labels = {
-            "select": "Select", "line": "Line", "rectangle": "Rectangle", "circle": "Circle",
-            "arc": "3-Pt Arc", "slot": "Slot", "dimension": "Dimension", "polyline": "Polyline",
-            "center_rectangle": "Center Rect", "polygon": "Polygon", "ellipse": "Ellipse", "spline": "Spline",
-            "trim": "Trim", "extend": "Extend", "fillet": "Fillet", "chamfer": "Chamfer", "offset": "Offset",
-            "mirror": "Mirror",
-        }
         for tool in SKETCH_TOOLS:
-            act = QAction(tool_labels.get(tool, tool.title()), self)
+            info = SKETCH_COMMANDS[tool]
+            act = QAction(command_icon(tool), info.name, self)
             act.setCheckable(True)
+            act.setToolTip(rich_tooltip(tool))
             act.triggered.connect(lambda _=False, t=tool: self.set_sketch_tool(t))
             self._sketch_tool_group.addAction(act)
-            self.sketch_toolbar.addAction(act)
             self.sketch_tool_actions[tool] = act
         self.sketch_tool_actions[SELECT].setChecked(True)
-        self.sketch_toolbar.addSeparator()
-        self.act_grid_snap = QAction("Grid Snap", self)
+        self.act_grid_snap = QAction(command_icon("grid_snap"), "Grid Snap", self)
+        self.act_grid_snap.setToolTip(rich_tooltip("grid_snap"))
         self.act_grid_snap.setCheckable(True)
         self.act_grid_snap.setChecked(True)
         self.act_grid_snap.toggled.connect(self._on_grid_snap_toggled)
-        self.sketch_toolbar.addAction(self.act_grid_snap)
-        self.sketch_toolbar.addSeparator()
-        tb_undo = QAction("Undo", self)
+        tb_undo = QAction(command_icon("undo"), "Undo", self)
+        tb_undo.setToolTip(rich_tooltip("undo"))
         tb_undo.triggered.connect(self.undo)
-        self.sketch_toolbar.addAction(tb_undo)
-        tb_redo = QAction("Redo", self)
+        tb_redo = QAction(command_icon("redo"), "Redo", self)
+        tb_redo.setToolTip(rich_tooltip("redo"))
         tb_redo.triggered.connect(self.redo)
-        self.sketch_toolbar.addAction(tb_redo)
-        tb_del = QAction("Delete", self)
+        tb_del = QAction(command_icon("delete"), "Delete", self)
+        tb_del.setToolTip(rich_tooltip("delete"))
         tb_del.triggered.connect(self.delete_sketch_selection)
-        self.sketch_toolbar.addAction(tb_del)
-        self.sketch_toolbar.addAction(self.act_look_at)
-        self.sketch_toolbar.addSeparator()
-        self.sketch_toolbar.addAction(self.act_finish_sketch)
-        self.sketch_toolbar.addAction(self.act_cancel_sketch)
-        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.sketch_toolbar)
-        self.sketch_toolbar.setVisible(False)
-        self.constraint_toolbar = QToolBar("Sketch Constraints", self)
-        self.constraint_toolbar.setMovable(False)
+        ta = self.sketch_tool_actions
+        rb = self.sketch_ribbon
+        draw = rb.add_group("Draw")
+        for key in ("line", "polyline", "rectangle", "circle", "arc", "polygon"):
+            draw.add_action(key, ta[key])
+        draw.add_menu(
+            "more_draw", "More", "spline", [ta["center_rectangle"], ta["ellipse"], ta["spline"], ta["slot"]],
+            "<b>More draw tools</b><br>Center rectangle, ellipse, spline, slot",
+        )
+        modify = rb.add_group("Modify")
+        for key in ("trim", "extend", "fillet", "chamfer", "offset", "mirror"):
+            modify.add_action(key, ta[key])
+        modify.add_action("construction", self.act_toggle_construction)
+        modify.add_menu(
+            "pattern", "Pattern", "linear_pattern", [self.act_linear_pattern, self.act_circular_pattern],
+            "<b>Pattern</b><br>Linear or circular copies of the selection",
+        )
+        constrain = rb.add_group("Constrain")
         for kind in CONSTRAINT_KINDS:
-            self.constraint_toolbar.addAction(self.sketch_constraint_actions[kind])
-        self.constraint_toolbar.addSeparator()
-        self.constraint_toolbar.addAction(self.act_toggle_construction)
-        self.constraint_toolbar.addAction(self.act_linear_pattern)
-        self.constraint_toolbar.addAction(self.act_circular_pattern)
-        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.constraint_toolbar)
-        self.constraint_toolbar.setVisible(False)
+            constrain.add_action(kind, self.sketch_constraint_actions[kind])
+        dim = rb.add_group("Dimension")
+        dim.add_action("dimension", ta["dimension"])
+        sk = rb.add_group("Sketch")
+        sk.add_action("select", ta[SELECT])
+        sk.add_action("look_at", self.act_look_at)
+        sk.add_action("grid_snap", self.act_grid_snap)
+        sk.add_action("finish", self.act_finish_sketch)
+        sk.add_action("cancel", self.act_cancel_sketch)
+        for key, act in (("undo", tb_undo), ("redo", tb_redo), ("delete", tb_del)):
+            sk.add_action(key, act, icon_only=True)
+        # names kept from the 3A toolbars: the panel, and its Constrain group
+        self.sketch_toolbar = rb
+        self.constraint_toolbar = constrain
 
         # View Menu
         view_menu = menubar.addMenu("&View")
@@ -569,6 +633,7 @@ class CadMainWindow(QMainWindow):
         else:
             self.sketch_dock.hide()
             self.inspector_dock.raise_()
+        self.ribbon_dock.setVisible(self.sketch_state == "editing")
 
     def displayed_body_names(self) -> list[str]:
         """Bodies shown in the viewport: the active body, or all of them when the rebuild fused them."""
@@ -1026,7 +1091,9 @@ class CadMainWindow(QMainWindow):
         self._update_sketch_ui()
         self._update_reference_sketches()
         self.viewport.vtk_widget.setFocus(Qt.FocusReason.OtherFocusReason)  # keys go to the sketch at once
-        self._refresh_sketch_view(f"Sketching on {session.plane.name}. Pick a tool from the Sketch Tools toolbar.")
+        if not self._quick_tips_closed and not self.settings.value("ui/quick_tips_dismissed", False, type=bool):
+            self.quick_tips.show_panel()
+        self._refresh_sketch_view(f"Sketching on {session.plane.name}. Pick a tool in the panel above the view (hover a button for help).")
 
     def _exit_sketch_mode(self) -> None:
         if self.sketch_state == "pick_face":
@@ -1036,6 +1103,8 @@ class CadMainWindow(QMainWindow):
         self.sketch_session = None
         self.sketch_selection.clear()
         self.sketch_tools.clear_pending()
+        self.constraint_pick = None
+        self.quick_tips.hide()
         self.sketch_overlay.clear()  # geometry, preview, guides, window, glyphs, labels, inference text
         self.sketch_hud.hide()
         self._close_inline_editor()
@@ -1105,13 +1174,35 @@ class CadMainWindow(QMainWindow):
         self._status_label.setText("Sketch cancelled; the document is unchanged.")
         return True
 
+    def _set_prompt(self, text: str) -> None:
+        """The command line under the viewport (and the Sketch panel) show the current step."""
+        self.sketch_panel.set_prompt(text)
+        self.command_line.set_prompt(text)
+
+    def current_prompt(self) -> str:
+        """What the command line says right now (constraint picking, else the active tool's step)."""
+        if self.sketch_state == "pick_face":
+            return "Sketch on Face: click a planar face of the model (Esc cancels)."
+        if self.sketch_state != "editing":
+            return "Start a sketch: Sketch > New Sketch on XY / XZ / YZ, or double-click a plane in Feature History."
+        if self.constraint_pick is not None:
+            return self.constraint_pick.prompt()
+        text = self.sketch_tools.prompt()
+        n = len(self.sketch_selection)
+        if self.sketch_tools.tool == SELECT and n:
+            text += f" {n} selected: right-click for the constraints / dimensions that fit, or click a Constrain button."
+        return text
+
+    def _refresh_prompt(self) -> None:
+        self._set_prompt(self.current_prompt())
+
     def _update_sketch_ui(self) -> None:
         editing = self.sketch_state == "editing"
         idle = self.sketch_state == "idle"
         for obj in self._sketch_locked:
             obj.setEnabled(idle)
-        self.sketch_toolbar.setVisible(editing)
-        self.constraint_toolbar.setVisible(editing)
+        self.ribbon_dock.setVisible(editing)
+        self.sketch_ribbon.setVisible(editing)
         for act in [
             *self.sketch_shortcut_actions.values(), *self.sketch_constraint_actions.values(),
             self.act_toggle_construction, self.act_linear_pattern, self.act_circular_pattern, self.act_look_at,
@@ -1127,7 +1218,11 @@ class CadMainWindow(QMainWindow):
         self.act_cancel_sketch.setEnabled(not idle)
         self.act_sketch_escape.setEnabled(not idle)
         self.act_sketch_delete.setEnabled(editing)
+        if not editing:
+            self.constraint_pick = None
+            self.hover_tip.hide()
         self._update_undo_actions()
+        self._refresh_prompt()
 
     def _update_reference_sketches(self) -> None:
         """Draw finished sketches that no Extrude / Revolve consumes yet (so a new sketch stays visible)."""
@@ -1158,11 +1253,12 @@ class CadMainWindow(QMainWindow):
     def set_sketch_tool(self, tool: str) -> None:
         if self.sketch_state != "editing":
             return
+        self.constraint_pick = None
         self.sketch_tools.set_tool(tool)
         act = self.sketch_tool_actions.get(self.sketch_tools.tool)
         if act is not None and not act.isChecked():
             act.setChecked(True)
-        self.sketch_panel.set_prompt(self.sketch_tools.prompt())
+        self._refresh_prompt()
         if self.sketch_session is not None:
             self.sketch_overlay.set_preview(self.sketch_session, None)
         self.viewport.render()
@@ -1180,12 +1276,20 @@ class CadMainWindow(QMainWindow):
         if self._sketch_press is not None:
             self._cancel_sketch_press()
             return
+        if self.constraint_pick is not None:
+            name = self.constraint_pick.title
+            self.constraint_pick = None
+            self.sketch_selection.clear()
+            self._sketch_sel_order.clear()
+            self._refresh_sketch_view(f"{name} cancelled.")
+            self._refresh_prompt()
+            return
         what = self.sketch_tools.escape()
         if what == "select":
             self.sketch_tool_actions[SELECT].setChecked(True)
         elif what == "" and self.sketch_selection:
             self.sketch_selection.clear()
-        self.sketch_panel.set_prompt(self.sketch_tools.prompt())
+        self._refresh_prompt()
         self._refresh_sketch_view()
 
     def _tolerance_mm(self, x: float, y: float) -> float:
@@ -1208,6 +1312,9 @@ class CadMainWindow(QMainWindow):
         if self.inline_editor.is_open:
             self._close_inline_editor()
         tol = self._tolerance_mm(x, y)
+        if self.constraint_pick is not None:
+            self._constraint_pick_click(uv, tol)
+            return
         if self.sketch_tools.tool == SELECT:
             # constraint glyphs are clicked before the geometry under them
             cid = glyph_at(self.sketch_overlay.glyphs, uv, 0.6 * tol)
@@ -1219,7 +1326,7 @@ class CadMainWindow(QMainWindow):
             self._apply_sketch_action(action)
         else:
             self.sketch_hover_display(x, y, shift, ctrl)
-        self.sketch_panel.set_prompt(self.sketch_tools.prompt())
+        self._refresh_prompt()
 
     def sketch_hover_display(self, x: float, y: float, shift: bool = False, ctrl: bool | None = None) -> None:
         if self.sketch_state != "editing" or self.sketch_session is None:
@@ -1233,7 +1340,30 @@ class CadMainWindow(QMainWindow):
         preview = self.sketch_tools.hover(self.sketch_session, uv, tol_mm=tol, shift=shift, ctrl=ctrl)
         self.sketch_overlay.set_preview(self.sketch_session, preview, marker_half_mm=tol * 0.4)
         self._show_hud(preview.hud)
+        self._update_hover_tip(uv, tol, x, y)
         self.viewport.render()
+
+    def _update_hover_tip(self, uv: tuple[float, float], tol: float, x: float, y: float) -> None:
+        """Highlight the constraint glyph under the cursor and name it / the geometry in a small tip."""
+        assert self.sketch_session is not None
+        tool = self.sketch_tools.tool
+        text = ""
+        glyph = None
+        if self.constraint_pick is not None or tool in (SELECT, DIMENSION) or tool in MODIFY_TOOLS:
+            sk = self.sketch_session.sketch
+            if tool == SELECT or self.constraint_pick is not None:
+                glyph = glyph_at(self.sketch_overlay.glyphs, uv, 0.6 * tol)
+            if glyph is not None:
+                c = next((k for k in sk.constraints if k.id == glyph), None)
+                text = describe_constraint(sk, c) if c is not None else ""
+            else:
+                target = SketchToolState.select_target(self.sketch_session, uv, tol)
+                if target is not None:
+                    text = describe_ref(sk, target, self.sketch_overlay.constrained_ids)
+        self.sketch_overlay.set_hover_glyph(glyph)
+        self.hover_tip_text = text
+        h = self.viewport.vtk_widget.height()
+        self.hover_tip.show_at(text, QPoint(int(round(x)), int(round(h - 1 - y))))
 
     # -- HUD and keys -----------------------------------------------------------------
 
@@ -1258,7 +1388,7 @@ class CadMainWindow(QMainWindow):
         preview = t.hover(self.sketch_session, t.last_raw, tol_mm=t.last_tol_mm, shift=t.last_shift)
         self.sketch_overlay.set_preview(self.sketch_session, preview, marker_half_mm=t.last_tol_mm * 0.4)
         self._show_hud(preview.hud)
-        self.sketch_panel.set_prompt(t.prompt())
+        self._refresh_prompt()
         self.viewport.render()
 
     def _sketch_letter(self, text: str) -> str | None:
@@ -1274,6 +1404,8 @@ class CadMainWindow(QMainWindow):
             return False
         t = self.sketch_tools
         live = bool(t.pending) or t.tool in ("fillet", "chamfer", "offset")
+        if self.constraint_pick is not None and key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            return True
         if self._sketch_letter(text):
             return True
         if t.tool == "polygon" and text in ("+", "=", "-"):
@@ -1292,6 +1424,12 @@ class CadMainWindow(QMainWindow):
         if modifiers & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier):
             return False
         t = self.sketch_tools
+        if self.constraint_pick is not None and key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if self.constraint_pick.complete:
+                self._finish_constraint_pick()
+            else:
+                self._status_label.setText(self.constraint_pick.prompt())
+            return True
         letter = self._sketch_letter(text)
         if letter is not None:
             self._on_sketch_shortcut(letter)
@@ -1395,6 +1533,8 @@ class CadMainWindow(QMainWindow):
     def sketch_press_display(self, x: float, y: float, shift: bool = False, ctrl: bool = False) -> None:
         """Left press while sketching. In Select it may become a drag-solve (on geometry) or a window."""
         if self.sketch_state != "editing" or self.sketch_session is None or self.sketch_tools.tool != SELECT:
+            return
+        if self.constraint_pick is not None:  # picking references: a press is just the start of a click
             return
         uv = pick_on_plane(self.viewport.camera_state(), self.sketch_session.plane, x, y)
         if uv is None:
@@ -1584,19 +1724,128 @@ class CadMainWindow(QMainWindow):
         return out + sorted(i for i in sel if i not in out)
 
     def apply_sketch_constraint(self, kind: str) -> EditOutcome | None:
-        """Constraints menu / toolbar: apply ``kind`` to the selected points / geometry."""
+        """Constrain button / menu. Works both ways: with a fitting selection it is applied at once;
+        otherwise the command starts picking (keeping the preselected references that fit) and the
+        command line says what to pick next. Returns the outcome when something was applied."""
         if self.sketch_state != "editing" or self.sketch_session is None:
             return None
         sk = self.sketch_session.sketch
         refs = [i for i in self.ordered_sketch_selection() if i in sk.entities or i in sk.points]
-        if not refs:
-            self._status_label.setText(f"{kind.title()}: select points / lines / circles first.")
-            return None
+        if refs and match_constraint(kind, [classify_ref(sk, r) for r in refs]) == "complete":
+            return self._apply_constraint_refs(kind, refs)
+        self._start_constraint_pick(kind, refs)
+        return None
+
+    def _apply_constraint_refs(self, kind: str, refs: list[str]) -> EditOutcome:
+        assert self.sketch_session is not None
         outcome = self.sketch_session.add_constraint(kind, refs)
         if outcome.ok:
             self.sketch_selection.clear()
+            self._sketch_sel_order.clear()
         self._after_sketch_edit(outcome)
         return outcome
+
+    def _start_constraint_pick(self, kind: str, preselected: list[str]) -> None:
+        assert self.sketch_session is not None
+        self.sketch_tools.set_tool(SELECT)
+        self.sketch_tool_actions[SELECT].setChecked(True)
+        self.constraint_pick = ConstraintPick.start(self.sketch_session.sketch, kind, preselected)
+        self._sync_pick_selection()
+        self._refresh_sketch_view(self.constraint_pick.prompt())
+        self._refresh_prompt()
+
+    def _sync_pick_selection(self) -> None:
+        pick = self.constraint_pick
+        if pick is not None:
+            self.sketch_selection = set(pick.refs)
+            self._sketch_sel_order = list(pick.refs)
+
+    def _constraint_pick_click(self, uv: tuple[float, float], tol: float) -> None:
+        pick = self.constraint_pick
+        assert pick is not None and self.sketch_session is not None
+        target = SketchToolState.select_target(self.sketch_session, uv, tol)
+        pick.try_add(self.sketch_session.sketch, target)
+        self._sync_pick_selection()
+        if pick.ready:
+            self._finish_constraint_pick()
+            return
+        self._refresh_sketch_view(pick.message or pick.prompt())
+        self._refresh_prompt()
+
+    def _finish_constraint_pick(self) -> EditOutcome | None:
+        """Apply the picked references; the command stays active for the next set (Esc ends it)."""
+        pick = self.constraint_pick
+        if pick is None or not pick.complete:
+            return None
+        outcome = self._apply_constraint_refs(pick.kind, list(pick.refs))
+        self.constraint_pick = ConstraintPick(pick.kind)
+        self._refresh_prompt()
+        return outcome
+
+    def sketch_context_display(self, x: float, y: float) -> None:
+        """Right click (no drag) in the sketch: select what is under the cursor, then show what fits."""
+        menu = self.build_sketch_context_menu(x, y)
+        if menu is None:
+            return
+        h = self.viewport.vtk_widget.height()
+        menu.exec(self.viewport.vtk_widget.mapToGlobal(QPoint(int(round(x)), int(round(h - 1 - y)))))
+
+    def build_sketch_context_menu(self, x: float | None = None, y: float | None = None) -> QMenu | None:
+        """The sketch right-click menu (only the constraints / dimensions valid for the selection)."""
+        if self.sketch_state != "editing" or self.sketch_session is None:
+            return None
+        session = self.sketch_session
+        if x is not None and y is not None and self.constraint_pick is None:
+            uv = pick_on_plane(self.viewport.camera_state(), session.plane, x, y)
+            if uv is not None:
+                target = SketchToolState.select_target(session, uv, self._tolerance_mm(x, y))
+                if target is not None and target not in self.sketch_selection:
+                    self.sketch_selection = {target}
+                    self._sketch_sel_order = [target]
+                    self._refresh_sketch_view()
+        sk = session.sketch
+        refs = [i for i in self.ordered_sketch_selection() if i in sk.entities or i in sk.points]
+        menu = QMenu(self)
+        head = menu.addAction(f"{len(refs)} selected" if refs else "Nothing selected: right-click on geometry")
+        head.setEnabled(False)
+        kinds = valid_constraints(sk, refs)
+        dims = valid_dimensions(sk, refs)
+        if kinds:
+            menu.addSeparator()
+            for kind in kinds:
+                act = menu.addAction(command_icon(kind), SKETCH_COMMANDS[kind].name)
+                act.setToolTip(rich_tooltip(kind))
+                act.triggered.connect(lambda _=False, k=kind, r=list(refs): self._apply_constraint_refs(k, r))
+        if dims:
+            menu.addSeparator()
+            for req in dims:
+                act = menu.addAction(command_icon("dimension"), f"{DIMENSION_TITLES[req.kind]} Dimension")
+                act.triggered.connect(lambda _=False, rq=req: self.add_sketch_dimension(rq))
+        ents = [r for r in refs if r in sk.entities]
+        if ents or refs:
+            menu.addSeparator()
+        if ents:
+            menu.addAction(self.act_toggle_construction)
+        if refs:
+            menu.addAction(command_icon("delete"), "Delete", self.delete_sketch_selection)
+        menu.addSeparator()
+        menu.addAction(self.act_look_at)
+        menu.addAction(self.sketch_tool_actions[SELECT])
+        menu.addSeparator()
+        menu.addAction(self.act_finish_sketch)
+        menu.addAction(self.act_cancel_sketch)
+        self.last_context_menu = menu
+        return menu
+
+    def show_quick_tips(self) -> None:
+        """Help > Quick Tips (also shown on the first sketch until dismissed for good)."""
+        self.quick_tips.show_panel()
+
+    def _on_quick_tips_dismissed(self, dont_show_again: bool) -> None:
+        self._quick_tips_closed = True
+        if dont_show_again:
+            self.settings.setValue("ui/quick_tips_dismissed", True)
+            self.settings.sync()
 
     def toggle_sketch_construction(self) -> EditOutcome | None:
         if self.sketch_state != "editing" or self.sketch_session is None:
@@ -1792,7 +2041,7 @@ class CadMainWindow(QMainWindow):
         self.sketch_selection &= valid
         self._redraw_sketch_geometry()
         self.sketch_panel.refresh(session, self.document.units, title=self._sketch_title, status=status)
-        self.sketch_panel.set_prompt(self.sketch_tools.prompt())
+        self._refresh_prompt()
         dof = session.dof_analysis().dof
         if status:
             self._status_label.setText(f"{status} | DOF remaining: {dof}")

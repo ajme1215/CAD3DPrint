@@ -194,6 +194,9 @@ class SketchOverlay:
         self.glyph_colors: dict[str, tuple[float, float, float]] = {}  # constraint id -> drawn color
         self.inference_text = ""
         self.window_crossing: bool | None = None  # None: no window drawn
+        self.constrained_ids: set[str] = set()  # fully constrained entities at the last update (hover text)
+        self.hover_glyph_id: str | None = None
+        self._glyph_actor_ids: list[str] = []
 
     # -- helpers ----------------------------------------------------------------
 
@@ -232,6 +235,7 @@ class SketchOverlay:
         sk = session.sketch
         dof = session.dof_analysis()
         constrained_ids = session.constrained_entity_ids()
+        self.constrained_ids = set(constrained_ids)
         cons_l: list[np.ndarray] = []
         free_l: list[np.ndarray] = []
         constr_l: list[np.ndarray] = []
@@ -345,12 +349,32 @@ class SketchOverlay:
         for a in self._glyph_actors:
             self._renderer.RemoveActor(a)
         self._glyph_actors.clear()
+        self._glyph_actor_ids = []
         self.glyphs = constraint_glyphs(session.sketch, size_mm)
         self.glyph_colors = {}
         for g in self.glyphs:
             color = COLOR_CONFLICT if g.constraint_id in conflict else (COLOR_SELECTED if g.constraint_id in selected else COLOR_GLYPH)
             self.glyph_colors[g.constraint_id] = color
             self._glyph_actors.append(_make_text(self._renderer, g.text, self._world([g.pos])[0], color, 11))
+            self._glyph_actor_ids.append(g.constraint_id)
+        hover, self.hover_glyph_id = self.hover_glyph_id, None
+        self.set_hover_glyph(hover)
+
+    def set_hover_glyph(self, constraint_id: str | None) -> None:
+        """Highlight the glyph(s) of the constraint under the cursor (hover colour), restore the rest."""
+        if constraint_id == self.hover_glyph_id:
+            return
+        self.hover_glyph_id = constraint_id if constraint_id in self.glyph_colors else None
+        for actor, cid in zip(self._glyph_actors, self._glyph_actor_ids):
+            color = COLOR_HOVER if cid == self.hover_glyph_id else self.glyph_colors.get(cid, COLOR_GLYPH)
+            actor.GetTextProperty().SetColor(*color)
+
+    def drawn_glyph_color(self, constraint_id: str) -> tuple[float, float, float] | None:
+        """The colour a constraint's glyph is drawn in right now (hover included)."""
+        for actor, cid in zip(self._glyph_actors, self._glyph_actor_ids):
+            if cid == constraint_id:
+                return tuple(round(c, 3) for c in actor.GetTextProperty().GetColor())  # type: ignore[return-value]
+        return None
 
     def clear(self) -> None:
         for layer in (
@@ -362,6 +386,9 @@ class SketchOverlay:
             self._renderer.RemoveActor(a)
         self._labels.clear()
         self._glyph_actors.clear()
+        self._glyph_actor_ids = []
+        self.hover_glyph_id = None
+        self.constrained_ids = set()
         self._set_inference_text("", None)
         self.label_texts = []
         self.label_colors = []
@@ -640,6 +667,9 @@ SKETCH_SHORTCUTS: tuple[tuple[str, str], ...] = (
     ("Window select", "Left-to-right: entities fully inside; right-to-left: anything crossing"),
     ("Double-click a dimension", "Edit its value in place"),
     ("Ctrl+Z / Ctrl+Y", "Undo / redo inside the sketch"),
+    ("Right-click", "Menu with only the constraints / dimensions that fit the selection"),
+    ("Constrain button", "With a selection: applied at once; without: pick the geometry (Enter applies, Esc ends)"),
+    ("F1", "This list (also: Shortcuts link on the command line)"),
 )
 
 

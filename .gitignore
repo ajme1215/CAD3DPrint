@@ -26,3 +26,6 @@ exports/*.3mf
 exports/*.stl
 exports/*.step
 exports/*.stp
+
+# Local UI screenshots (review only, not committed)
+screenshots/
