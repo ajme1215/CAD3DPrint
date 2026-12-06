@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -12,6 +13,9 @@ import numpy as np
 from PySide6.QtCore import QCoreApplication, QPoint, QPointF, QRect, QRectF, QThread, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QKeySequence, QPainter, QPainterPath, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
+    QAbstractItemDelegate,
+    QAbstractItemView,
+    QApplication,
     QButtonGroup,
     QCheckBox,
     QComboBox,
@@ -827,7 +831,11 @@ class SketchImportDialog(QDialog):
         self._spin_sel_dim.setDecimals(3)
         self._spin_sel_dim.setValue(10.0)
         self._spin_sel_dim.setEnabled(False)
-        self._spin_sel_dim.setToolTip("Dimension value to assign to all currently selected primitives")
+        self._spin_sel_dim.setToolTip(
+            "Dimension value to assign to all currently selected primitives (Enter = Assign / Update). "
+            "Follows the Value cell of the selected table row."
+        )
+        self._spin_sel_dim.lineEdit().returnPressed.connect(self._assign_dimension_to_selected)
         self._btn_assign_dim = QPushButton("Assign / Update", dim_box)
         self._btn_assign_dim.setEnabled(False)
         self._btn_assign_dim.clicked.connect(self._assign_dimension_to_selected)
@@ -1342,9 +1350,31 @@ class SketchImportDialog(QDialog):
             for cmb in (cmb_unit, cmb_kind, cmb_target):
                 cmb.currentTextChanged.connect(self._on_dim_widget_changed)
 
+    @staticmethod
+    def parse_value_text(text: str) -> float | None:
+        """A typed Value cell: ``80``, ``80.5``, ``80 mm`` (the unit column decides the unit)."""
+        m = re.match(r"^\s*([-+]?(?:\d+(?:\.\d*)?|\.\d+))", text or "")
+        return float(m.group(1)) if m else None
+
     def _on_dim_item_changed(self, item: QTableWidgetItem) -> None:
-        if item is not None and item.column() == 2:
-            self._commit_history("Edit Dimension Value")
+        if item is None or item.column() != 2 or self._suppress_table_signals:
+            return
+        # A typed Value cell is the dimension (Enter commits it); keep the Assign / Update box in step
+        val = self.parse_value_text(item.text())
+        if val is not None and val > 0 and item.row() == self._dim_table.currentRow():
+            self._spin_sel_dim.blockSignals(True)
+            self._spin_sel_dim.setValue(val)
+            self._spin_sel_dim.blockSignals(False)
+        self._commit_history("Edit Dimension Value")
+
+    def _commit_open_table_editor(self) -> None:
+        """Finish a Value cell that is still being typed in (so its text counts before Assign / Generate)."""
+        if self._dim_table.state() != QAbstractItemView.State.EditingState:
+            return
+        editor = QApplication.focusWidget()
+        if editor is not None and self._dim_table.isAncestorOf(editor):
+            self._dim_table.commitData(editor)
+            self._dim_table.closeEditor(editor, QAbstractItemDelegate.EndEditHint.NoHint)
 
     def _on_dim_widget_changed(self, _text: str = "") -> None:
         self._commit_history("Edit Dimension")
@@ -1670,12 +1700,11 @@ class SketchImportDialog(QDialog):
                     b.setEnabled(True)
                 self._btn_clear_sel.setEnabled(True)
                 self._update_edit_controls()
-                try:
-                    self._spin_sel_dim.setValue(float(self._dim_table.item(row, 2).text().strip()))
-                except Exception:
-                    self._spin_sel_dim.setValue(max(0.01, measured_val))
+                cell_val = self.parse_value_text(self._dim_table.item(row, 2).text())
+                self._spin_sel_dim.setValue(cell_val if cell_val is not None and cell_val > 0 else max(0.01, measured_val))
 
     def _assign_dimension_to_selected(self) -> None:
+        self._commit_open_table_editor()
         if not self._selected_primitive_ids and not self._selected_primitive_id:
             return
         targets = self._selected_primitive_ids or ([self._selected_primitive_id] if self._selected_primitive_id else [])
@@ -1726,10 +1755,10 @@ class SketchImportDialog(QDialog):
         for row in range(self._dim_table.rowCount()):
             cid = self._dim_table.item(row, 0).text().strip()
             raw = self._dim_table.item(row, 1).text().strip()
-            try:
-                val = float(self._dim_table.item(row, 2).text().strip())
-            except ValueError:
+            parsed = self.parse_value_text(self._dim_table.item(row, 2).text())
+            if parsed is None:
                 raise ValueError(f"Invalid numeric dimension value at row {row + 1}")
+            val = parsed
             if val <= 0:
                 raise ValueError(f"Dimension value must be positive at row {row + 1}")
 
@@ -1905,6 +1934,7 @@ class SketchImportDialog(QDialog):
     def _on_generate_3d(self) -> None:
         if self.ingest_result is None or self._worker is not None:
             return
+        self._commit_open_table_editor()
         try:
             self._sync_table_into_result()
         except Exception as exc:

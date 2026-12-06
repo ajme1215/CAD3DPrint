@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import sys
 
+from PySide6.QtCore import QTimer
 from PySide6.QtGui import QColor, QPalette
 from PySide6.QtWidgets import QApplication
 
@@ -111,4 +113,13 @@ def main() -> int:
     app = create_application()
     win = CadMainWindow(init_vtk=True)
     win.show()
+    # Smoke-test hook: CAD3DPRINT_EXIT_AFTER_MS=<ms> closes the app after that delay
+    exit_after = os.environ.get("CAD3DPRINT_EXIT_AFTER_MS", "").strip()
+    if exit_after.isdigit():
+        QTimer.singleShot(int(exit_after), win.close)
+        QTimer.singleShot(int(exit_after) + 200, app.quit)
     return app.exec()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

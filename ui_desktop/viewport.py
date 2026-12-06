@@ -75,7 +75,9 @@ class _CadInteractorStyle(vtkInteractorStyleTrackballCamera):
     """CAD navigation style: Left-click picks face/edge, Left/Right-drag orbits, Shift+drag/Middle-drag pans.
 
     In sketch mode the left button never orbits: a left click is forwarded as a sketch click and every
-    mouse move as a sketch hover (display coordinates); right / middle drag still orbit / pan. A left drag
+    mouse move as a sketch hover (display coordinates). The view stays normal to the sketch plane: right and
+    middle drag pan (no orbit), the wheel zooms unless ``sketch_wheel_handler`` takes it (e.g. a polygon's
+    side count), and a right click without a drag asks for the sketch context menu. A left drag
     (moved more than ``DRAG_THRESHOLD_PX``) is forwarded as press / drag / release instead of a click, and a
     double-click as ``sketch_double_clicked``. VTK's single-key bindings (wireframe, stereo, exit, ...) are
     off while sketching so typed HUD values and tool shortcuts never reach them.
@@ -89,7 +91,10 @@ class _CadInteractorStyle(vtkInteractorStyleTrackballCamera):
         self._press_pos: tuple[int, int] = (0, 0)
         self._left_down = False
         self._dragging = False
+        self._right_press: tuple[int, int] | None = None
         self.AddObserver("CharEvent", self._on_char)
+        self.AddObserver("MouseWheelForwardEvent", self._on_wheel_forward)
+        self.AddObserver("MouseWheelBackwardEvent", self._on_wheel_backward)
         self.AddObserver("LeftButtonPressEvent", self._on_left_down)
         self.AddObserver("LeftButtonReleaseEvent", self._on_left_up)
         self.AddObserver("RightButtonPressEvent", self._on_right_down)
@@ -153,8 +158,25 @@ class _CadInteractorStyle(vtkInteractorStyleTrackballCamera):
             if math.hypot(dx, dy) < 4.0:
                 self._vp._handle_pick(pos[0], pos[1])
 
+    def _on_wheel_forward(self, obj: object, event: str) -> None:
+        handler = self._vp.sketch_wheel_handler
+        if self._vp.sketch_input_enabled and handler is not None and handler(1):
+            return
+        self.OnMouseWheelForward()
+
+    def _on_wheel_backward(self, obj: object, event: str) -> None:
+        handler = self._vp.sketch_wheel_handler
+        if self._vp.sketch_input_enabled and handler is not None and handler(-1):
+            return
+        self.OnMouseWheelBackward()
+
     def _on_right_down(self, obj: object, event: str) -> None:
         inter = self.GetInteractor()
+        if self._vp.sketch_input_enabled:
+            # the sketch view stays normal to the plane: right-drag pans; a click opens the context menu
+            self._right_press = inter.GetEventPosition()
+            self.StartPan()
+            return
         if inter.GetShiftKey():
             self.StartPan()
         else:
@@ -163,6 +185,11 @@ class _CadInteractorStyle(vtkInteractorStyleTrackballCamera):
     def _on_right_up(self, obj: object, event: str) -> None:
         self.EndPan()
         self.EndRotate()
+        press, self._right_press = self._right_press, None
+        if press is not None and self._vp.sketch_input_enabled:
+            x, y = self.GetInteractor().GetEventPosition()
+            if math.hypot(x - press[0], y - press[1]) < self.DRAG_THRESHOLD_PX:
+                self._vp.sketch_context_requested.emit(float(x), float(y))
 
     def _on_middle_down(self, obj: object, event: str) -> None:
         inter = self.GetInteractor()
@@ -186,6 +213,7 @@ class CadViewportWidget(QWidget):
     sketch_dragged = Signal(float, float, bool, bool)  # left-drag move (past the drag threshold)
     sketch_released = Signal(float, float, bool, bool)  # left release ending a drag
     sketch_double_clicked = Signal(float, float)  # display x, y
+    sketch_context_requested = Signal(float, float)  # right click without a drag in sketch mode: x, y
 
     def __init__(self, parent: QWidget | None = None, *, init_vtk: bool = True) -> None:
         super().__init__(parent)
@@ -195,7 +223,12 @@ class CadViewportWidget(QWidget):
         self._unit: Unit = Unit.MM
         self._initialized = False
         self.sketch_input_enabled = False
+        # Sketch mode: (+1 / -1 wheel step) -> True when the step was used (then the view does not zoom)
+        self.sketch_wheel_handler = None
         self._saved_camera: tuple | None = None
+        self._sketch_plane: SketchPlane | None = None
+        self.sketch_body_opacity = 0.25  # bodies while sketching ("Show bodies while sketching")
+        self.show_bodies_while_sketching = True
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -295,8 +328,9 @@ class CadViewportWidget(QWidget):
         self._ref_sketch_mapper.SetRelativeCoincidentTopologyLineOffsetParameters(-2, -2)
         self._ref_sketch_actor = vtkActor()
         self._ref_sketch_actor.SetMapper(self._ref_sketch_mapper)
-        self._ref_sketch_actor.GetProperty().SetColor(0.95, 0.80, 0.35)
-        self._ref_sketch_actor.GetProperty().SetLineWidth(1.6)
+        # muted blue-grey: yellow is reserved for live sketch previews
+        self._ref_sketch_actor.GetProperty().SetColor(0.70, 0.78, 0.90)
+        self._ref_sketch_actor.GetProperty().SetLineWidth(1.4)
         self._ref_sketch_actor.PickableOff()
         self.renderer.AddActor(self._ref_sketch_actor)
 
@@ -396,23 +430,65 @@ class CadViewportWidget(QWidget):
                 cam.GetParallelProjection(),
                 cam.GetParallelScale(),
             )
-        half = max(float(half_extent_mm), 5.0)
+        self._sketch_plane = plane
+        self._aim_at_plane(plane, center_uv, max(float(half_extent_mm), 5.0))
+        self._grid_actor.VisibilityOff()
+        self.sketch_input_enabled = True
+        self._apply_body_display()
+        self.clear_selection()
+        self._render()
+
+    def _aim_at_plane(self, plane: SketchPlane, center_uv: tuple[float, float], half: float) -> None:
+        cam = self.renderer.GetActiveCamera()
         pos, focal, up = plane.camera_pose(center_uv, distance=4.0 * half + 500.0)
         cam.SetFocalPoint(*focal)
         cam.SetPosition(*pos)
         cam.SetViewUp(*up)
+        cam.OrthogonalizeViewUp()
         cam.ParallelProjectionOn()
         cam.SetParallelScale(half)
         self.renderer.ResetCameraClippingRange()
-        self._grid_actor.VisibilityOff()
-        self._face_actor.GetProperty().SetOpacity(0.35)
-        self.sketch_input_enabled = True
-        self.clear_selection()
+
+    def look_at_plane(self) -> bool:
+        """Sketch mode "Look At": view straight down the sketch plane normal (plane +Y up), keeping the
+        current zoom and the point at the centre of the view."""
+        plane = self._sketch_plane
+        if plane is None:
+            return False
+        cam = self.renderer.GetActiveCamera()
+        u, v = (float(c) for c in np.asarray(plane.to_local(np.asarray([cam.GetFocalPoint()]))).reshape(-1)[:2])
+        self._aim_at_plane(plane, (u, v), max(float(cam.GetParallelScale()), 1.0))
         self._render()
+        return True
+
+    def view_is_normal_to_sketch(self, tol: float = 1e-6) -> bool:
+        plane = self._sketch_plane
+        if plane is None:
+            return False
+        dop = np.asarray(self.renderer.GetActiveCamera().GetDirectionOfProjection(), dtype=float)
+        return bool(np.allclose(dop, -np.asarray(plane.normal, dtype=float), atol=tol))
+
+    def set_show_bodies_while_sketching(self, show: bool) -> None:
+        self.show_bodies_while_sketching = bool(show)
+        self._apply_body_display()
+        self._render()
+
+    def _apply_body_display(self) -> None:
+        """Model visibility for the current mode: display mode, sketch dimming / hiding."""
+        sketching = self.sketch_input_enabled
+        faces_on = self._display_mode in ("shaded_edges", "shaded")
+        edges_on = self._display_mode in ("shaded_edges", "wireframe")
+        if sketching and not self.show_bodies_while_sketching:
+            faces_on = edges_on = False
+        self._face_actor.SetVisibility(1 if faces_on else 0)
+        self._edge_actor.SetVisibility(1 if edges_on else 0)
+        self._face_actor.GetProperty().SetOpacity(self.sketch_body_opacity if sketching else 1.0)
+        self._edge_actor.GetProperty().SetOpacity(0.35 if sketching else 1.0)
 
     def end_sketch_view(self) -> None:
         """Leave sketch mode: restore the saved camera, the world grid and the opaque model."""
         self.sketch_input_enabled = False
+        self._sketch_plane = None
         cam = self.renderer.GetActiveCamera()
         if self._saved_camera is not None:
             pos, focal, up, parallel, scale = self._saved_camera
@@ -423,7 +499,7 @@ class CadViewportWidget(QWidget):
             cam.SetParallelScale(scale)
             self._saved_camera = None
         self._grid_actor.VisibilityOn()
-        self._face_actor.GetProperty().SetOpacity(1.0)
+        self._apply_body_display()
         self.renderer.ResetCameraClippingRange()
         self._render()
 
@@ -445,18 +521,11 @@ class CadViewportWidget(QWidget):
         self._render()
 
     def set_display_mode(self, mode: str) -> None:
+        if mode not in ("shaded_edges", "shaded", "wireframe"):
+            return
         self._display_mode = mode
-        if mode == "shaded_edges":
-            self._face_actor.VisibilityOn()
-            self._face_actor.GetProperty().SetRepresentationToSurface()
-            self._edge_actor.VisibilityOn()
-        elif mode == "shaded":
-            self._face_actor.VisibilityOn()
-            self._face_actor.GetProperty().SetRepresentationToSurface()
-            self._edge_actor.VisibilityOff()
-        elif mode == "wireframe":
-            self._face_actor.VisibilityOff()
-            self._edge_actor.VisibilityOn()
+        self._face_actor.GetProperty().SetRepresentationToSurface()
+        self._apply_body_display()
         self._render()
 
     def set_selection_mode(self, mode: str) -> None:
@@ -467,6 +536,22 @@ class CadViewportWidget(QWidget):
         self._hl_face_actor.VisibilityOff()
         self._hl_edge_actor.VisibilityOff()
         self._render()
+
+    @property
+    def has_model(self) -> bool:
+        """True when a body mesh is loaded (an empty part shows only the grid)."""
+        return self._display_mesh is not None and self._face_poly.GetNumberOfPoints() > 0
+
+    def clear_model(self) -> None:
+        """Remove the displayed body (empty part): faces, edges and pick highlights."""
+        self._display_mesh = None
+        for poly in (self._face_poly, self._edge_poly):
+            poly.SetPoints(vtkPoints())
+            poly.SetPolys(vtkCellArray())
+            poly.SetLines(vtkCellArray())
+            poly.GetCellData().Initialize()
+            poly.Modified()
+        self.clear_selection()
 
     def load_display_mesh(self, mesh: DisplayMesh, *, reset_camera: bool = False) -> None:
         """Upload a DisplayMesh (vertices, triangles, face_ids, B-Rep edges) to OpenGL."""

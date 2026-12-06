@@ -124,6 +124,14 @@ def _compat_kind(inf: Inference) -> str:
     return inf.kind
 
 
+POLYGON_SIDES_MIN, POLYGON_SIDES_MAX = 3, 64
+
+
+def clamp_sides(n: float) -> int:
+    """A polygon side count limited to 3..64."""
+    return int(max(POLYGON_SIDES_MIN, min(POLYGON_SIDES_MAX, int(round(n)))))
+
+
 class SketchToolState:
     """Active tool + clicks in progress. Pure logic; reads geometry from the session it is given."""
 
@@ -274,6 +282,25 @@ class SketchToolState:
     def _typed_values(self) -> dict[str, float]:
         return self.hud.locked(self.mm_per_display_unit)
 
+    def _typed_position_values(self) -> dict[str, float]:
+        """Typed values that place the click (counts such as a polygon's N do not)."""
+        return {k: v for k, v in self._typed_values().items() if k != "sides"}
+
+    def effective_sides(self) -> int:
+        """The polygon side count in effect: a typed N (3..64), else the current count."""
+        v = self.hud.raw_value("sides") if any(f.key == "sides" for f in self.hud.fields) else None
+        if v is not None and v >= POLYGON_SIDES_MIN and float(v).is_integer():
+            return clamp_sides(v)
+        return self.polygon_sides
+
+    def adjust_polygon_sides(self, delta: int) -> bool:
+        """+/- or the mouse wheel while drawing a polygon: change the side count by ``delta`` (3..64)."""
+        if self.tool != "polygon":
+            return False
+        self.polygon_sides = clamp_sides(self.effective_sides() + int(delta))
+        self.hud.texts.pop("sides", None)  # the HUD shows the new live count
+        return True
+
     def resolve(
         self, session: SketchEditSession, raw: Point2, *, tol_mm: float, shift: bool = False, ctrl: bool = False
     ) -> tuple[ClickInfo, str]:
@@ -286,7 +313,7 @@ class SketchToolState:
 
         # Locked HUD values decide the position (inference does not apply to a typed click)
         self.hud.configure(self._step_fields())
-        typed = self._typed_values()
+        typed = self._typed_position_values()
         if typed and self.pending:
             pos = hud_mod.apply_typed(kind, step, [c.pos for c in self.pending], (rx, ry), typed)
             return ClickInfo(pos), "typed"
@@ -353,13 +380,19 @@ class SketchToolState:
         if not self._hud_live():
             return False
         self.hud.configure(self._step_fields())
-        return self.hud.type_text(text)
+        ok = self.hud.type_text(text)
+        if ok and self.tool == "polygon":
+            self.polygon_sides = self.effective_sides()  # a valid typed N updates the preview live
+        return ok
 
     def _hud_live(self) -> bool:
         return bool(self.pending) or self.tool in MODIFY_TOOLS
 
     def hud_backspace(self) -> bool:
-        return self._hud_live() and self.hud.backspace()
+        ok = self._hud_live() and self.hud.backspace()
+        if ok and self.tool == "polygon":
+            self.polygon_sides = self.effective_sides()
+        return ok
 
     def hud_tab(self, backwards: bool = False) -> bool:
         if not self._hud_live() or not self.hud.visible:
@@ -419,6 +452,8 @@ class SketchToolState:
             live = {f.key: self.values[self.tool] for f in fields}
         else:
             live = hud_mod.measure(self._kind(), len(self.pending), [c.pos for c in self.pending], pos)
+            if self._kind() == "polygon":
+                live["sides"] = float(self.polygon_sides)
         texts, locked = [], []
         for f in fields:
             typed = self.hud.texts.get(f.key, "")
@@ -488,7 +523,7 @@ class SketchToolState:
         typed = dict(self.typed)
         if kind == "polygon":
             if "sides" in typed:
-                self.polygon_sides = int(typed["sides"])
+                self.polygon_sides = clamp_sides(typed["sides"])
             typed["sides"] = float(self.polygon_sides)
         # typed values keep the HUD field order (so a line's length is named before its angle)
         action = DrawAction(kind, tuple(clicks), tuple(typed.items()))
@@ -596,7 +631,7 @@ class SketchToolState:
         marker = click.pos if kind not in ("grid", "", "typed") else None
         return PreviewState(
             polylines=draw_tools.preview_polylines(
-                self._kind(), pts, sides=self.polygon_sides, tangent=self._tangent_dir(session)
+                self._kind(), pts, sides=self.effective_sides(), tangent=self._tangent_dir(session)
             ),
             snap_marker=marker,
             snap_kind=kind,

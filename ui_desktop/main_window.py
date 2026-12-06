@@ -11,14 +11,20 @@ import numpy as np
 from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QGuiApplication, QKeyEvent, QKeySequence
 from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QAbstractSpinBox,
+    QApplication,
     QComboBox,
     QDockWidget,
     QFileDialog,
     QInputDialog,
     QLabel,
     QMainWindow,
+    QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QStackedWidget,
+    QTextEdit,
     QToolBar,
     QWidget,
 )
@@ -81,6 +87,19 @@ SKETCH_TOOL_KEYS: dict[str, str] = {
     "D": "dimension",
 }
 _HUD_CHARS = set("0123456789.-/ ")
+# Single-key sketch commands that are not tools
+SKETCH_COMMAND_KEYS = ("X", "N")
+
+
+def is_text_input(widget: QWidget | None) -> bool:
+    """True when ``widget`` takes typed text (sketch single-key commands must not steal its keys)."""
+    if widget is None:
+        return False
+    if isinstance(widget, (QLineEdit, QAbstractSpinBox, QTextEdit, QPlainTextEdit)):
+        return True
+    if isinstance(widget, QComboBox) and widget.isEditable():
+        return True
+    return isinstance(widget, QAbstractItemView) and widget.state() == QAbstractItemView.State.EditingState
 
 DATUM_PLANES: dict[str, Callable[[], SketchPlane]] = {
     "XY": SketchPlane.XY,
@@ -183,8 +202,11 @@ class CadMainWindow(QMainWindow):
         self.shortcuts_dialog: ShortcutsDialog | None = None
         # Hook for pattern parameters: (kind) -> dict or None (cancel); None asks with input dialogs
         self.sketch_pattern_provider: Callable[[str], dict | None] | None = None
-        self.viewport.vtk_widget.installEventFilter(self)
-        self.installEventFilter(self)
+        # Sketch keys are routed window-wide (whatever has focus, except text fields): see eventFilter
+        app = QApplication.instance()
+        if app is not None:
+            app.installEventFilter(self)
+        self.viewport.sketch_wheel_handler = self._on_sketch_wheel
         self.feature_tree.feature_edit_requested.connect(self._on_feature_edit_requested)
         self.feature_tree.plane_sketch_requested.connect(self.start_sketch_on_plane)
         self.sketch_panel.finish_requested.connect(self.finish_sketch)
@@ -312,10 +334,15 @@ class CadMainWindow(QMainWindow):
         self.act_circular_pattern = QAction("Circular Pattern...", self)
         self.act_circular_pattern.triggered.connect(lambda: self.sketch_pattern("circular"))
         sketch_menu.addAction(self.act_circular_pattern)
+        sketch_menu.addSeparator()
+        self.act_look_at = QAction("Look At Sketch Plane (N)", self)
+        self.act_look_at.setToolTip("Look At (N): view straight down onto the sketch plane")
+        self.act_look_at.triggered.connect(self.look_at_sketch)
+        sketch_menu.addAction(self.act_look_at)
 
         # Single-key sketch shortcuts (enabled only while sketching; typing into editors is unaffected)
         self.sketch_shortcut_actions: dict[str, QAction] = {}
-        for key in [*SKETCH_TOOL_KEYS, "X"]:
+        for key in [*SKETCH_TOOL_KEYS, *SKETCH_COMMAND_KEYS]:
             act = QAction(f"Sketch shortcut {key}", self)
             act.setShortcut(QKeySequence(key))
             act.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
@@ -391,6 +418,7 @@ class CadMainWindow(QMainWindow):
         tb_del = QAction("Delete", self)
         tb_del.triggered.connect(self.delete_sketch_selection)
         self.sketch_toolbar.addAction(tb_del)
+        self.sketch_toolbar.addAction(self.act_look_at)
         self.sketch_toolbar.addSeparator()
         self.sketch_toolbar.addAction(self.act_finish_sketch)
         self.sketch_toolbar.addAction(self.act_cancel_sketch)
@@ -549,6 +577,8 @@ class CadMainWindow(QMainWindow):
             )
         else:
             self._last_print_mesh = None
+            self.viewport.clear_model()  # New / Open / Load of an empty part: no stale body on screen
+            self.viewport.render()
             self._status_label.setText(f"{self.document.name} | Empty Part | Rebuild: {result.total_elapsed_ms:.1f} ms")
 
     def _on_feature_selected(self, feature_id: str) -> None:
@@ -919,6 +949,7 @@ class CadMainWindow(QMainWindow):
         self._right_dock.setWindowTitle("Sketch")
         self._update_sketch_ui()
         self._update_reference_sketches()
+        self.viewport.vtk_widget.setFocus(Qt.FocusReason.OtherFocusReason)  # keys go to the sketch at once
         self._refresh_sketch_view(f"Sketching on {session.plane.name}. Pick a tool from the Sketch Tools toolbar.")
 
     def _exit_sketch_mode(self) -> None:
@@ -929,9 +960,12 @@ class CadMainWindow(QMainWindow):
         self.sketch_session = None
         self.sketch_selection.clear()
         self.sketch_tools.clear_pending()
-        self.sketch_overlay.clear()
+        self.sketch_overlay.clear()  # geometry, preview, guides, window, glyphs, labels, inference text
+        self.sketch_hud.hide()
+        self._close_inline_editor()
         if was_editing:
             self.viewport.end_sketch_view()
+        self.viewport.render()
         self._right_stack.setCurrentWidget(self.inspector)
         self._right_dock.setWindowTitle("Property & Dimension Inspector")
         self._update_sketch_ui()
@@ -1004,7 +1038,7 @@ class CadMainWindow(QMainWindow):
         self.constraint_toolbar.setVisible(editing)
         for act in [
             *self.sketch_shortcut_actions.values(), *self.sketch_constraint_actions.values(),
-            self.act_toggle_construction, self.act_linear_pattern, self.act_circular_pattern,
+            self.act_toggle_construction, self.act_linear_pattern, self.act_circular_pattern, self.act_look_at,
         ]:
             act.setEnabled(editing)
         if not editing:
@@ -1149,14 +1183,45 @@ class CadMainWindow(QMainWindow):
         self.sketch_panel.set_prompt(t.prompt())
         self.viewport.render()
 
-    def handle_sketch_key(self, key: int, text: str = "", modifiers=Qt.KeyboardModifier.NoModifier) -> bool:
-        """Typed values while drawing: digits / . - / space go to the HUD, Tab / Shift+Tab switch fields,
-        Backspace edits, Enter places the point (or finishes a spline / ends a polyline). True = consumed."""
+    def _sketch_letter(self, text: str) -> str | None:
+        """The single-key sketch command for typed ``text`` (L, R, C, ... X, N), if any."""
+        k = (text or "").strip().upper()
+        return k if len(k) == 1 and (k in SKETCH_TOOL_KEYS or k in SKETCH_COMMAND_KEYS) else None
+
+    def sketch_key_wanted(self, key: int, text: str = "", modifiers=Qt.KeyboardModifier.NoModifier) -> bool:
+        """Would ``handle_sketch_key`` use this key? (Answers Qt's ShortcutOverride, without side effects.)"""
         if self.sketch_state != "editing" or self.sketch_session is None or self.inline_editor.is_open:
             return False
         if modifiers & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier):
             return False
         t = self.sketch_tools
+        live = bool(t.pending) or t.tool in ("fillet", "chamfer", "offset")
+        if self._sketch_letter(text):
+            return True
+        if t.tool == "polygon" and text in ("+", "=", "-"):
+            return True
+        if key in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab, Qt.Key.Key_Backspace, Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            return live
+        return live and bool(text) and all(ch in _HUD_CHARS for ch in text)
+
+    def handle_sketch_key(self, key: int, text: str = "", modifiers=Qt.KeyboardModifier.NoModifier) -> bool:
+        """Sketch keys, wherever the focus is (except text fields): single-key commands (L, R, C, A, P, T, O,
+        D, X, N), typed values while drawing (digits / . - / space go to the HUD, Tab / Shift+Tab switch
+        fields, Backspace edits, Enter places the point or finishes a spline / ends a polyline) and +/- for
+        a polygon's side count. True = consumed."""
+        if self.sketch_state != "editing" or self.sketch_session is None or self.inline_editor.is_open:
+            return False
+        if modifiers & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier):
+            return False
+        t = self.sketch_tools
+        letter = self._sketch_letter(text)
+        if letter is not None:
+            self._on_sketch_shortcut(letter)
+            return True
+        if t.tool == "polygon" and text in ("+", "=", "-"):
+            t.adjust_polygon_sides(-1 if text == "-" else 1)
+            self._refresh_hud()
+            return True
         if key in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab):
             backwards = key == Qt.Key.Key_Backtab or bool(modifiers & Qt.KeyboardModifier.ShiftModifier)
             if t.hud_tab(backwards=backwards):
@@ -1182,10 +1247,45 @@ class CadMainWindow(QMainWindow):
         return False
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802 (Qt API)
-        if event.type() == QEvent.Type.KeyPress and self.sketch_state == "editing" and isinstance(event, QKeyEvent):
+        """Window-wide sketch keys (installed on the QApplication): any widget of this window that has focus
+        passes them to the sketch, except text fields (line edits, spin boxes, a table cell being edited)."""
+        et = event.type()
+        if (
+            et in (QEvent.Type.KeyPress, QEvent.Type.ShortcutOverride)
+            and self.sketch_state == "editing"
+            and isinstance(event, QKeyEvent)
+            and isinstance(obj, QWidget)
+            and obj.window() is self
+            and not is_text_input(QApplication.focusWidget())
+        ):
+            if et == QEvent.Type.ShortcutOverride:
+                # claim the key so no QAction shortcut fires; the KeyPress that follows is handled below
+                if self.sketch_key_wanted(event.key(), event.text(), event.modifiers()):
+                    event.accept()
+                    return True
+                return False
             if self.handle_sketch_key(event.key(), event.text(), event.modifiers()):
                 return True
         return super().eventFilter(obj, event)
+
+    def _on_sketch_wheel(self, step: int) -> bool:
+        """Mouse wheel while sketching: a polygon in progress changes its side count instead of zooming."""
+        t = self.sketch_tools
+        if self.sketch_state == "editing" and t.tool == "polygon" and t.pending:
+            t.adjust_polygon_sides(step)
+            self._refresh_hud()
+            return True
+        return False
+
+    def look_at_sketch(self) -> bool:
+        """Look At (N): view straight down the sketch plane normal (keeps zoom and centre)."""
+        if self.sketch_state != "editing":
+            return False
+        ok = self.viewport.look_at_plane()
+        if ok and self.sketch_session is not None:
+            self._redraw_sketch_geometry()
+            self.viewport.render()
+        return ok
 
     def _on_sketch_shortcut(self, key: str) -> None:
         """Single-key shortcuts: tools; A toggles a polyline's tangent-arc mode; X toggles construction."""
@@ -1193,6 +1293,9 @@ class CadMainWindow(QMainWindow):
             return
         if key == "X":
             self.toggle_sketch_construction()
+            return
+        if key == "N":
+            self.look_at_sketch()
             return
         if key == "A" and self.sketch_tools.tool == "polyline" and self.sketch_tools.pending:
             on = self.sketch_tools.toggle_arc()
@@ -1619,6 +1722,9 @@ class CadMainWindow(QMainWindow):
         self.viewport.render()
 
     def closeEvent(self, event) -> None:
+        app = QApplication.instance()
+        if app is not None:
+            app.removeEventFilter(self)
         if self.shortcuts_dialog is not None:  # non-modal cheat sheet: close it with the window
             self.shortcuts_dialog.close()
         self.viewport.shutdown()
