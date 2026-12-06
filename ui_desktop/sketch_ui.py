@@ -375,6 +375,8 @@ class CommandLine(QFrame):
         self.prompt_label = QLabel("", self)
         self.prompt_label.setStyleSheet("color:#E8D58A; font-size:10pt;")
         self.prompt_label.setTextFormat(Qt.TextFormat.PlainText)
+        # a long prompt must never widen the window: it is clipped (full text in the tooltip)
+        self.prompt_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         row.addWidget(QLabel("<span style='color:#59C7FF;font-weight:600'>Command:</span>", self))
         row.addWidget(self.prompt_label, 1)
         self.link = QLabel("<a href='#shortcuts' style='color:#8FB8DE'>Shortcuts (F1)</a>", self)
@@ -384,6 +386,7 @@ class CommandLine(QFrame):
 
     def set_prompt(self, text: str) -> None:
         self.prompt_label.setText(text)
+        self.prompt_label.setToolTip(text)  # the whole step, should the window be too narrow for it
 
     @property
     def text(self) -> str:

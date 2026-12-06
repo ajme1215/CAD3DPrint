@@ -7,33 +7,42 @@ state, the code map, known issues and the roadmap.
 
 ## 0. Cold-start checklist
 1. Read `GEMINI.md` (hard rules) and this file.
-2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`226 passed`**.
-3. Next work item: **Phase 3B — solids** (§6). Propose a design to the owner before building, and
+2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`286 passed`**.
+3. **First:** the owner hand-tests the Phase 3A.5 fix round with the checklist in §4 ("Hand-test checklist"); fix
+   what they report. **Then:** Phase 3B — solids (§6). Propose a design to the owner before building, and
    **never commit or push without the owner's approval.**
 
 ## 1. Current Status
 - **Workspace:** `C:\Projects\CAD3DPrint` · **Remote:** `https://github.com/ajme1215/CAD3DPrint.git` (public) · branch `main`.
 - **Phases done:** Phase 1 (core CAD engine, viewer, print export), Phase 2 (paper-sketch ingestion + review dialog),
-  Phase 3A (interactive 2D sketching in the main window), **Phase 3A.5 (pro sketching UX) — done, committed locally
-  in four checkpoint commits, not pushed** (the owner decides when to push).
-- **Tests:** **`226 passed`** (93 after Phase 3A; 3A.5 added `test_sketch_solver_core` 56, `test_sketch_inference_hud`
-  37, `test_sketch_modify_tools` 25, `test_ui_sketch_pro` 14, and the scoop-shim test in `test_sketch_ingest`).
-  Usually ~15–21 s with real Tesseract OCR (see §5 item 4 for occasional slow runs).
+  Phase 3A (interactive 2D sketching in the main window), **Phase 3A.5 (pro sketching UX)** and the **3A.5 hand-test
+  fix round (owner feedback items 1–12, groups A–D)** — **all committed locally, not pushed** (the owner decides when
+  to push). The fix round has **not been hand-tested yet** (see §0).
+- **Tests:** **`286 passed`** (226 after 3A.5; the fix round added `test_handtest_fixes` 21, `test_sketch_commands`
+  27, `test_ui_discoverability` 9, `test_import_drive_mode` 7, plus the ingest scoop-shim test). Usually ~15–21 s;
+  during the fix round every full run took **4–5 min** (the slow process-launch state, §5 item 4).
 - **Git history:** `dc863d0` initial, `3ff9b63` Phase 1, `b0aea56` / `590cc26` Phase 2 checkpoints, `621799d` Phase 2
   milestone, `ff193ab` docs, `583c6c4` Phase 3A, then the Phase 3A.5 checkpoints `a7c3e4e` (step 1: solver core +
   drag), `a0c32a1` (minimal conflict core), `ea67e69` (step 2: inference + HUD), `ec9c470` (step 3: tools / modify /
-  constraints) and the step 4 commit (UI wiring; see `git log`). History was rewritten once on 2026-12-05 to purge
+  constraints), `18bbe5d` (step 4: UI wiring), then the hand-test fix round `0562de3` (A: bugs 1–7), `abf5ce2`
+  (B: layout 8–10), `b3e8fc9` (C: discoverability 11), `aca0b53` (D: dimension-driven import 12) and the HANDOFF
+  commit. History was rewritten once on 2026-12-05 to purge
   GPS photos (§5 item 3): the old ids `64cdc25` / `3c34dfa` / `40981d2` no longer exist, so any clone made before that
   must be re-cloned (or `git fetch` + `git reset --hard origin/main`).
 
 ## 2. How to Run
 All commands from `C:\Projects\CAD3DPrint` in PowerShell, always with the venv interpreter:
 ```powershell
-.\.venv\Scripts\python.exe -m ui_desktop.app        # desktop app
+.\.venv\Scripts\python.exe -m ui_desktop.app        # desktop app (opens an empty part; samples: File menu)
 .\.venv\Scripts\python.exe -m pytest -v             # full suite (must pass before any commit)
 .\.venv\Scripts\python.exe -m pytest tests\test_sketch_mode_core.py -v   # one file
 ```
-- UI tests run offscreen (`QT_QPA_PLATFORM=offscreen` is set by the tests); no display needed.
+- UI tests run offscreen (`QT_QPA_PLATFORM=offscreen` is set by the tests); no display needed. `tests/conftest.py`
+  points `QSettings` at a temporary INI folder, so tests never touch the real user settings (Quick-tips flag).
+- `-m ui_desktop.app` needed a `__main__` guard: before the fix round it printed a runpy warning and **exited without
+  opening a window**. Smoke hook: `CAD3DPRINT_EXIT_AFTER_MS=2500` closes the app after 2.5 s (exit code 0).
+- **Screenshots** for review go in `screenshots\` (gitignored; owner's request). Take them on the real Windows
+  platform (offscreen has no fonts); `QWidget.grab()` shows the VTK viewport black (OpenGL surface).
 - OCR needs the local Tesseract binary (auto-discovered; installed via scoop, see `GEMINI.md` §2).
 - Fresh setup: `py -3.12 -m venv .venv`, then `.\.venv\Scripts\python.exe -m pip install -e ".[dev]"` (see `README.md`).
 
@@ -73,6 +82,10 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
       pattern, construction toggle, chain detection.
     - `sketch/annotations.py` — constraint glyph layout + hit test, dimension labels + hit test, window selection
       (inside / crossing).
+    - `sketch/commands.py` (fix round) — the **command registry** (name, group Draw / Modify / Constrain /
+      Dimension / Sketch, shortcut, one-line how-to, icon key) that feeds buttons, tooltips, the prompt line and the
+      right-click menu; `match_constraint` (which references complete a constraint), `ConstraintPick` (tool first,
+      then pick, with prompt text), `valid_constraints` / `valid_dimensions` for a selection, hover descriptions.
   - `tessellation.py` (B-Rep → mesh), `sample_parts.py` (built-in mounting bracket).
 - **`print_export/`** — `validation.py` (watertight / manifold / volume checks), `exporters.py` (`.3mf`, `.stl`, `.step`).
 - **`sketch_ingest/`** — Phase 2 paper-sketch pipeline: `contracts.py` (dataclasses), `preprocess.py`, `vectorizer.py`,
@@ -86,11 +99,14 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
     highlight / glyphs / labels), `SketchPanel` (DOF readout, dimension table, Finish / Cancel), `HudWidget`
     (typed-value fields at the cursor), `InlineValueEditor` (in-canvas dimension entry), `ShortcutsDialog`
     (Help cheat sheet, from `SKETCH_SHORTCUTS`).
-  - `sketch_import_dialog.py` — Phase 2 import & review dialog.
+  - `sketch_ui.py` (fix round) — code-drawn icons, `FlowLayout`, `SketchRibbon` (the grouped tool panel),
+    `CommandLine` (prompt line), `HoverTip`, `QuickTipsPanel`.
+  - `sketch_import_dialog.py` — Phase 2 import & review dialog (+ import mode choice, Edit in Sketch Mode).
 - **`tests/`** — `test_units`, `test_sketch_solver`, `test_modeling`, `test_print_export`, `test_sketch_ingest`,
   `test_sketch_editing`, `test_ui_smoke`, `test_sketch_mode_core` (GUI-free 3A), `test_ui_sketch_mode` (offscreen 3A),
   `test_sketch_solver_core`, `test_sketch_inference_hud`, `test_sketch_modify_tools` (GUI-free 3A.5),
-  `test_ui_sketch_pro` (offscreen 3A.5);
+  `test_ui_sketch_pro` (offscreen 3A.5), `test_handtest_fixes` (fix round A–B), `test_sketch_commands` (GUI-free C),
+  `test_ui_discoverability` (offscreen C), `test_import_drive_mode` (D); `conftest.py` (QSettings isolation);
   photos in `tests/fixtures/`.
 
 ## 4. What Is Working
@@ -108,7 +124,13 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
   - `IMG_5991.jpg` / `tests/fixtures/sample_hand_sketch.jpg` → `4` lines + `4` circles.
   - `IMG_5992.jpg` / `tests/fixtures/IMG_5992.jpg` → `4` lines (closed axis-aligned rectangle) + `4` corner circles.
 - **Scale & Dimension Binding (`pipeline.py`, `ocr_dimensions.py`):** Local Tesseract OCR with hand-print normalizations (`I0`/`l0`→`10`, `2O`→`20`, `DIA`/`MM`) flagged `needs_review=True` when uncertain; `SketchToCadBinder` performs proportional X/Y pre-scaling, `(0,0)` origin normalization, interior hole wall-clearance clamping, and assigns editable semantic parameter names (`width`, `height`, `hole_1_dia`..).
-  - **Scaling note:** hand-drawn proportions are rarely exact (IMG_5992 is drawn at aspect ~1.73, not 80/50 = 1.6). Assigning only the 80 mm width scales uniformly (→ ~80 × 46). **Assign both 80 and 50** (and the hole diameters) for an exact 80 × 50 plate with 10 mm holes; the binder scales X and Y independently.
+  - **Import modes (fix round):** **Dimensions drive geometry** (dialog default; `mode="drive"`) keeps the drawing's
+    proportions, adds H / V + joined corners, makes every assigned dimension a named constraint and lets the solver
+    reach the exact size (80 × 50 is exact whatever the drawing's proportions); holes keep their relative position
+    inside the solved outline, clear of the walls; result at (0, 0). **Proportional scaling** (`mode="proportional"`,
+    still the API default of `ingest_to_part_document` / `SketchToCadBinder.bind`) is the older behaviour below.
+    **Edit in Sketch Mode** builds the part and opens `sk_imported` in the main sketcher.
+  - **Scaling note (proportional mode):** hand-drawn proportions are rarely exact (IMG_5992 is drawn at aspect ~1.73, not 80/50 = 1.6). Assigning only the 80 mm width scales uniformly (→ ~80 × 46). **Assign both 80 and 50** (and the hole diameters) for an exact 80 × 50 plate with 10 mm holes; the binder scales X and Y independently.
 - **Editing helpers (`editing.py`, GUI-free, unit tested in `tests/test_sketch_editing.py`):** `PxMmMapper` (image px ↔ sketch mm, Y-up), draw-tool shape builders, endpoint + Shift H/V snapping (shared with sketch mode via `cad_core/sketch/draw_tools.py`), rubber-band preview polylines, `delete_primitives`, `plan_conversion_groups` / `convert_selection_grouped` (per-hole conversion, all-or-nothing), and the deep-copy snapshot `EditHistory`.
 - **Sketch Import & Review Dialog (`sketch_import_dialog.py`):**
   - Runs OpenCV + Tesseract analysis and 3D B-Rep rebuilds off the UI thread (`QThread`).
@@ -161,6 +183,63 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
 - **Test note:** `test_sketch_mode_core`'s unknown-tool example changed from `"spline"` (now a real tool) to
   `"bezier_lasso"`; the assertion is unchanged.
 
+### 3A.5 hand-test fix round (owner feedback, items 1–12)
+- **Bugs (A):** (1) New / Open / Load Sample clear the viewport (no stale VTK mesh). (2) Leaving sketch mode clears
+  every sketch overlay; the "yellow sketch left in 3D" was the *finished sketch's reference wire*, now drawn muted
+  blue-grey and hideable from the tree. (3) Polygon N: typed live (3–64), Tab D↔N, `+` / `-` / wheel; every HUD
+  tool's second field is tested. (4) Sketch view locked normal to the plane (no orbit; right / middle drag pans,
+  wheel zooms); **Look At** (`N`, button, menu). (5) Sketch keys are window-wide (app event filter, ignored while a
+  text field has focus); the viewport gets focus on sketch entry. (6) Import dialog: a typed Value cell drives
+  Assign / Update and the spin box (Enter commits). (7) `-m ui_desktop.app` fixed (lazy package import + main guard).
+- **Layout (B):** (8) The app starts with an empty "New Part"; samples stay in the File menu. (9) View menu: every
+  dock (Feature History, Inspector, Sketch) as a toggle + **Reset Layout**. (10) View → **Show Bodies While
+  Sketching** (default on, dimmed); bodies in the tree have a check box / Hide-Show menu; finished sketches too.
+  Visibility is view state (not saved, not undoable).
+- **Discoverability (C, item 11):** the sketch tool panel is a full-width top dock while sketching: labeled groups
+  Draw / Modify / Constrain / Dimension / Sketch, icon + text buttons (icons painted in code), rarely used tools in
+  **More** / **Pattern** dropdowns, wraps to more rows instead of hiding tools (2 rows at 1380 px). Rich tooltips
+  (name, shortcut, how-to). **Command line** under the viewport always shows the current step, with a
+  **Shortcuts (F1)** link. Constraint buttons work **both ways** (fitting selection → applied at once; otherwise pick
+  mode: wrong picks are refused with a hint, a complete set applies itself, Enter applies, Esc ends). **Right-click**
+  (no drag) selects what is under the cursor and lists only the constraints / dimensions that fit, plus
+  Construction / Delete / Look At / Finish / Cancel. **Hover** names geometry ("Line 3 — free to move") and highlights
+  constraint glyphs ("Parallel: Line 2 ∥ Line 5"). **Quick tips** on the first sketch (Don't show again → QSettings;
+  Help → Quick Tips). The old *Sketch Tools* / *Sketch Constraints* toolbars are gone (`sketch_toolbar` /
+  `constraint_toolbar` now name the panel and its Constrain group).
+- **Data-driven import (D, item 12):** see Phase 2 "Import modes". Tested on IMG_5991 (80 × 50, 4 × Ø10 inside;
+  also 50 × 80, 200 × 30, 30 × 120) and in the dialog + window.
+- **Test changes:** the start document is now empty, so `test_ui_smoke` and two `test_ui_sketch_mode` tests load the
+  mounting bracket explicitly; their assertions are unchanged.
+
+### Hand-test checklist (fix round; for the owner)
+Start: `.\.venv\Scripts\python.exe -m ui_desktop.app`.
+1. The window opens on an empty part. File → Load Sample: Mounting Bracket shows it; File → New Empty Part → the 3D
+   view is empty again.
+2. Sketch → New Sketch on XY: the view looks straight down; Quick tips appear (tick "Don't show again", Got it).
+   Right-drag: the view slides (no tilt). Press `N`: straight-on again.
+3. Hover the tool buttons: each tooltip says what it does and its key. Make the window narrow: the panel goes to more
+   rows, no `»`.
+4. Click Rectangle (or press `R`), click two corners; read the Command line at each step. Press `Esc`.
+5. Draw two slanted lines with Line. Click **Parallel** with nothing selected: the Command line says
+   "Parallel: select 2 lines (0/2 selected)…"; click a circle (refused, with a hint), then both lines → applied.
+   Esc ends it.
+6. Select both lines (click, Ctrl+click) and right-click one: the menu shows Parallel / Perpendicular / Equal / Angle
+   Dimension, not Tangent / Concentric.
+7. Hover a line: a small label names it. Hover a constraint symbol (e.g. "//"): it turns yellow and is named.
+8. Polygon: click the center, type `8` → 8 sides live; `+` / `-` or the wheel change it; Tab switches D / N.
+9. Click Finish Sketch: no yellow left over; the finished sketch is a thin blue-grey outline. In Feature History,
+   right-click the sketch → Hide Sketch / Show Sketch.
+10. View menu: toggle Feature History / Inspector / Sketch off and on; Reset Layout brings them back. Toggle Show
+    Bodies While Sketching while in a sketch on the bracket. In Feature History, open Bodies, right-click the body → Hide Body (or untick it).
+11. Press F1 (or click "Shortcuts (F1)"): the shortcut list opens.
+12. File → Import Paper Sketch → IMG_5991.jpg. Assign 80 to the bottom line, 50 to a side line, 10 to all holes
+    (Select All Holes, type 10, Enter). Type a value straight in the table's Value cell + Enter: the box below
+    follows. Keep "Dimensions drive geometry" and click **Edit in Sketch Mode**: the sketcher opens with an exact
+    80 × 50 outline, width / height / hole_N_dia in the Sketch panel. Change width to 100 → the outline follows.
+
+**Not verified by hand yet:** everything in this round (only offscreen tests and real-window smoke runs). Bug 5
+(keys only working with viewport focus) could not be reproduced offscreen; the fix is the window-wide key filter.
+
 ---
 
 ## 5. Open Issues & Known Limitations
@@ -179,11 +258,13 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
 7. **Line endings:** `.gitattributes` pins `*.py` / `*.md` to LF; keep new files LF.
 8. **Known issue (revisit in 3B) — face sketches keep a fixed plane copy:** "Sketch on Face" stores a copy of the face's plane (origin / normal / X axis) in the `SketchFeature`; there is **no link back to the face**. If upstream features change (e.g. the base plate gets thicker), the sketch stays where it was and does not follow the face. Needs persistent face references (topological naming) or re-deriving the plane from a referenced feature + face selector at rebuild.
 9. **Sketch-mode limitations left after 3A.5:** while editing an existing sketch the full current model is shown (not rolled back to before the sketch); the plane grid is hard to see through a solid whose face lies exactly on the sketch plane (the sketch itself is always visible via the overlay layer). Patterns are plain copies (count / spacing not editable afterwards — linked patterns are in 3B). Trim / extend work on lines, arcs and circles only (not ellipses / splines); the circular-pattern center is the sketch origin when chosen through the dialog. Glyphs are laid out in mm, so they re-space on the next edit after a zoom, not during it. The interaction is covered by offscreen tests and a real-VTK smoke run, but has not been tried by hand on a high-DPI screen.
+10. **Fix-round limitations:** the right-click menu decides "fits" by reference types (plus: no H / V again on a line that already has one); a fitting constraint can still be refused by the solver as redundant / conflicting (reported in the panel as before). Drive-mode import leaves hole *positions* free (only their diameters are dimensioned): add position dimensions in the sketcher if they matter. Drive mode is not the API default (`ingest_to_part_document` keeps `"proportional"` so older callers / tests are unchanged). The tool panel takes 2 rows (~160 px) at 1380 px width; on very small screens it takes 3. A long command-line prompt is clipped (full text in its tooltip). The 3D view stays orbit-free only while sketching (right-drag pans there).
 
 ---
 
 ## 6. Roadmap
-- **Phase 1, Phase 2, Phase 3A, Phase 3A.5 — Done** (3A.5 committed locally, not pushed).
+- **Phase 1, Phase 2, Phase 3A, Phase 3A.5 + hand-test fix round — Done** (committed locally, not pushed).
+- **NOW — owner hand-test** of the fix round (§4 checklist); fix what they find.
 - **NEXT — Phase 3B — solids:** interactive 3D feature authoring from sketches / picked faces and edges: **Extrude Boss / Cut**, **Hole**, **Fillet**, **Chamfer**, **Boolean Combine / Cut**, **Mirror / Pattern** (Extrude from a finished sketch is the natural first step: sketches already rebuild into faces). Fix §5 item 8 (face sketches following their face). Also from 3A.5: **linked sketch patterns** (editable count /
   spacing) and rolling the model back while editing an older sketch (§5 item 9).
 - **Phase 3C — print tools:** 3D-printing–oriented tooling on top of `print_export/` (scope to be agreed with the owner).

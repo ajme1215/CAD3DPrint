@@ -1198,7 +1198,7 @@ class CadMainWindow(QMainWindow):
         text = self.sketch_tools.prompt()
         n = len(self.sketch_selection)
         if self.sketch_tools.tool == SELECT and n:
-            text += f" {n} selected: right-click for the constraints / dimensions that fit, or click a Constrain button."
+            text += f" {n} selected: right-click for what fits."
         return text
 
     def _refresh_prompt(self) -> None:
