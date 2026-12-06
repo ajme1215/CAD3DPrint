@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Callable, Iterable
@@ -135,6 +136,7 @@ class ConstraintDiagnosis:
     constraint_ids: tuple[str, ...] = ()
     implicit_owners: tuple[str, ...] = ()  # "~arc:<id>" / "~ellipse:<id>" entity equations involved
     max_residual_mm: float = 0.0
+    minimal: bool = False  # True when ``Sketch.minimize_diagnosis`` reduced the set to a minimal core
 
     @property
     def ok(self) -> bool:
@@ -806,6 +808,118 @@ class Sketch:
         ids = tuple(c.id for c in self.constraints if c.id in involved_owners)
         implicit = tuple(sorted(o for o in involved_owners if o.startswith(IMPLICIT_PREFIX)))
         return ConstraintDiagnosis(kind, ids, implicit, max_res)
+
+    def _connected_constraint_ids(self, system: _SolverSystem, seed_ids: set[str]) -> list[str]:
+        """Constraint ids (sketch order) connected to ``seed_ids`` through shared variables."""
+        eqs = system.equations
+        if eqs is None or eqs.n_rows == 0:
+            return [c.id for c in self.constraints if c.id in seed_ids]
+        _, jac = eqs.evaluate(system.q0)
+        nz = jac != 0.0
+        owners = eqs.row_owner
+        rows = [i for i, o in enumerate(owners) if o in seed_ids]
+        seen_rows: set[int] = set(rows)
+        cols: set[int] = set()
+        while rows:
+            new_cols = set(np.nonzero(nz[rows, :].any(axis=0))[0].tolist()) - cols
+            if not new_cols:
+                break
+            cols |= new_cols
+            nxt = set(np.nonzero(nz[:, sorted(new_cols)].any(axis=1))[0].tolist()) - seen_rows
+            seen_rows |= nxt
+            rows = sorted(nxt)
+        keep = {owners[i] for i in seen_rows} | seed_ids
+        return [c.id for c in self.constraints if c.id in keep]
+
+    def minimize_diagnosis(
+        self,
+        diag: ConstraintDiagnosis,
+        *,
+        focus_ids: Iterable[str] = (),
+        budget_s: float = 0.05,
+    ) -> ConstraintDiagnosis:
+        """Shrink a diagnosis to a *minimal* set (deletion filter): drop each candidate in turn and keep it
+        out when the rest still conflicts (or, for a redundancy, the focus constraints are still redundant).
+
+        Every remaining constraint is then necessary: removing any one of them resolves the problem. Only
+        the candidate subset (plus implicit entity equations) is tested, starting from the current geometry,
+        never modifying the sketch. Older constraints are tried first and ``focus_ids`` (the edit being
+        rolled back) last, so the core prefers to name the new constraint.
+
+        The linear diagnosis can miss a constraint that only matters non-linearly (e.g. Horizontal +
+        distance 20 + horizontal distance 15: at the least-squares compromise the line is exactly
+        horizontal, so the Horizontal row has zero residual and no first-order weight). So a conflict set is
+        first checked to conflict *on its own*; if it does not, the candidates are widened to every
+        constraint connected to them (through shared variables) before filtering.
+
+        Meant for rollbacks, not per drag frame: when the work exceeds ``budget_s`` the unminimized set is
+        returned (the widened one if widening was needed, else the original diagnosis).
+        """
+        if diag.kind not in ("conflict", "redundant") or len(diag.constraint_ids) <= 1:
+            return diag
+        focus = [cid for cid in diag.constraint_ids if cid in set(focus_ids)]
+        if diag.kind == "redundant" and not focus:
+            return diag
+        t_end = time.perf_counter() + float(budget_s)
+        base = self._build_system()
+        pt_index, rad_index, n_vars = base.pt_index, base.rad_index, int(base.q0.size)
+        implicit = set(diag.implicit_owners)
+
+        def compiled(ids: list[str]):
+            return compile_equations(self, pt_index, rad_index, n_vars, only_owners=set(ids) | implicit)
+
+        def still_conflicting(ids: list[str]) -> bool:
+            eqs = compiled(ids)
+            _, ok, _, _ = newton_project(eqs.evaluate, base.q0, residuals=eqs.residuals, lb=base.lb, ub=base.ub, max_iter=15)
+            if ok:
+                return False
+            ls = least_squares(
+                eqs.residuals, base.q0, jac=eqs.jacobian, bounds=(base.lb, base.ub), method="trf", max_nfev=60
+            )
+            return float(np.max(np.abs(eqs.residuals(ls.x)))) > 1e-4
+
+        def rank(eqs, owners_ok=None) -> int:
+            _, jac = eqs.evaluate(base.q0)
+            if owners_ok is not None:
+                jac = jac[[i for i, o in enumerate(eqs.row_owner) if owners_ok(o)], :]
+            if jac.size == 0:
+                return 0
+            sv = np.linalg.svd(jac, compute_uv=False)
+            return int(np.sum(sv > 1e-7 * max(float(sv[0]), 1.0)))
+
+        def still_redundant(ids: list[str]) -> bool:
+            eqs = compiled(ids)
+            focus_set = set(focus)
+            n_focus_rows = sum(1 for o in eqs.row_owner if o in focus_set)
+            return rank(eqs) < rank(eqs, lambda o: o not in focus_set) + n_focus_rows
+
+        test = still_conflicting if diag.kind == "conflict" else still_redundant
+        core = list(diag.constraint_ids)
+        fallback = diag
+        if diag.kind == "conflict" and not still_conflicting(core):
+            core = self._connected_constraint_ids(base, set(core))
+            fallback = ConstraintDiagnosis(diag.kind, tuple(core), diag.implicit_owners, diag.max_residual_mm)
+            if time.perf_counter() > t_end or not still_conflicting(core):
+                return fallback
+        order = [cid for cid in core if cid not in focus] + focus
+        for cid in order:
+            if time.perf_counter() > t_end:
+                return fallback
+            if diag.kind == "redundant" and cid in focus:
+                continue  # the focus constraints define the redundancy being explained
+            trial = [c for c in core if c != cid]
+            if trial and test(trial):
+                core = trial
+        if time.perf_counter() > t_end:
+            return fallback
+        kept = set(core)
+        return ConstraintDiagnosis(
+            diag.kind,
+            tuple(c.id for c in self.constraints if c.id in kept),
+            diag.implicit_owners,
+            diag.max_residual_mm,
+            minimal=True,
+        )
 
     def fully_constrained_entity_ids(self, analysis: DofAnalysis | None = None) -> set[str]:
         """Entities whose every defining point (and radius, for circles) is fixed by the constraints."""

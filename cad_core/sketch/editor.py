@@ -651,7 +651,9 @@ class SketchEditSession:
         self._dof = None
         res = self.sketch.solve(max_nfev=self.max_nfev)
         if res.status == SolveStatus.CONFLICTING:
-            diag = self.sketch.diagnose()  # at the solver's best compromise, before rolling back
+            # At the solver's best compromise, before rolling back; then shrunk to a minimal core (capped)
+            diag = self.sketch.diagnose()
+            diag = self.sketch.minimize_diagnosis(diag, focus_ids=constraint_ids)
             blame = self._blame(diag)  # names come from the edited sketch (incl. the new constraint)
             self._restore(before)
             return EditOutcome(
@@ -671,6 +673,7 @@ class SketchEditSession:
             self._dof = None
         if reject_redundant and self._redundancy() > redundant_before:
             diag = self.sketch.diagnose(focus_ids=constraint_ids)
+            diag = self.sketch.minimize_diagnosis(diag, focus_ids=constraint_ids)
             blame = self._blame(diag)
             self._restore(before)
             return EditOutcome(

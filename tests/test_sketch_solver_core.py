@@ -668,3 +668,67 @@ def test_fixed_point_cannot_be_dragged():
     s = SketchEditSession(SketchPlane.XY())
     assert not s.begin_drag(DragGrab(GRAB_POINT, "origin"), (0.0, 0.0))
     assert not s.dragging
+
+
+def test_minimal_conflict_core_drops_innocent_constraints_and_respects_budget():
+    s, (bottom, right, top, left) = _anchored_rectangle()
+    assert s.add_dimension(DimensionRequest("line_length", (bottom.id,)), 30.0).ok
+    assert s.add_dimension(DimensionRequest("line_length", (right.id,)), 20.0).ok
+    corner = right.end_id
+    out = s.add_dimension(DimensionRequest("distance", (corner, "origin")), 5.0)
+    assert not out.ok
+    kinds = sorted(type(c).__name__ for c in s.sketch.constraints if c.id in out.conflict_ids)
+    # |corner| >= 30 - 20 = 10 > 5 needs only the anchor, both lengths and the new distance: H/V are innocent
+    assert len(out.conflict_ids) == 4
+    assert "HorizontalConstraint" not in kinds and "VerticalConstraint" not in kinds
+    assert out.conflict_ids[-1].startswith("c_dim")
+
+    # Directly on the sketch: the full set first, then the minimal core; a zero budget returns the full set
+    sk = Sketch()
+    p0 = sk.add_point(0.0, 0.0, fixed=True)
+    p1 = sk.add_point(10.0, 0.5)
+    ln = sk.add_line(p0, p1)
+    sk.add_constraint(HorizontalConstraint("h", ln.id))
+    sk.add_constraint(DistanceConstraint("d1", p0.id, p1.id, MM(20.0)))
+    # 15 mm across with a 20 mm length is only possible if the line tilts, which H forbids: all 3 needed
+    sk.add_constraint(HorizontalDistanceConstraint("hd", p0.id, p1.id, MM(15.0)))
+    p_free = sk.add_point(50.0, 50.0)
+    ln2 = sk.add_line(p0, p_free)
+    sk.add_constraint(VerticalConstraint("innocent", ln2.id))  # unrelated, consistent
+    assert not sk.solve().is_valid
+    full = sk.diagnose()
+    # The linear diagnosis misses H (zero residual and no first-order weight at the compromise) ...
+    assert set(full.constraint_ids) == {"d1", "hd"}
+    # ... the minimal pass verifies {d1, hd} does not conflict alone, widens to the connected constraints
+    # and filters: all three are needed, the unrelated vertical is not.
+    core = sk.minimize_diagnosis(full, focus_ids=["hd"])
+    assert core.minimal and set(core.constraint_ids) == {"h", "d1", "hd"}
+    # Over budget: the verified (widened) set is reported unminimized
+    capped = sk.minimize_diagnosis(full, budget_s=0.0)
+    assert not capped.minimal and set(capped.constraint_ids) == {"h", "d1", "hd"}
+
+    # A pair that conflicts on its own: the horizontal constraint is dropped from the core
+    sk2 = Sketch()
+    a0 = sk2.add_point(0.0, 0.0, fixed=True)
+    a1 = sk2.add_point(10.0, 0.5)
+    l2 = sk2.add_line(a0, a1)
+    sk2.add_constraint(HorizontalConstraint("h", l2.id))
+    sk2.add_constraint(DistanceConstraint("d1", a0.id, a1.id, MM(20.0)))
+    sk2.add_constraint(HorizontalDistanceConstraint("hd", a0.id, a1.id, MM(30.0)))
+    assert not sk2.solve().is_valid
+    core2 = sk2.minimize_diagnosis(sk2.diagnose(), focus_ids=["hd"])
+    assert set(core2.constraint_ids) == {"d1", "hd"}
+
+
+def test_minimal_redundancy_core():
+    sk = Sketch()
+    pts, lines = sk.add_rectangle(0.0, 0.0, 40.0, 20.0)
+    bottom, right, top, left = lines
+    sk.add_constraint(ParallelConstraint("par", bottom.id, top.id))
+    assert sk.solve().is_valid
+    full = sk.diagnose(focus_ids=["par"])
+    core = sk.minimize_diagnosis(full, focus_ids=["par"])
+    assert core.minimal
+    # "par" is implied by the two horizontals (removing either breaks the dependency)
+    h_ids = {c.id for c in sk.constraints if isinstance(c, HorizontalConstraint)}
+    assert set(core.constraint_ids) == h_ids | {"par"}
