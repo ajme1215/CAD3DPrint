@@ -476,8 +476,10 @@ def test_tool_state_snapping_priority_and_actions():
     t.set_tool("dimension")
     act = t.click(s, (40.0, 0.2), tol_mm=1.0)
     assert isinstance(act, DimensionAction) and act.request == DimensionRequest("line_length", (lines[0],))
+    t.end_dimension_pick()  # the window committed the length (else a circle next = center-to-line distance)
     act = t.click(s, (25.0, 25.3), tol_mm=1.0)
     assert act.request == DimensionRequest("diameter", (circle,))
+    t.end_dimension_pick()
     assert t.click(s, (0.2, 0.1), tol_mm=1.0) is None and t.busy
     ctr = s.sketch.entities[circle].center_id
     act = t.click(s, (20.1, 25.0), tol_mm=1.0)

@@ -31,7 +31,12 @@ Typed values (``cad_core.sketch.hud``): after the first click of a shape the HUD
 and ``hud_enter`` commits the click at the last cursor position.
 
 Dimension tool: line -> length, circle -> diameter, arc -> radius, point then point -> distance, point then
-line -> point-to-line distance, Shift+click a line then click a second line -> angle.
+line -> point-to-line distance, Shift+click a line then click a second line -> angle. A circle / arc stands for
+its center when paired: after a line / circle / arc pick (whose length / diameter / radius value is still open)
+a click on a second curve switches to a distance instead -- circle / arc then line (or line then circle / arc)
+-> center-to-line distance, circle / arc then circle / arc -> center-to-center distance; point then circle /
+arc -> point-to-center distance. The window calls ``end_dimension_pick`` once that first value is committed or
+cancelled, so the next click starts a fresh dimension.
 
 Esc: first clears a shape / dimension in progress, then returns to Select; it never leaves sketch mode.
 """
@@ -140,6 +145,9 @@ class SketchToolState:
         self.pending: list[ClickInfo] = []
         self.pending_dim_point: str | None = None
         self.pending_dim_line: str | None = None
+        # Dimension tool: the line / circle / arc just dimensioned on its own; a click on a second curve
+        # turns the pick into a distance (a circle / arc standing for its center) while its value is open
+        self.dim_followup: str | None = None
         self.grid_step_mm = float(grid_step_mm)
         self.grid_snap = bool(grid_snap)
         self.hud = hud_mod.HudState()
@@ -172,9 +180,14 @@ class SketchToolState:
         self.chain_ref = None
         self.pending_dim_point = None
         self.pending_dim_line = None
+        self.dim_followup = None
         self.typed = {}
         self.hud.configure(())
         self.hud.clear()
+
+    def end_dimension_pick(self) -> None:
+        """The window committed or cancelled the Dimension tool's value: the next click starts afresh."""
+        self.dim_followup = None
 
     @property
     def busy(self) -> bool:
@@ -197,7 +210,15 @@ class SketchToolState:
             if self.pending_dim_line:
                 return "Dimension: click a second line for the angle between them (Esc cancels)."
             if self.pending_dim_point:
-                return "Dimension: click a second point (distance) or a line (point-to-line distance); Esc cancels."
+                return (
+                    "Dimension: click a second point (distance), a line (point-to-line distance) or a circle / arc "
+                    "(distance to its center); Esc cancels."
+                )
+            if self.dim_followup:
+                return (
+                    "Dimension: type the value (Enter), or click another line / circle / arc for the distance "
+                    "between them (circles and arcs count from their center)."
+                )
             return (
                 "Dimension: click a line (length), circle (diameter), arc (radius), a point then a point / line "
                 "(distance), or Shift+click a line then another line (angle)."
@@ -566,6 +587,7 @@ class SketchToolState:
                 return None
             first, self.pending_dim_line = self.pending_dim_line, None
             return DimensionAction(DimensionRequest("angle", (first, eid)))
+        followup, self.dim_followup = self.dim_followup, None
         hit = session.nearest_point(raw, tol_mm)
         if hit is not None:
             if self.pending_dim_point is None:
@@ -579,22 +601,62 @@ class SketchToolState:
         if eid is None:
             return None
         ent = sk.entities[eid]
-        if self.pending_dim_point is not None and isinstance(ent, SketchLine):
+        if self.pending_dim_point is not None and isinstance(ent, (SketchLine, SketchCircle, SketchArc)):
             first, self.pending_dim_point = self.pending_dim_point, None
-            if first in (ent.start_id, ent.end_id):
+            if isinstance(ent, SketchLine):
+                if first in (ent.start_id, ent.end_id):
+                    return None
+                return DimensionAction(DimensionRequest("point_line_distance", (first, eid)))
+            # point then circle / arc: the distance to its center (nothing on the center itself)
+            if first == ent.center_id:
                 return None
-            return DimensionAction(DimensionRequest("point_line_distance", (first, eid)))
+            return DimensionAction(DimensionRequest("distance", (first, ent.center_id)))
         self.pending_dim_point = None
+        if followup is not None and followup != eid and not shift:
+            pair = self._curve_pair_request(sk, followup, eid)
+            if pair is not None:
+                return pair
         if isinstance(ent, SketchLine):
             if shift:
                 self.pending_dim_line = eid
                 return None
+            self.dim_followup = eid
             return DimensionAction(DimensionRequest("line_length", (eid,)))
         if isinstance(ent, SketchCircle):
+            self.dim_followup = eid
             return DimensionAction(DimensionRequest("diameter", (eid,)))
         if isinstance(ent, SketchArc):
+            self.dim_followup = eid
             return DimensionAction(DimensionRequest("radius", (eid,)))
         return None
+
+    @staticmethod
+    def _curve_pair_request(sk, first_id: str, second_id: str) -> SketchAction | None:
+        """The distance for a second curve picked right after a single-curve dimension (circles / arcs count
+        from their center). None when the pair has no distance -- line + line (the new line's length), or a
+        center that lies on the line / on the other center (a zero distance): the new curve's own dimension."""
+        a, b = sk.entities.get(first_id), sk.entities.get(second_id)
+        round_types = (SketchCircle, SketchArc)
+        eps = 1e-6  # mm
+        if isinstance(a, round_types) and isinstance(b, round_types):
+            pa, pb = sk.points[a.center_id], sk.points[b.center_id]
+            if math.hypot(pa.x - pb.x, pa.y - pb.y) <= eps:
+                return None  # concentric
+            return DimensionAction(DimensionRequest("distance", (a.center_id, b.center_id)))
+        if isinstance(a, round_types) and isinstance(b, SketchLine):
+            center, line = a.center_id, b
+        elif isinstance(a, SketchLine) and isinstance(b, round_types):
+            center, line = b.center_id, a
+        else:
+            return None
+        c, p0, p1 = sk.points[center], sk.points[line.start_id], sk.points[line.end_id]
+        dx, dy = p1.x - p0.x, p1.y - p0.y
+        length = math.hypot(dx, dy)
+        if center in (line.start_id, line.end_id) or (
+            length > eps and abs(dx * (c.y - p0.y) - dy * (c.x - p0.x)) / length <= eps
+        ):
+            return None  # the center lies on the line: the distance is zero
+        return DimensionAction(DimensionRequest("point_line_distance", (center, line.id)))
 
     def hover(
         self, session: SketchEditSession, raw: Point2, *, tol_mm: float, shift: bool = False, ctrl: bool = False

@@ -236,7 +236,7 @@ class CadMainWindow(QMainWindow):
         self.sketch_hud = HudWidget(self.viewport)
         self.inline_editor = InlineValueEditor(self.viewport)
         self.inline_editor.accepted.connect(self._on_inline_accepted)
-        self.inline_editor.cancelled.connect(self._close_inline_editor)
+        self.inline_editor.cancelled.connect(self._cancel_inline_editor)
         self.hover_tip = HoverTip(self.viewport)
         self.hover_tip_text = ""
         self.constraint_pick: ConstraintPick | None = None  # "tool first, then pick" constraint command
@@ -1279,7 +1279,7 @@ class CadMainWindow(QMainWindow):
         if self.sketch_state != "editing":
             return
         if self.inline_editor.is_open:
-            self._close_inline_editor()
+            self._cancel_inline_editor()
             return
         if self._sketch_press is not None:
             self._cancel_sketch_press()
@@ -1711,12 +1711,19 @@ class CadMainWindow(QMainWindow):
                 return
             self.set_sketch_dimension_value(cid, value)
         elif ctx[0] == "add":
+            self.sketch_tools.end_dimension_pick()  # the value is committed: the next pick starts afresh
             request = ctx[1]
             value = self._parse_inline(text, request.kind == "angle")
             if value is None:
                 self._status_label.setText(f"'{text}' is not a value.")
                 return
-            self._after_sketch_edit(self.sketch_session.add_dimension(request, value))
+            self._after_dimension_add(self.sketch_session.add_dimension(request, value))
+
+    def _cancel_inline_editor(self) -> None:
+        """Esc in the in-place editor: nothing is added, and the Dimension tool's next pick starts afresh."""
+        self._close_inline_editor()
+        self.sketch_tools.end_dimension_pick()
+        self._refresh_prompt()
 
     def _close_inline_editor(self) -> None:
         if self.inline_editor.is_open:
@@ -1963,12 +1970,29 @@ class CadMainWindow(QMainWindow):
             self._open_new_dimension_editor(request, current)
             return None
         value = self._request_dimension_value(request, current)
+        self.sketch_tools.end_dimension_pick()  # the value was answered: the next pick starts afresh
         if value is None:
             self._status_label.setText("Dimension cancelled.")
+            self._refresh_prompt()
             return None
         outcome = self.sketch_session.add_dimension(request, value)
-        self._after_sketch_edit(outcome)
+        self._after_dimension_add(outcome)
         return outcome
+
+    def _after_dimension_add(self, outcome: EditOutcome) -> None:
+        """A new dimension that conflicts (or is redundant) is refused cleanly: the session already restored
+        the exact pre-edit sketch, and nothing is drawn red -- the reason goes to the status bar / panel."""
+        if outcome.ok:
+            self._after_sketch_edit(outcome)
+            return
+        refused = EditOutcome(
+            False,
+            f"Dimension not added (the sketch is unchanged): {outcome.message}",
+            solve=outcome.solve,
+            conflict_ids=(),
+        )
+        self._after_sketch_edit(refused)
+        self.sketch_panel.set_status_error(False)  # a clean refusal, not a broken sketch: no red text
 
     def _request_dimension_value(self, request: DimensionRequest, current_mm: float) -> float | None:
         if self.sketch_value_provider is not None:
