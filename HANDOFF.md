@@ -7,18 +7,22 @@ state, the code map, known issues and the roadmap.
 
 ## 0. Cold-start checklist
 1. Read `GEMINI.md` (hard rules) and this file.
-2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`93 passed`**.
-3. Next work item: **Phase 3A.5 — pro sketching UX** (§6). Propose a design to the owner before building, and
+2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`226 passed`**.
+3. Next work item: **Phase 3B — solids** (§6). Propose a design to the owner before building, and
    **never commit or push without the owner's approval.**
 
 ## 1. Current Status
 - **Workspace:** `C:\Projects\CAD3DPrint` · **Remote:** `https://github.com/ajme1215/CAD3DPrint.git` (public) · branch `main`.
 - **Phases done:** Phase 1 (core CAD engine, viewer, print export), Phase 2 (paper-sketch ingestion + review dialog),
-  **Phase 3A (interactive 2D sketching in the main window) — done and committed.**
-- **Tests:** **`93 passed`** (65 before Phase 3A; +24 GUI-free sketch-mode tests, +4 offscreen UI sketch-mode tests).
-  Usually ~15–18 s with real Tesseract OCR (see §5 item 4 for occasional slow runs).
+  Phase 3A (interactive 2D sketching in the main window), **Phase 3A.5 (pro sketching UX) — done, committed locally
+  in four checkpoint commits, not pushed** (the owner decides when to push).
+- **Tests:** **`226 passed`** (93 after Phase 3A; 3A.5 added `test_sketch_solver_core` 56, `test_sketch_inference_hud`
+  37, `test_sketch_modify_tools` 25, `test_ui_sketch_pro` 14, and the scoop-shim test in `test_sketch_ingest`).
+  Usually ~15–21 s with real Tesseract OCR (see §5 item 4 for occasional slow runs).
 - **Git history:** `dc863d0` initial, `3ff9b63` Phase 1, `b0aea56` / `590cc26` Phase 2 checkpoints, `621799d` Phase 2
-  milestone, `ff193ab` docs, then the Phase 3A commit (see `git log`). History was rewritten once on 2026-12-05 to purge
+  milestone, `ff193ab` docs, `583c6c4` Phase 3A, then the Phase 3A.5 checkpoints `a7c3e4e` (step 1: solver core +
+  drag), `a0c32a1` (minimal conflict core), `ea67e69` (step 2: inference + HUD), `ec9c470` (step 3: tools / modify /
+  constraints) and the step 4 commit (UI wiring; see `git log`). History was rewritten once on 2026-12-05 to purge
   GPS photos (§5 item 3): the old ids `64cdc25` / `3c34dfa` / `40981d2` no longer exist, so any clone made before that
   must be re-cloned (or `git fetch` + `git reset --hard origin/main`).
 
@@ -54,7 +58,21 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
     - `sketch/picking.py` — `CameraState`, pixel ray → plane picking, mm-per-pixel, world → display.
     - `sketch/editor.py` — `SketchEditSession`: shapes → entities + auto constraints (`build_shape`), solve with
       rollback, dimensions, delete, undo / redo, `build_feature`.
-    - `sketch/tool_state.py` — `SketchToolState`: Select / Draw / Dimension state machine and snap resolution.
+    - `sketch/tool_state.py` — `SketchToolState`: Select / Draw / Modify / Dimension state machine, inference-driven
+      snap resolution, typed-value HUD state, polyline arc toggle, `select_target` (points before curves).
+  - **Pro sketching (Phase 3A.5, GUI-free):**
+    - `sketch/equations.py` — compiled constraint equations with exact analytic Jacobians (row owners name the
+      constraints in a conflict); regular tangency forms for shared endpoints.
+    - `sketch/solver.py` — min-norm Newton fast path, SciPy `least_squares` fallback, conflict diagnosis and the
+      minimal conflict core (drop-one-and-recheck, only on rollback, capped at 50 ms → falls back to the full set).
+    - `sketch/drag.py` — `DragSolver`: weighted min-norm Newton per frame on the connected component only.
+    - `sketch/inference.py` — `SnapIndex` (cached per sketch revision) + `infer()`: endpoint / midpoint / center /
+      quadrant / intersection / on-curve snaps, H/V guides, tangent / perpendicular / parallel hints, glyph text.
+    - `sketch/hud.py` — HUD fields per tool step, `HudState`, `apply_typed` (typed values → point + dimensions).
+    - `sketch/modify.py` — trim, extend, fillet, chamfer (virtual sharp corner), offset, mirror, linear / circular
+      pattern, construction toggle, chain detection.
+    - `sketch/annotations.py` — constraint glyph layout + hit test, dimension labels + hit test, window selection
+      (inside / crossing).
   - `tessellation.py` (B-Rep → mesh), `sample_parts.py` (built-in mounting bracket).
 - **`print_export/`** — `validation.py` (watertight / manifold / volume checks), `exporters.py` (`.3mf`, `.stl`, `.step`).
 - **`sketch_ingest/`** — Phase 2 paper-sketch pipeline: `contracts.py` (dataclasses), `preprocess.py`, `vectorizer.py`,
@@ -64,11 +82,15 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
   - `app.py` (entry point), `main_window.py` (`CadMainWindow`: menus / toolbars, sketch-mode state machine
     `idle` / `pick_face` / `editing`, document undo / redo), `viewport.py` (VTK viewport, picking, sketch input hooks,
     overlay renderer layer), `feature_tree.py`, `inspector.py`.
-  - `sketch_mode.py` — `SketchOverlay` (VTK actors for grid / geometry / preview / labels) and `SketchPanel`
-    (DOF readout, dimension table, Finish / Cancel).
+  - `sketch_mode.py` — `SketchOverlay` (VTK actors for grid / geometry / preview / guides / window / conflict
+    highlight / glyphs / labels), `SketchPanel` (DOF readout, dimension table, Finish / Cancel), `HudWidget`
+    (typed-value fields at the cursor), `InlineValueEditor` (in-canvas dimension entry), `ShortcutsDialog`
+    (Help cheat sheet, from `SKETCH_SHORTCUTS`).
   - `sketch_import_dialog.py` — Phase 2 import & review dialog.
 - **`tests/`** — `test_units`, `test_sketch_solver`, `test_modeling`, `test_print_export`, `test_sketch_ingest`,
-  `test_sketch_editing`, `test_ui_smoke`, `test_sketch_mode_core` (GUI-free 3A), `test_ui_sketch_mode` (offscreen 3A);
+  `test_sketch_editing`, `test_ui_smoke`, `test_sketch_mode_core` (GUI-free 3A), `test_ui_sketch_mode` (offscreen 3A),
+  `test_sketch_solver_core`, `test_sketch_inference_hud`, `test_sketch_modify_tools` (GUI-free 3A.5),
+  `test_ui_sketch_pro` (offscreen 3A.5);
   photos in `tests/fixtures/`.
 
 ## 4. What Is Working
@@ -107,6 +129,38 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
 - **Undo / Redo:** `Ctrl+Z`, `Ctrl+Y` / `Ctrl+Shift+Z` go to the sketch history while sketching and to the **document history** otherwise (Finish Sketch, Delete / Suppress feature, inspector Apply, edge Fillet / Chamfer; 100 steps; reset on New / Open / Load; display units are not part of it). Document-changing actions (New / Open / Import / Export / samples / Rebuild / tree / units) are disabled while sketching, and entering / leaving sketch mode never touches the document history.
 - **Tests:** `tests/test_sketch_mode_core.py` (plane ↔ world for datum planes and arbitrary / oblique / reversed faces, ray-plane picking, constraint generation, DOF, solver rollback, redundancy, session undo, tool state) and `tests/test_ui_sketch_mode.py` (offscreen: new sketch on XY → rectangle + circle → dimension → finish → JSON round trip → extrude volume; document undo across mode switches; Sketch on Face incl. non-planar rejection; rollback / Esc / delete).
 
+### Phase 3A.5 — Pro sketching UX
+- **Solver core:** exact Jacobians (no finite differences), min-norm Newton with SciPy fallback, regular tangency at
+  shared endpoints (fillet / tangent arc DOF counts are right). New constraints: midpoint, symmetric, point H/V
+  alignment, angle to X, point-to-line distance, chain offset, fix; ellipse entity. All save / load.
+- **Conflicts:** a rolled-back edit names the constraints involved (*"Conflicting: Length d1, Equal …"*), drawn in red
+  (geometry, glyphs, dimension labels) until the next good edit. The minimal core runs only on rollback, never per
+  drag frame, and gives up after ~50 ms (reports the full set).
+- **Inference snaps:** endpoint, midpoint, center, quadrant, intersection, on-curve; dotted H/V guides from nearby
+  points (cursor positioning only, no constraint); tangent / perpendicular / parallel hints; the glyph of the
+  constraint that will be added is shown at the cursor. Hold **Ctrl** to suppress snapping.
+- **Typed values (HUD):** while drawing, type a value (fields per tool: line L / A, circle D, rectangle W / H,
+  fillet R, offset D …); Tab / Shift+Tab switch fields, Backspace edits, Enter places the point. Typed values become
+  named dimensions in the same undo step.
+- **Drag-solve (Select tool):** drag a point / line / circle rim; constraints hold, fully constrained geometry stays
+  put; one undo step per drag, Esc puts it back. Mouse moves are coalesced (one solve per event-loop pass).
+- **Tools:** polyline (A toggles tangent arc, Enter / Esc ends), center rectangle, polygon, ellipse, spline (click
+  the first point to close); fillet, chamfer, trim, extend, offset, mirror; linear / circular pattern (plain copies
+  with Equal constraints); construction toggle (X).
+- **Constraints:** Sketch → Constraints menu and the *Sketch Constraints* toolbar (tangent, equal, parallel,
+  perpendicular, symmetric, concentric, midpoint, fix, coincident, horizontal, vertical, …) applied to the selection
+  in click order (Symmetric: two points, then the axis). Redundant manual constraints are rejected. Glyphs (H, V, //,
+  ⊥, tan, =, ◎, mid, on, fix, sym) sit beside the geometry; click one to select its constraint, Delete removes it.
+- **Dimensions:** angle (two lines) and point-to-line distance added. The Dimension tool and a double-click on a
+  label open an **inline editor** in the canvas (Enter applies, Esc cancels); the panel table still works.
+- **Selection:** click (points before curves), Ctrl+click toggles, window drag left → right = inside, right → left =
+  crossing (dashed), Ctrl keeps the old selection; Delete removes entities and selected constraints.
+- **Shortcuts** (only while sketching): L line, R rect, C circle, A arc, P polyline, T trim, O offset, D dimension,
+  X construction, Esc cancel / exit tool. **Help → Keyboard Shortcuts** shows the cheat sheet. VTK's own key
+  bindings (e.g. `3` stereo, `e` exit) are switched off while sketching so typed digits reach the HUD.
+- **Test note:** `test_sketch_mode_core`'s unknown-tool example changed from `"spline"` (now a real tool) to
+  `"bezier_lasso"`; the assertion is unchanged.
+
 ---
 
 ## 5. Open Issues & Known Limitations
@@ -116,24 +170,21 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
    - EXIF/GPS stripped from `IMG_5991.jpg`, `IMG_5992.jpg`, `tests/fixtures/sample_hand_sketch.jpg` and `IMG_5988.jpeg` (Orientation kept). `IMG_5992.HEIC` / `.avif` (GPS duplicates) removed.
    - History purged with `git filter-repo` over `3ff9b63..main` only (`dc863d0` and `3ff9b63` keep their ids), then force-pushed (`64cdc25` → `621799d`). An exhaustive scan of every blob found only 3 image blobs, none with GPS.
    - **Owner follow-ups:** (a) ask GitHub Support to purge cached views of the old commits `64cdc25` / `3c34dfa` / `40981d2`; (b) clones/forks made before the purge still hold the GPS photos, so treat that location as exposed; (c) local backups `C:\Projects\CAD3DPrint-backup.git` and `C:\Projects\CAD3DPrint-pre-purge.bundle` still contain the originals: keep private, delete when no longer needed.
-4. **Test runtime:** usually ~15–18 s, but two runs on 2026-12-05 took ~3.5 min with no code change (likely machine load / Tesseract). Not investigated.
+4. **Test runtime — cause found:** usually ~15–21 s, but some runs take 2–3.5 min with no code change. Every heavy test slows down together; profiling `test_real_hand_sketch_benchmark` (6 s → 174 s) showed 163 s in `_winapi.CreateProcess`: in the slow state **any** process launch on this machine takes ~1 s (even `python -c pass` takes 2 s), most likely antivirus / Defender real-time scanning, and it comes and goes. The pipeline launches Tesseract ~80 times per photo.
+   - **Done:** `find_tesseract_executable` now resolves the scoop shim to the real exe (the shim cost a second launch per call), with a test.
+   - **Owner options:** Defender exclusions for `scoop\apps\tesseract` and `.venv`; later, batch OCR crops into fewer Tesseract calls (separate task).
+   - Side note: `pytest -q` hides the "N passed" line (`addopts = -q` + `-q` = `-qq`); use `-v` or no flag.
 5. **Known issue — holes very close to the border (sketch import):** holes are searched inside the outline eroded by 11 px (`inner_zone` in `_separate_structural_and_text`, `preprocess.py`). A hole whose edge is within ~5 px of the border's inner edge gets clipped open and can be lost or merged into the wall. Not fixed; needs a different inner-zone strategy (e.g. wall-aware masking instead of a uniform erosion).
 6. **Known issue — OCR on IMG_5992:** Tesseract misreads its handwriting (e.g. `7`, and `GS 5 50 O Q` → 5.0), flagged `needs_review`; enter dimensions manually.
 7. **Line endings:** `.gitattributes` pins `*.py` / `*.md` to LF; keep new files LF.
 8. **Known issue (revisit in 3B) — face sketches keep a fixed plane copy:** "Sketch on Face" stores a copy of the face's plane (origin / normal / X axis) in the `SketchFeature`; there is **no link back to the face**. If upstream features change (e.g. the base plate gets thicker), the sketch stays where it was and does not follow the face. Needs persistent face references (topological naming) or re-deriving the plane from a referenced feature + face selector at rebuild.
-9. **Phase 3A limitations (targets for 3A.5):** Dimension tool covers length / diameter / radius / point-to-point distance only (no angle, no point-to-line distance); no trim / extend / sketch fillet / construction toggle; geometry can't be dragged; values can't be typed while drawing; dimension values are edited in the panel table (no in-canvas editing) and entered through a modal `QInputDialog`; while editing an existing sketch the full current model is shown (not rolled back to before the sketch). The plane grid is hard to see through a solid whose face lies exactly on the sketch plane (the sketch itself is always visible via the overlay layer).
+9. **Sketch-mode limitations left after 3A.5:** while editing an existing sketch the full current model is shown (not rolled back to before the sketch); the plane grid is hard to see through a solid whose face lies exactly on the sketch plane (the sketch itself is always visible via the overlay layer). Patterns are plain copies (count / spacing not editable afterwards — linked patterns are in 3B). Trim / extend work on lines, arcs and circles only (not ellipses / splines); the circular-pattern center is the sketch origin when chosen through the dialog. Glyphs are laid out in mm, so they re-space on the next edit after a zoom, not during it. The interaction is covered by offscreen tests and a real-VTK smoke run, but has not been tried by hand on a high-DPI screen.
 
 ---
 
 ## 6. Roadmap
-- **Phase 1, Phase 2, Phase 3A — Done.**
-- **NEXT — Phase 3A.5: "pro sketching UX"** (keep logic in the GUI-free `cad_core/sketch/` modules with unit tests; the Qt side stays thin):
-  - **Inference snaps:** midpoint, center, quadrant, on-curve, intersection, and dashed H/V / extension alignment to existing points, with the matching constraint added on snap.
-  - **Typed values while drawing:** type length / angle / diameter / width during a draw step (Tab between fields); typed values become dimensions.
-  - **Drag-solve:** drag points / entities with live re-solve; fully constrained geometry stays put.
-  - **More tools:** e.g. polyline / chained lines, center rectangle, center-point and tangent arcs, trim / extend, sketch fillet, construction toggle, mirror.
-  - **More constraints / dimensions:** e.g. manual coincident / parallel / perpendicular / tangent / equal / symmetric / fix, angle and point-to-line dimensions, in-canvas dimension editing.
-  - Also consider §5 item 9 (non-modal value entry, rolling the model back while editing an older sketch).
-- **Phase 3B — solids:** interactive 3D feature authoring from sketches / picked faces and edges: **Extrude Boss / Cut**, **Hole**, **Fillet**, **Chamfer**, **Boolean Combine / Cut**, **Mirror / Pattern** (Extrude from a finished sketch is the natural first step: sketches already rebuild into faces). Fix §5 item 8 (face sketches following their face).
+- **Phase 1, Phase 2, Phase 3A, Phase 3A.5 — Done** (3A.5 committed locally, not pushed).
+- **NEXT — Phase 3B — solids:** interactive 3D feature authoring from sketches / picked faces and edges: **Extrude Boss / Cut**, **Hole**, **Fillet**, **Chamfer**, **Boolean Combine / Cut**, **Mirror / Pattern** (Extrude from a finished sketch is the natural first step: sketches already rebuild into faces). Fix §5 item 8 (face sketches following their face). Also from 3A.5: **linked sketch patterns** (editable count /
+  spacing) and rolling the model back while editing an older sketch (§5 item 9).
 - **Phase 3C — print tools:** 3D-printing–oriented tooling on top of `print_export/` (scope to be agreed with the owner).
 - **Phase 3D — polish:** overall UX / visual polish and robustness (scope to be agreed with the owner).

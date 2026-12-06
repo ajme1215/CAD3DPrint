@@ -75,14 +75,21 @@ class _CadInteractorStyle(vtkInteractorStyleTrackballCamera):
     """CAD navigation style: Left-click picks face/edge, Left/Right-drag orbits, Shift+drag/Middle-drag pans.
 
     In sketch mode the left button never orbits: a left click is forwarded as a sketch click and every
-    mouse move as a sketch hover (display coordinates); right / middle drag still orbit / pan.
+    mouse move as a sketch hover (display coordinates); right / middle drag still orbit / pan. A left drag
+    (moved more than ``DRAG_THRESHOLD_PX``) is forwarded as press / drag / release instead of a click, and a
+    double-click as ``sketch_double_clicked``. VTK's single-key bindings (wireframe, stereo, exit, ...) are
+    off while sketching so typed HUD values and tool shortcuts never reach them.
     """
+
+    DRAG_THRESHOLD_PX = 4.0
 
     def __init__(self, viewport: CadViewportWidget) -> None:
         super().__init__()
         self._vp = viewport
         self._press_pos: tuple[int, int] = (0, 0)
         self._left_down = False
+        self._dragging = False
+        self.AddObserver("CharEvent", self._on_char)
         self.AddObserver("LeftButtonPressEvent", self._on_left_down)
         self.AddObserver("LeftButtonReleaseEvent", self._on_left_up)
         self.AddObserver("RightButtonPressEvent", self._on_right_down)
@@ -91,18 +98,38 @@ class _CadInteractorStyle(vtkInteractorStyleTrackballCamera):
         self.AddObserver("MiddleButtonReleaseEvent", self._on_middle_up)
         self.AddObserver("MouseMoveEvent", self._on_mouse_move)
 
+    def _on_char(self, obj: object, event: str) -> None:
+        if not self._vp.sketch_input_enabled:
+            self.OnChar()
+
     def _on_mouse_move(self, obj: object, event: str) -> None:
         if self._vp.sketch_input_enabled:
             inter = self.GetInteractor()
             x, y = inter.GetEventPosition()
-            self._vp.sketch_hovered.emit(float(x), float(y), bool(inter.GetShiftKey()))
+            shift, ctrl = bool(inter.GetShiftKey()), bool(inter.GetControlKey())
+            if self._left_down:
+                if not self._dragging and math.hypot(x - self._press_pos[0], y - self._press_pos[1]) >= self.DRAG_THRESHOLD_PX:
+                    self._dragging = True
+                if self._dragging:
+                    self._vp.sketch_dragged.emit(float(x), float(y), shift, ctrl)
+                    return
+            self._vp.sketch_hovered.emit(float(x), float(y), shift)
         self.OnMouseMove()
 
     def _on_left_down(self, obj: object, event: str) -> None:
-        self._left_down = True
-        self._press_pos = self.GetInteractor().GetEventPosition()
+        inter = self.GetInteractor()
+        self._press_pos = inter.GetEventPosition()
+        self._dragging = False
         if self._vp.sketch_input_enabled:
+            x, y = self._press_pos
+            if inter.GetRepeatCount() > 0:  # second press of a double-click: no click / drag follows
+                self._left_down = False
+                self._vp.sketch_double_clicked.emit(float(x), float(y))
+                return
+            self._left_down = True
+            self._vp.sketch_pressed.emit(float(x), float(y), bool(inter.GetShiftKey()), bool(inter.GetControlKey()))
             return
+        self._left_down = True
         self.OnLeftButtonDown()
 
     def _on_left_up(self, obj: object, event: str) -> None:
@@ -111,9 +138,12 @@ class _CadInteractorStyle(vtkInteractorStyleTrackballCamera):
         if self._vp.sketch_input_enabled:
             if self._left_down:
                 self._left_down = False
-                self._vp.sketch_clicked.emit(
-                    float(pos[0]), float(pos[1]), bool(inter.GetShiftKey()), bool(inter.GetControlKey())
-                )
+                shift, ctrl = bool(inter.GetShiftKey()), bool(inter.GetControlKey())
+                if self._dragging:
+                    self._dragging = False
+                    self._vp.sketch_released.emit(float(pos[0]), float(pos[1]), shift, ctrl)
+                else:
+                    self._vp.sketch_clicked.emit(float(pos[0]), float(pos[1]), shift, ctrl)
             return
         self.OnLeftButtonUp()
         if self._left_down:
@@ -152,6 +182,10 @@ class CadViewportWidget(QWidget):
     entity_selected = Signal(object)  # emits SelectionInfo
     sketch_clicked = Signal(float, float, bool, bool)  # display x, y (VTK, origin bottom-left), shift, ctrl
     sketch_hovered = Signal(float, float, bool)  # display x, y, shift
+    sketch_pressed = Signal(float, float, bool, bool)  # left press in sketch mode: x, y, shift, ctrl
+    sketch_dragged = Signal(float, float, bool, bool)  # left-drag move (past the drag threshold)
+    sketch_released = Signal(float, float, bool, bool)  # left release ending a drag
+    sketch_double_clicked = Signal(float, float)  # display x, y
 
     def __init__(self, parent: QWidget | None = None, *, init_vtk: bool = True) -> None:
         super().__init__(parent)

@@ -8,8 +8,8 @@ from pathlib import Path
 from typing import Callable
 
 import numpy as np
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QAction, QActionGroup, QKeySequence
+from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QTimer
+from PySide6.QtGui import QAction, QActionGroup, QGuiApplication, QKeyEvent, QKeySequence
 from PySide6.QtWidgets import (
     QComboBox,
     QDockWidget,
@@ -34,11 +34,14 @@ from cad_core.modeling.features import (
 )
 from cad_core.modeling.operations import inspect_edge, inspect_face
 from cad_core.modeling.planes import SketchPlane
+from cad_core.sketch.annotations import dimension_at, entities_in_polygon, glyph_at
 from cad_core.sketch.editor import (
+    CONSTRAINT_KINDS,
     ORIGIN_POINT_ID,
     DimensionRequest,
     EditOutcome,
     SketchEditSession,
+    dimension_value,
     entity_polyline,
 )
 from cad_core.sketch.picking import mm_per_pixel_on_plane, pick_on_plane, world_to_display
@@ -65,11 +68,19 @@ from print_export.validator import validate_mesh
 from ui_desktop.feature_tree import FeatureTreeWidget
 from ui_desktop.inspector import PropertyInspectorWidget
 from ui_desktop.sketch_import_dialog import SketchImportDialog
-from ui_desktop.sketch_mode import SketchOverlay, SketchPanel
+from ui_desktop.sketch_mode import HudWidget, InlineValueEditor, ShortcutsDialog, SketchOverlay, SketchPanel
 from ui_desktop.viewport import CadViewportWidget, SelectionInfo
 
 # Screen-pixel pick / snap tolerance in sketch mode (same as the import dialog's draw tools).
 SKETCH_PICK_TOLERANCE_PX = 14.0
+# On-screen size of a constraint glyph (px); glyph positions are laid out in mm from this
+SKETCH_GLYPH_PX = 12.0
+# Single-key sketch shortcuts -> tool (A and X are special, see _on_sketch_shortcut)
+SKETCH_TOOL_KEYS: dict[str, str] = {
+    "L": "line", "R": "rectangle", "C": "circle", "A": "arc", "P": "polyline", "T": "trim", "O": "offset",
+    "D": "dimension",
+}
+_HUD_CHARS = set("0123456789.-/ ")
 
 DATUM_PLANES: dict[str, Callable[[], SketchPlane]] = {
     "XY": SketchPlane.XY,
@@ -152,6 +163,28 @@ class CadMainWindow(QMainWindow):
         self.sketch_overlay = SketchOverlay(self.viewport.renderer, self.viewport.overlay_renderer)
         self.viewport.sketch_clicked.connect(self.sketch_click_display)
         self.viewport.sketch_hovered.connect(self.sketch_hover_display)
+        self.viewport.sketch_pressed.connect(self.sketch_press_display)
+        self.viewport.sketch_dragged.connect(self.sketch_drag_display)
+        self.viewport.sketch_released.connect(self.sketch_release_display)
+        self.viewport.sketch_double_clicked.connect(self.sketch_double_click_display)
+        # Phase 3A.5: typed-value HUD, inline dimension editor, ordered selection, drag / window select
+        self.sketch_hud = HudWidget(self.viewport)
+        self.inline_editor = InlineValueEditor(self.viewport)
+        self.inline_editor.accepted.connect(self._on_inline_accepted)
+        self.inline_editor.cancelled.connect(self._close_inline_editor)
+        self._sketch_sel_order: list[str] = []  # selection in click order (constraints need it)
+        self._sketch_conflict_ids: tuple[str, ...] = ()  # constraints blamed by the last rolled-back edit
+        self._sketch_press: dict | None = None  # left press in Select: display pos, uv, grab, mode
+        self._drag_pending_uv: tuple[float, float] | None = None
+        self._drag_timer = QTimer(self)
+        self._drag_timer.setSingleShot(True)
+        self._drag_timer.setInterval(0)  # coalesce mouse moves: solve once per event-loop pass
+        self._drag_timer.timeout.connect(self._flush_sketch_drag)
+        self.shortcuts_dialog: ShortcutsDialog | None = None
+        # Hook for pattern parameters: (kind) -> dict or None (cancel); None asks with input dialogs
+        self.sketch_pattern_provider: Callable[[str], dict | None] | None = None
+        self.viewport.vtk_widget.installEventFilter(self)
+        self.installEventFilter(self)
         self.feature_tree.feature_edit_requested.connect(self._on_feature_edit_requested)
         self.feature_tree.plane_sketch_requested.connect(self.start_sketch_on_plane)
         self.sketch_panel.finish_requested.connect(self.finish_sketch)
@@ -261,6 +294,40 @@ class CadMainWindow(QMainWindow):
         self.act_cancel_sketch.triggered.connect(lambda: self.cancel_sketch())
         sketch_menu.addAction(self.act_cancel_sketch)
 
+        sketch_menu.addSeparator()
+        constraints_menu = sketch_menu.addMenu("Constraints")
+        self.sketch_constraint_actions: dict[str, QAction] = {}
+        for kind in CONSTRAINT_KINDS:
+            act = QAction(kind.title(), self)
+            act.setToolTip(f"{kind.title()}: apply to the selection (in click order)")
+            act.triggered.connect(lambda _=False, k=kind: self.apply_sketch_constraint(k))
+            constraints_menu.addAction(act)
+            self.sketch_constraint_actions[kind] = act
+        self.act_toggle_construction = QAction("Toggle Construction (X)", self)
+        self.act_toggle_construction.triggered.connect(self.toggle_sketch_construction)
+        sketch_menu.addAction(self.act_toggle_construction)
+        self.act_linear_pattern = QAction("Linear Pattern...", self)
+        self.act_linear_pattern.triggered.connect(lambda: self.sketch_pattern("linear"))
+        sketch_menu.addAction(self.act_linear_pattern)
+        self.act_circular_pattern = QAction("Circular Pattern...", self)
+        self.act_circular_pattern.triggered.connect(lambda: self.sketch_pattern("circular"))
+        sketch_menu.addAction(self.act_circular_pattern)
+
+        # Single-key sketch shortcuts (enabled only while sketching; typing into editors is unaffected)
+        self.sketch_shortcut_actions: dict[str, QAction] = {}
+        for key in [*SKETCH_TOOL_KEYS, "X"]:
+            act = QAction(f"Sketch shortcut {key}", self)
+            act.setShortcut(QKeySequence(key))
+            act.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+            act.triggered.connect(lambda _=False, k=key: self._on_sketch_shortcut(k))
+            self.addAction(act)
+            self.sketch_shortcut_actions[key] = act
+
+        help_menu = menubar.addMenu("&Help")
+        self.act_shortcuts = QAction("Keyboard Shortcuts...", self)
+        self.act_shortcuts.triggered.connect(self.show_shortcuts)
+        help_menu.addAction(self.act_shortcuts)
+
         # Esc / Delete only act while sketching (Esc also cancels Sketch on Face picking)
         self.act_sketch_escape = QAction("Cancel Current Shape / Select Tool", self)
         self.act_sketch_escape.setShortcut(QKeySequence(Qt.Key.Key_Escape))
@@ -329,6 +396,16 @@ class CadMainWindow(QMainWindow):
         self.sketch_toolbar.addAction(self.act_cancel_sketch)
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.sketch_toolbar)
         self.sketch_toolbar.setVisible(False)
+        self.constraint_toolbar = QToolBar("Sketch Constraints", self)
+        self.constraint_toolbar.setMovable(False)
+        for kind in CONSTRAINT_KINDS:
+            self.constraint_toolbar.addAction(self.sketch_constraint_actions[kind])
+        self.constraint_toolbar.addSeparator()
+        self.constraint_toolbar.addAction(self.act_toggle_construction)
+        self.constraint_toolbar.addAction(self.act_linear_pattern)
+        self.constraint_toolbar.addAction(self.act_circular_pattern)
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.constraint_toolbar)
+        self.constraint_toolbar.setVisible(False)
 
         # View Menu
         view_menu = menubar.addMenu("&View")
@@ -672,6 +749,7 @@ class CadMainWindow(QMainWindow):
                 return False
             self.sketch_tools.clear_pending()
             self.sketch_selection.clear()
+            self._sketch_conflict_ids = ()
             self._refresh_sketch_view(f"Undo {label}")
             return True
         if self.sketch_state != "idle":
@@ -923,6 +1001,18 @@ class CadMainWindow(QMainWindow):
         for obj in self._sketch_locked:
             obj.setEnabled(idle)
         self.sketch_toolbar.setVisible(editing)
+        self.constraint_toolbar.setVisible(editing)
+        for act in [
+            *self.sketch_shortcut_actions.values(), *self.sketch_constraint_actions.values(),
+            self.act_toggle_construction, self.act_linear_pattern, self.act_circular_pattern,
+        ]:
+            act.setEnabled(editing)
+        if not editing:
+            self.sketch_hud.hide()
+            self._close_inline_editor()
+            self._sketch_press = None
+            self._sketch_conflict_ids = ()
+            self._sketch_sel_order.clear()
         self.act_finish_sketch.setEnabled(editing)
         self.act_cancel_sketch.setEnabled(not idle)
         self.act_sketch_escape.setEnabled(not idle)
@@ -972,6 +1062,12 @@ class CadMainWindow(QMainWindow):
             return
         if self.sketch_state != "editing":
             return
+        if self.inline_editor.is_open:
+            self._close_inline_editor()
+            return
+        if self._sketch_press is not None:
+            self._cancel_sketch_press()
+            return
         what = self.sketch_tools.escape()
         if what == "select":
             self.sketch_tool_actions[SELECT].setChecked(True)
@@ -997,23 +1093,379 @@ class CadMainWindow(QMainWindow):
         if uv is None:
             self._status_label.setText("The view is edge-on to the sketch plane; rotate back to pick on it.")
             return
-        action = self.sketch_tools.click(self.sketch_session, uv, tol_mm=self._tolerance_mm(x, y), shift=shift, ctrl=ctrl)
+        if self.inline_editor.is_open:
+            self._close_inline_editor()
+        tol = self._tolerance_mm(x, y)
+        if self.sketch_tools.tool == SELECT:
+            # constraint glyphs are clicked before the geometry under them
+            cid = glyph_at(self.sketch_overlay.glyphs, uv, 0.6 * tol)
+            if cid is not None:
+                self._apply_sketch_action(SelectAction(cid, additive=ctrl))
+                return
+        action = self.sketch_tools.click(self.sketch_session, uv, tol_mm=tol, shift=shift, ctrl=ctrl)
         if action is not None:
             self._apply_sketch_action(action)
         else:
-            self.sketch_hover_display(x, y, shift)
+            self.sketch_hover_display(x, y, shift, ctrl)
         self.sketch_panel.set_prompt(self.sketch_tools.prompt())
 
-    def sketch_hover_display(self, x: float, y: float, shift: bool = False) -> None:
+    def sketch_hover_display(self, x: float, y: float, shift: bool = False, ctrl: bool | None = None) -> None:
         if self.sketch_state != "editing" or self.sketch_session is None:
             return
         uv = pick_on_plane(self.viewport.camera_state(), self.sketch_session.plane, x, y)
         if uv is None:
             return
+        if ctrl is None:  # the hover signal carries no Ctrl state: read the keyboard
+            ctrl = bool(QGuiApplication.queryKeyboardModifiers() & Qt.KeyboardModifier.ControlModifier)
         tol = self._tolerance_mm(x, y)
-        preview = self.sketch_tools.hover(self.sketch_session, uv, tol_mm=tol, shift=shift)
+        preview = self.sketch_tools.hover(self.sketch_session, uv, tol_mm=tol, shift=shift, ctrl=ctrl)
         self.sketch_overlay.set_preview(self.sketch_session, preview, marker_half_mm=tol * 0.4)
+        self._show_hud(preview.hud)
         self.viewport.render()
+
+    # -- HUD and keys -----------------------------------------------------------------
+
+    def _qt_point_for_uv(self, uv: tuple[float, float]) -> QPoint:
+        """Qt widget pixel (origin top-left) of sketch point ``uv`` inside the viewport."""
+        x, y = self.display_point_for_uv(*uv)
+        h = self.viewport.vtk_widget.height()
+        return QPoint(int(round(x)), int(round(h - 1 - y)))
+
+    def _show_hud(self, view) -> None:
+        if view is None or self.sketch_session is None:
+            self.sketch_hud.hide()
+            return
+        self.sketch_hud.show_view(view, self._qt_point_for_uv(view.anchor_uv))
+
+    def _refresh_hud(self) -> None:
+        """Re-run the preview / HUD at the last cursor position (after typing or a tool change)."""
+        t = self.sketch_tools
+        if self.sketch_session is None or t.last_raw is None:
+            self.sketch_hud.hide()
+            return
+        preview = t.hover(self.sketch_session, t.last_raw, tol_mm=t.last_tol_mm, shift=t.last_shift)
+        self.sketch_overlay.set_preview(self.sketch_session, preview, marker_half_mm=t.last_tol_mm * 0.4)
+        self._show_hud(preview.hud)
+        self.sketch_panel.set_prompt(t.prompt())
+        self.viewport.render()
+
+    def handle_sketch_key(self, key: int, text: str = "", modifiers=Qt.KeyboardModifier.NoModifier) -> bool:
+        """Typed values while drawing: digits / . - / space go to the HUD, Tab / Shift+Tab switch fields,
+        Backspace edits, Enter places the point (or finishes a spline / ends a polyline). True = consumed."""
+        if self.sketch_state != "editing" or self.sketch_session is None or self.inline_editor.is_open:
+            return False
+        if modifiers & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier):
+            return False
+        t = self.sketch_tools
+        if key in (Qt.Key.Key_Tab, Qt.Key.Key_Backtab):
+            backwards = key == Qt.Key.Key_Backtab or bool(modifiers & Qt.KeyboardModifier.ShiftModifier)
+            if t.hud_tab(backwards=backwards):
+                self._refresh_hud()
+                return True
+            return False
+        if key == Qt.Key.Key_Backspace:
+            if t.hud_backspace():
+                self._refresh_hud()
+                return True
+            return False
+        if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if not t.pending and t.tool not in ("fillet", "chamfer", "offset"):
+                return False
+            action = t.hud_enter(self.sketch_session)
+            if action is not None:
+                self._apply_sketch_action(action)
+            self._refresh_hud()
+            return True
+        if text and all(ch in _HUD_CHARS for ch in text) and t.hud_type(text):
+            self._refresh_hud()
+            return True
+        return False
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802 (Qt API)
+        if event.type() == QEvent.Type.KeyPress and self.sketch_state == "editing" and isinstance(event, QKeyEvent):
+            if self.handle_sketch_key(event.key(), event.text(), event.modifiers()):
+                return True
+        return super().eventFilter(obj, event)
+
+    def _on_sketch_shortcut(self, key: str) -> None:
+        """Single-key shortcuts: tools; A toggles a polyline's tangent-arc mode; X toggles construction."""
+        if self.sketch_state != "editing":
+            return
+        if key == "X":
+            self.toggle_sketch_construction()
+            return
+        if key == "A" and self.sketch_tools.tool == "polyline" and self.sketch_tools.pending:
+            on = self.sketch_tools.toggle_arc()
+            self._status_label.setText("Polyline: tangent arc" if on else "Polyline: line")
+            self._refresh_hud()
+            return
+        self.set_sketch_tool(SKETCH_TOOL_KEYS[key])
+
+    def show_shortcuts(self) -> ShortcutsDialog:
+        """Help > Keyboard Shortcuts (non-modal)."""
+        if self.shortcuts_dialog is None:
+            self.shortcuts_dialog = ShortcutsDialog(self)
+        self.shortcuts_dialog.show()
+        self.shortcuts_dialog.raise_()
+        return self.shortcuts_dialog
+
+    # -- Select: drag-solve and window selection ------------------------------------------
+
+    def sketch_press_display(self, x: float, y: float, shift: bool = False, ctrl: bool = False) -> None:
+        """Left press while sketching. In Select it may become a drag-solve (on geometry) or a window."""
+        if self.sketch_state != "editing" or self.sketch_session is None or self.sketch_tools.tool != SELECT:
+            return
+        uv = pick_on_plane(self.viewport.camera_state(), self.sketch_session.plane, x, y)
+        if uv is None:
+            return
+        grab = self.sketch_session.grab_at(uv, self._tolerance_mm(x, y))
+        self._sketch_press = {"xy": (x, y), "uv": uv, "grab": grab, "mode": None, "ctrl": ctrl}
+
+    def sketch_drag_display(self, x: float, y: float, shift: bool = False, ctrl: bool = False) -> None:
+        """Left-drag move: drag-solve the grabbed geometry, or grow the selection window."""
+        if self.sketch_state != "editing" or self.sketch_session is None:
+            return
+        press = self._sketch_press
+        if press is None:
+            self.sketch_hover_display(x, y, shift, ctrl)
+            return
+        uv = pick_on_plane(self.viewport.camera_state(), self.sketch_session.plane, x, y)
+        if uv is None:
+            return
+        if press["mode"] is None:
+            if press["grab"] is not None and self.sketch_session.begin_drag(press["grab"], press["uv"]):
+                press["mode"] = "drag"
+            else:
+                press["mode"] = "window"
+        if press["mode"] == "drag":
+            self._drag_pending_uv = uv
+            if not self._drag_timer.isActive():
+                self._drag_timer.start()
+            return
+        corners = self._window_corners(press["xy"], (x, y))
+        self.sketch_overlay.set_window(corners, crossing=x < press["xy"][0])
+        self.viewport.render()
+
+    def _window_corners(self, a: tuple[float, float], b: tuple[float, float]) -> list[tuple[float, float]] | None:
+        """The screen rectangle a-b as a sketch-plane quad (sketch mm)."""
+        assert self.sketch_session is not None
+        cam = self.viewport.camera_state()
+        out = []
+        for px, py in ((a[0], a[1]), (b[0], a[1]), (b[0], b[1]), (a[0], b[1])):
+            uv = pick_on_plane(cam, self.sketch_session.plane, px, py)
+            if uv is None:
+                return None
+            out.append(uv)
+        return out
+
+    def _flush_sketch_drag(self) -> None:
+        """Solve the latest drag position (coalesced: at most one solve per event-loop pass)."""
+        self._drag_timer.stop()
+        uv, self._drag_pending_uv = self._drag_pending_uv, None
+        if uv is None or self.sketch_session is None or not self.sketch_session.dragging:
+            return
+        frame = self.sketch_session.drag_to(uv)
+        if frame is not None and frame.moved:
+            self._redraw_sketch_geometry()
+            self.viewport.render()
+
+    def sketch_release_display(self, x: float, y: float, shift: bool = False, ctrl: bool = False) -> None:
+        """Left release after a drag: finish the drag-solve / window selection (other tools: a click)."""
+        if self.sketch_state != "editing" or self.sketch_session is None:
+            return
+        press, self._sketch_press = self._sketch_press, None
+        if press is None or self.sketch_tools.tool != SELECT:
+            self.sketch_click_display(x, y, shift, ctrl)
+            return
+        if press["mode"] == "drag":
+            uv = pick_on_plane(self.viewport.camera_state(), self.sketch_session.plane, x, y)
+            if uv is not None:
+                self._drag_pending_uv = uv
+            self._flush_sketch_drag()
+            outcome = self.sketch_session.end_drag()
+            if outcome is not None:
+                self._after_sketch_edit(outcome)
+            return
+        if press["mode"] == "window":
+            corners = self._window_corners(press["xy"], (x, y))
+            self.sketch_overlay.set_window(None)
+            if corners is not None:
+                crossing = x < press["xy"][0]
+                ids = entities_in_polygon(self.sketch_session.sketch, corners, crossing=crossing)
+                if not (ctrl or press["ctrl"]):
+                    self.sketch_selection.clear()
+                    self._sketch_sel_order.clear()
+                for eid in ids:
+                    if eid not in self.sketch_selection:
+                        self.sketch_selection.add(eid)
+                        self._sketch_sel_order.append(eid)
+                n = len(ids)
+                kind = "crossing" if crossing else "inside"
+                self._refresh_sketch_view(f"Window select ({kind}): {n} entit{'y' if n == 1 else 'ies'}")
+            return
+        self.sketch_click_display(x, y, shift, ctrl)
+
+    def _cancel_sketch_press(self) -> None:
+        """Esc during a drag / window: put the geometry back, drop the window."""
+        press, self._sketch_press = self._sketch_press, None
+        self._drag_pending_uv = None
+        self._drag_timer.stop()
+        dragging = press is not None and press["mode"] == "drag"
+        if dragging and self.sketch_session is not None:
+            self.sketch_session.cancel_drag()
+        self.sketch_overlay.set_window(None)
+        self._refresh_sketch_view("Drag cancelled." if dragging else "")
+
+    # -- inline dimension editing ---------------------------------------------------------
+
+    def sketch_double_click_display(self, x: float, y: float) -> None:
+        """Double-click a dimension label: edit its value in place."""
+        if self.sketch_state != "editing" or self.sketch_session is None:
+            return
+        self._sketch_press = None
+        uv = pick_on_plane(self.viewport.camera_state(), self.sketch_session.plane, x, y)
+        if uv is None:
+            return
+        cid = dimension_at(self.sketch_session, uv, 2.5 * self._tolerance_mm(x, y))
+        if cid is not None:
+            self.edit_dimension_inline(cid)
+
+    def edit_dimension_inline(self, constraint_id: str) -> bool:
+        """Open the in-place editor on an existing dimension (lengths in display units, angles in degrees)."""
+        assert self.sketch_session is not None
+        c = next((k for k in self.sketch_session.sketch.constraints if k.id == constraint_id), None)
+        val = dimension_value(c) if c is not None else None
+        if c is None or val is None:
+            return False
+        angle = val[1] == "angle"
+        text = f"{val[0]:.6g}" if angle else f"{self.document.units.to_display(val[0]):.6g}"
+        pos = self._qt_point_for_uv(self.sketch_session.dimension_anchor(c))
+        unit = "degrees" if angle else self.document.units.display_unit.value
+        self.inline_editor.open_at(pos, text, ("set", constraint_id, angle), f"{getattr(c, 'name', '') or c.id} ({unit})")
+        return True
+
+    def _open_new_dimension_editor(self, request: DimensionRequest, current: float) -> None:
+        """Dimension tool: type the new dimension's value in place (Enter adds it, Esc cancels)."""
+        assert self.sketch_session is not None
+        angle = request.kind == "angle"
+        text = f"{current:.6g}" if angle else f"{self.document.units.to_display(current):.6g}"
+        sk = self.sketch_session.sketch
+        pts: list[tuple[float, float]] = []
+        for ref in request.refs:
+            if ref in sk.points:
+                pts.append((sk.points[ref].x, sk.points[ref].y))
+            elif ref in sk.entities:
+                pts.extend((sk.points[q].x, sk.points[q].y) for q in sk.entity_point_ids(ref))
+        anchor = (sum(q[0] for q in pts) / len(pts), sum(q[1] for q in pts) / len(pts)) if pts else (0.0, 0.0)
+        unit = "degrees" if angle else self.document.units.display_unit.value
+        self.inline_editor.open_at(self._qt_point_for_uv(anchor), text, ("add", request), f"New dimension ({unit})")
+        self._status_label.setText("Type the dimension value: Enter applies it, Esc cancels.")
+
+    def _parse_inline(self, text: str, angle: bool) -> float | None:
+        try:
+            if angle:
+                return float(text.strip().rstrip("°").strip())
+            return Length.parse(text, default_unit=self.document.units.display_unit).mm
+        except Exception:
+            return None
+
+    def _on_inline_accepted(self, text: str) -> None:
+        ctx = self.inline_editor.context
+        self._close_inline_editor()
+        if self.sketch_session is None or not isinstance(ctx, tuple):
+            return
+        if ctx[0] == "set":
+            _, cid, angle = ctx
+            value = self._parse_inline(text, angle)
+            if value is None:
+                self._status_label.setText(f"'{text}' is not {'an angle' if angle else 'a length'}.")
+                return
+            self.set_sketch_dimension_value(cid, value)
+        elif ctx[0] == "add":
+            request = ctx[1]
+            value = self._parse_inline(text, request.kind == "angle")
+            if value is None:
+                self._status_label.setText(f"'{text}' is not a value.")
+                return
+            self._after_sketch_edit(self.sketch_session.add_dimension(request, value))
+
+    def _close_inline_editor(self) -> None:
+        if self.inline_editor.is_open:
+            self.inline_editor.close_editor()
+            self.viewport.vtk_widget.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    # -- constraints, construction, patterns -----------------------------------------------
+
+    def ordered_sketch_selection(self) -> list[str]:
+        """The selection in click order (constraints like Symmetric take the axis last)."""
+        sel = self.sketch_selection
+        out = [i for i in self._sketch_sel_order if i in sel]
+        return out + sorted(i for i in sel if i not in out)
+
+    def apply_sketch_constraint(self, kind: str) -> EditOutcome | None:
+        """Constraints menu / toolbar: apply ``kind`` to the selected points / geometry."""
+        if self.sketch_state != "editing" or self.sketch_session is None:
+            return None
+        sk = self.sketch_session.sketch
+        refs = [i for i in self.ordered_sketch_selection() if i in sk.entities or i in sk.points]
+        if not refs:
+            self._status_label.setText(f"{kind.title()}: select points / lines / circles first.")
+            return None
+        outcome = self.sketch_session.add_constraint(kind, refs)
+        if outcome.ok:
+            self.sketch_selection.clear()
+        self._after_sketch_edit(outcome)
+        return outcome
+
+    def toggle_sketch_construction(self) -> EditOutcome | None:
+        if self.sketch_state != "editing" or self.sketch_session is None:
+            return None
+        ids = [i for i in self.ordered_sketch_selection() if i in self.sketch_session.sketch.entities]
+        if not ids:
+            self._status_label.setText("Construction: select geometry first.")
+            return None
+        outcome = self.sketch_session.toggle_construction(ids)
+        self._after_sketch_edit(outcome)
+        return outcome
+
+    def sketch_pattern(self, kind: str) -> EditOutcome | None:
+        """Linear / circular pattern of the selection (plain copies with Equal constraints)."""
+        if self.sketch_state != "editing" or self.sketch_session is None:
+            return None
+        ids = [i for i in self.ordered_sketch_selection() if i in self.sketch_session.sketch.entities]
+        if not ids:
+            self._status_label.setText("Pattern: select geometry first.")
+            return None
+        params = self.sketch_pattern_provider(kind) if self.sketch_pattern_provider else self._ask_pattern(kind)
+        if params is None:
+            return None
+        if kind == "linear":
+            outcome = self.sketch_session.linear_pattern(ids, (params["dx_mm"], params["dy_mm"]), params["count"])
+        else:
+            outcome = self.sketch_session.circular_pattern(
+                ids, params.get("center", (0.0, 0.0)), params["count"], params.get("angle_deg", 360.0)
+            )
+        self._after_sketch_edit(outcome)
+        return outcome
+
+    def _ask_pattern(self, kind: str) -> dict | None:
+        units = self.document.units
+        unit = units.display_unit.value
+        count, ok = QInputDialog.getInt(self, "Pattern", "Number of instances (incl. the original):", 3, 2, 500)
+        if not ok:
+            return None
+        if kind == "linear":
+            dx, ok = QInputDialog.getDouble(self, "Linear Pattern", f"Spacing X ({unit}):", units.to_display(10.0), -1e6, 1e6, 4)
+            if not ok:
+                return None
+            dy, ok = QInputDialog.getDouble(self, "Linear Pattern", f"Spacing Y ({unit}):", 0.0, -1e6, 1e6, 4)
+            if not ok:
+                return None
+            return {"count": count, "dx_mm": units.from_display(dx).mm, "dy_mm": units.from_display(dy).mm}
+        angle, ok = QInputDialog.getDouble(self, "Circular Pattern", "Total angle (degrees, 360 = full turn):", 360.0, -360.0, 360.0, 3)
+        if not ok:
+            return None
+        return {"count": count, "angle_deg": angle, "center": (0.0, 0.0)}
 
     def _apply_sketch_action(self, action: object) -> None:
         assert self.sketch_session is not None
@@ -1026,6 +1478,9 @@ class CadMainWindow(QMainWindow):
                 self.sketch_selection ^= {action.entity_id}
             else:
                 self.sketch_selection = {action.entity_id}
+            self._sketch_sel_order = [i for i in self._sketch_sel_order if i in self.sketch_selection]
+            if action.entity_id in self.sketch_selection and action.entity_id not in self._sketch_sel_order:
+                self._sketch_sel_order.append(action.entity_id)
             self._refresh_sketch_view()
             return
         if isinstance(action, DrawAction):
@@ -1066,6 +1521,9 @@ class CadMainWindow(QMainWindow):
         """Dimension tool result: ask for the value (display units), then add it with solve/rollback."""
         assert self.sketch_session is not None
         current = self.sketch_session.current_measure_mm(request)
+        if self.sketch_value_provider is None:
+            self._open_new_dimension_editor(request, current)
+            return None
         value = self._request_dimension_value(request, current)
         if value is None:
             self._status_label.setText("Dimension cancelled.")
@@ -1078,7 +1536,10 @@ class CadMainWindow(QMainWindow):
         if self.sketch_value_provider is not None:
             return self.sketch_value_provider(request, current_mm)
         units = self.document.units
-        kind = {"line_length": "Length", "diameter": "Diameter", "radius": "Radius", "distance": "Distance"}[request.kind]
+        kind = {
+            "line_length": "Length", "diameter": "Diameter", "radius": "Radius", "distance": "Distance",
+            "point_line_distance": "Distance", "angle": "Angle",
+        }[request.kind]
         val, ok = QInputDialog.getDouble(
             self,
             "Dimension",
@@ -1104,7 +1565,12 @@ class CadMainWindow(QMainWindow):
     def delete_sketch_selection(self) -> EditOutcome | None:
         if self.sketch_state != "editing" or self.sketch_session is None or not self.sketch_selection:
             return None
-        outcome = self.sketch_session.delete(entity_ids=sorted(self.sketch_selection))
+        sk = self.sketch_session.sketch
+        con_ids = {c.id for c in sk.constraints} & self.sketch_selection
+        ent_ids = sorted(i for i in self.sketch_selection if i in sk.entities)
+        if not ent_ids and not con_ids:
+            return None
+        outcome = self.sketch_session.delete(entity_ids=ent_ids, constraint_ids=sorted(con_ids))
         self.sketch_selection.clear()
         self._after_sketch_edit(outcome)
         return outcome
@@ -1114,17 +1580,36 @@ class CadMainWindow(QMainWindow):
         if outcome.dropped_constraint_ids:
             msg += f" (skipped {len(outcome.dropped_constraint_ids)} redundant H/V constraint(s))"
         self.last_sketch_outcome = outcome
+        # A rolled-back edit highlights the constraints it was blamed on (red) until the next edit
+        self._sketch_conflict_ids = tuple(outcome.conflict_ids) if not outcome.ok else ()
         self._refresh_sketch_view(msg)
         # Rolled-back edits are reported in the sketch panel (red) and the status bar, not a modal box
         self.sketch_panel.set_status_error(not outcome.ok)
+
+    def _glyph_size_mm(self) -> float:
+        assert self.sketch_session is not None
+        w = max(self.viewport.vtk_widget.width(), 1)
+        h = max(self.viewport.vtk_widget.height(), 1)
+        return SKETCH_GLYPH_PX * mm_per_pixel_on_plane(self.viewport.camera_state(), self.sketch_session.plane, w / 2, h / 2)
+
+    def _redraw_sketch_geometry(self) -> None:
+        assert self.sketch_session is not None
+        self.sketch_overlay.update(
+            self.sketch_session,
+            self.document.units,
+            selected=self.sketch_selection,
+            conflict_ids=self._sketch_conflict_ids,
+            glyph_size_mm=self._glyph_size_mm(),
+        )
 
     def _refresh_sketch_view(self, status: str = "") -> None:
         """Redraw the sketch overlay and the sketch panel (DOF readout, dimensions) after any change."""
         if self.sketch_session is None:
             return
         session = self.sketch_session
-        self.sketch_selection &= set(session.sketch.entities)
-        self.sketch_overlay.update(session, self.document.units, selected=self.sketch_selection)
+        valid = set(session.sketch.entities) | set(session.sketch.points) | {c.id for c in session.sketch.constraints}
+        self.sketch_selection &= valid
+        self._redraw_sketch_geometry()
         self.sketch_panel.refresh(session, self.document.units, title=self._sketch_title, status=status)
         self.sketch_panel.set_prompt(self.sketch_tools.prompt())
         dof = session.dof_analysis().dof
@@ -1134,5 +1619,7 @@ class CadMainWindow(QMainWindow):
         self.viewport.render()
 
     def closeEvent(self, event) -> None:
+        if self.shortcuts_dialog is not None:  # non-modal cheat sheet: close it with the window
+            self.shortcuts_dialog.close()
         self.viewport.shutdown()
         super().closeEvent(event)

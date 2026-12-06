@@ -841,7 +841,23 @@ class SketchEditSession:
                 s = sk.points[ent.start_id]
                 r = math.hypot(s.x - ctr.x, s.y - ctr.y)
             return (ctr.x + r * math.sqrt(0.5), ctr.y + r * math.sqrt(0.5))
+        if isinstance(c, (AngleConstraint, DirectionAngleConstraint)):
+            # beside the (first) line, a little past its midpoint toward the vertex side
+            ln = sk.entities.get(c.line_a_id if isinstance(c, AngleConstraint) else c.line_id)
+            if isinstance(ln, SketchLine):
+                a, b = sk.points[ln.start_id], sk.points[ln.end_id]
+                return (a.x + 0.3 * (b.x - a.x), a.y + 0.3 * (b.y - a.y))
+        if isinstance(c, OffsetConstraint) and c.pairs:
+            src, off = c.pairs[0]
+            if src in sk.entities and off in sk.entities:
+                pa = entity_polyline(sk, src, steps=8)
+                pb = entity_polyline(sk, off, steps=8)
+                qa, qb = pa[len(pa) // 2], pb[len(pb) // 2]
+                return ((qa[0] + qb[0]) / 2, (qa[1] + qb[1]) / 2)
         coords = [(sk.points[pid].x, sk.points[pid].y) for pid in sorted(pts_ids) if pid in sk.points]
+        for eid in sorted(ent_ids):
+            if eid in sk.entities:
+                coords.extend((sk.points[q].x, sk.points[q].y) for q in sk.entity_point_ids(eid))
         if coords:
             return (sum(q[0] for q in coords) / len(coords), sum(q[1] for q in coords) / len(coords))
         return (0.0, 0.0)

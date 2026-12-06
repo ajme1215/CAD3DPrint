@@ -5,9 +5,14 @@ undo) and ``cad_core.sketch.tool_state`` (tools, snapping). This module only dra
 
 * ``SketchOverlay``: VTK actors on the sketch plane: plane grid, fully constrained geometry (green),
   under-constrained geometry (light blue), construction geometry (grey), selection / hover highlight,
-  rubber-band preview and snap marker (yellow), and dimension labels.
+  rubber-band preview and snap marker (yellow), the inference glyph and dashed alignment guides,
+  constraint glyphs (``cad_core.sketch.annotations``), dimension labels, the window-select rectangle, and
+  conflicting constraints / their geometry in red after a rolled-back edit.
 * ``SketchPanel``: the right-dock panel: plane, "DOF remaining: N" readout, solver status, the editable
   dimension table, and Finish / Cancel buttons.
+* ``HudWidget``: the floating typed-value box next to the cursor (never takes focus; the window forwards
+  keys to ``SketchToolState``). ``InlineValueEditor``: the in-place dimension value editor.
+* ``SKETCH_SHORTCUTS`` / ``ShortcutsDialog``: the keyboard cheat sheet (Help menu).
 """
 
 from __future__ import annotations
@@ -16,12 +21,18 @@ import math
 
 import numpy as np
 import vtkmodules.vtkRenderingFreeType  # noqa: F401  (text rendering for dimension labels)
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QPoint, Qt, Signal
+from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QDialog,
+    QDialogButtonBox,
+    QFrame,
+    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QPushButton,
     QTableWidget,
     QTableWidgetItem,
@@ -32,9 +43,19 @@ from vtkmodules.vtkCommonDataModel import vtkPolyData
 from vtkmodules.vtkRenderingCore import vtkActor, vtkBillboardTextActor3D, vtkPolyDataMapper, vtkRenderer
 
 from cad_core.modeling.planes import SketchPlane
-from cad_core.sketch.constraints import DiameterConstraint, DistanceConstraint, LineLengthConstraint, RadiusConstraint
-from cad_core.sketch.editor import SketchEditSession, dimension_value_mm, entity_polyline
-from cad_core.sketch.tool_state import PreviewState
+from cad_core.sketch.annotations import ConstraintGlyph, constraint_glyphs, dimension_label
+from cad_core.sketch.constraints import (
+    AngleConstraint,
+    DiameterConstraint,
+    DirectionAngleConstraint,
+    DistanceConstraint,
+    LineLengthConstraint,
+    OffsetConstraint,
+    PointLineDistanceConstraint,
+    RadiusConstraint,
+)
+from cad_core.sketch.editor import SketchEditSession, constraint_references, dimension_value, entity_polyline
+from cad_core.sketch.tool_state import HudView, PreviewState
 from cad_core.units import DocumentUnits, Length, MM_PER_INCH, Unit
 from ui_desktop.viewport import fill_polyline_polydata
 
@@ -45,6 +66,10 @@ COLOR_SELECTED = (1.00, 0.55, 0.10)
 COLOR_HOVER = (1.00, 0.85, 0.35)
 COLOR_PREVIEW = (1.00, 0.92, 0.20)
 COLOR_GRID = (0.36, 0.42, 0.50)
+COLOR_CONFLICT = (0.94, 0.33, 0.31)
+COLOR_GUIDE = (0.95, 0.80, 0.30)
+COLOR_WINDOW = (0.55, 0.75, 1.00)
+COLOR_GLYPH = (0.80, 0.86, 0.95)
 
 # Overlay lift along the plane normal (mm) so sketch lines draw over a face they lie on.
 _LIFT_MM = 0.02
@@ -59,7 +84,46 @@ def dimension_kind_label(c: object) -> str:
         return "Radius"
     if isinstance(c, DistanceConstraint):
         return "Distance"
+    if isinstance(c, AngleConstraint):
+        return "Angle"
+    if isinstance(c, DirectionAngleConstraint):
+        return "Angle to X"
+    if isinstance(c, PointLineDistanceConstraint):
+        return "Point-Line"
+    if isinstance(c, OffsetConstraint):
+        return "Offset"
     return type(c).__name__.replace("Constraint", "")
+
+
+def dashed(a: tuple[float, float], b: tuple[float, float], dash_mm: float) -> list[list[tuple[float, float]]]:
+    """Split segment a-b into dashes of ``dash_mm`` with equal gaps (for alignment guides)."""
+    length = math.hypot(b[0] - a[0], b[1] - a[1])
+    if length <= 1e-12 or dash_mm <= 0:
+        return [[a, b]]
+    n = max(1, int(length / (2 * dash_mm)))
+    n = min(n, 400)
+    out = []
+    for i in range(n):
+        t0, t1 = (2 * i) / (2 * n), (2 * i + 1) / (2 * n)
+        out.append([(a[0] + (b[0] - a[0]) * t0, a[1] + (b[1] - a[1]) * t0), (a[0] + (b[0] - a[0]) * t1, a[1] + (b[1] - a[1]) * t1)])
+    return out
+
+
+def _make_text(renderer: vtkRenderer, text: str, pos: np.ndarray, color: tuple[float, float, float], size: int, *, background: bool = True) -> vtkBillboardTextActor3D:
+    actor = vtkBillboardTextActor3D()
+    actor.SetInput(text)
+    actor.SetPosition(float(pos[0]), float(pos[1]), float(pos[2]))
+    tp = actor.GetTextProperty()
+    tp.SetFontSize(size)
+    tp.SetColor(*color)
+    if background:
+        tp.SetBackgroundColor(0.10, 0.12, 0.16)
+        tp.SetBackgroundOpacity(0.75)
+    tp.SetJustificationToCentered()
+    tp.SetVerticalJustificationToCentered()
+    actor.PickableOff()
+    renderer.AddActor(actor)
+    return actor
 
 
 class _LineLayer:
@@ -116,9 +180,20 @@ class SketchOverlay:
         self.selected = _LineLayer(top, COLOR_SELECTED, 3.8, offset=-6)
         self.preview = _LineLayer(top, COLOR_PREVIEW, 1.8, offset=-6)
         self.marker = _LineLayer(top, COLOR_PREVIEW, 2.0, offset=-7)
+        self.guides = _LineLayer(top, COLOR_GUIDE, 1.2, offset=-6)
+        self.window = _LineLayer(top, COLOR_WINDOW, 1.4, offset=-8)
+        self.conflict = _LineLayer(top, COLOR_CONFLICT, 3.6, offset=-7)
+        self.sel_points = _LineLayer(top, COLOR_SELECTED, 1.0, offset=-8, point_size=11.0)
         self._labels: list[vtkBillboardTextActor3D] = []
+        self._glyph_actors: list[vtkBillboardTextActor3D] = []
+        self._inference_actor: vtkBillboardTextActor3D | None = None
         self._plane: SketchPlane | None = None
         self.label_texts: list[str] = []
+        self.label_colors: list[tuple[float, float, float]] = []
+        self.glyphs: list[ConstraintGlyph] = []  # constraint glyphs drawn (for click hit tests)
+        self.glyph_colors: dict[str, tuple[float, float, float]] = {}  # constraint id -> drawn color
+        self.inference_text = ""
+        self.window_crossing: bool | None = None  # None: no window drawn
 
     # -- helpers ----------------------------------------------------------------
 
@@ -149,7 +224,11 @@ class SketchOverlay:
         selected: set[str] | frozenset[str] = frozenset(),
         preview: PreviewState | None = None,
         marker_half_mm: float = 0.8,
+        conflict_ids: set[str] | frozenset[str] | tuple[str, ...] = frozenset(),
+        glyph_size_mm: float = 2.0,
     ) -> None:
+        """Redraw everything. ``selected`` holds entity, point and constraint ids; ``conflict_ids`` the
+        constraints a rolled-back edit blamed (drawn red with the geometry they reference)."""
         sk = session.sketch
         dof = session.dof_analysis()
         constrained_ids = session.constrained_entity_ids()
@@ -179,18 +258,39 @@ class SketchOverlay:
         self.free.set(free_l, self._world(pts_free) if pts_free else None)
         self.construction.set(constr_l)
         self.selected.set(sel_l)
+        sel_pts = [(sk.points[p].x, sk.points[p].y) for p in selected if p in sk.points]
+        self.sel_points.set([], self._world(sel_pts) if sel_pts else None)
+        conflict = set(conflict_ids)
+        conf_l: list[np.ndarray] = []
+        conf_pts: list[tuple[float, float]] = []
+        for c in sk.constraints:
+            if c.id in conflict:
+                p_refs, e_refs = constraint_references(c)
+                conf_l.extend(self._world(entity_polyline(sk, e)) for e in sorted(e_refs) if e in sk.entities)
+                conf_pts.extend((sk.points[q].x, sk.points[q].y) for q in sorted(p_refs) if q in sk.points)
+        self.conflict.set(conf_l, self._world(conf_pts) if conf_pts else None)
         self.set_preview(session, preview, marker_half_mm)
-        self._update_labels(session, units)
+        self._update_labels(session, units, conflict)
+        self._update_glyphs(session, glyph_size_mm, set(selected), conflict)
 
     def set_preview(self, session: SketchEditSession, preview: PreviewState | None, marker_half_mm: float = 0.8) -> None:
         if self._plane is None:
             return
+        self._set_inference_text("", None)
         if preview is None:
             self.preview.set([])
             self.marker.set([])
             self.hover.set([])
+            self.guides.set([])
             return
         self.preview.set([self._world(pl) for pl in preview.polylines])
+        dashes: list[np.ndarray] = []
+        for a, b in preview.guides:
+            dashes.extend(self._world(d) for d in dashed(a, b, max(marker_half_mm, 1e-3)))
+        self.guides.set(dashes)
+        if preview.glyph and preview.snap_marker is not None:
+            mx, my = preview.snap_marker
+            self._set_inference_text(preview.glyph, (mx + 2.2 * marker_half_mm, my + 2.2 * marker_half_mm))
         if preview.snap_marker is not None:
             mx, my = preview.snap_marker
             s = marker_half_mm if preview.snap_kind == "point" else 0.6 * marker_half_mm
@@ -203,39 +303,70 @@ class SketchOverlay:
         else:
             self.hover.set([])
 
-    def _update_labels(self, session: SketchEditSession, units: DocumentUnits) -> None:
+    def _set_inference_text(self, text: str, uv: tuple[float, float] | None) -> None:
+        if self._inference_actor is not None:
+            self._renderer.RemoveActor(self._inference_actor)
+            self._inference_actor = None
+        self.inference_text = text
+        if text and uv is not None and self._plane is not None:
+            self._inference_actor = _make_text(self._renderer, text, self._world([uv])[0], COLOR_PREVIEW, 13, background=False)
+
+    def set_window(self, corners_uv: list[tuple[float, float]] | None, crossing: bool = False) -> None:
+        """Draw (or hide) the window-select rectangle; crossing windows are drawn dashed."""
+        if not corners_uv or self._plane is None:
+            self.window.set([])
+            self.window_crossing = None
+            return
+        ring = [*corners_uv, corners_uv[0]]
+        if crossing:
+            span = max(math.hypot(ring[1][0] - ring[0][0], ring[1][1] - ring[0][1]), 1e-6)
+            parts = [self._world(d) for i in range(4) for d in dashed(ring[i], ring[i + 1], span / 40.0)]
+        else:
+            parts = [self._world(ring)]
+        self.window.set(parts)
+        self.window_crossing = crossing
+
+    def _update_labels(self, session: SketchEditSession, units: DocumentUnits, conflict: set[str] | frozenset[str] = frozenset()) -> None:
         for a in self._labels:
             self._renderer.RemoveActor(a)
         self._labels.clear()
         self.label_texts = []
-        for c in session.dimensions():
-            val = dimension_value_mm(c)
-            assert val is not None
-            prefix = "⌀" if isinstance(c, DiameterConstraint) else ("R" if isinstance(c, RadiusConstraint) else "")
-            text = f"{getattr(c, 'name', '') or c.id}: {prefix}{units.format_length(val, 2)}"
+        self.label_colors = []
+        for c in session.all_dimensions():
+            text = dimension_label(c, units)
+            color = COLOR_CONFLICT if c.id in conflict else (1.0, 0.95, 0.75)
             u, v = session.dimension_anchor(c)
-            p = self._world([(u, v)])[0]
-            actor = vtkBillboardTextActor3D()
-            actor.SetInput(text)
-            actor.SetPosition(float(p[0]), float(p[1]), float(p[2]))
-            tp = actor.GetTextProperty()
-            tp.SetFontSize(15)
-            tp.SetColor(1.0, 0.95, 0.75)
-            tp.SetBackgroundColor(0.10, 0.12, 0.16)
-            tp.SetBackgroundOpacity(0.75)
-            tp.SetJustificationToCentered()
-            actor.PickableOff()
-            self._renderer.AddActor(actor)
+            actor = _make_text(self._renderer, text, self._world([(u, v)])[0], color, 15)
             self._labels.append(actor)
             self.label_texts.append(text)
+            self.label_colors.append(color)
+
+    def _update_glyphs(self, session: SketchEditSession, size_mm: float, selected: set[str], conflict: set[str]) -> None:
+        for a in self._glyph_actors:
+            self._renderer.RemoveActor(a)
+        self._glyph_actors.clear()
+        self.glyphs = constraint_glyphs(session.sketch, size_mm)
+        self.glyph_colors = {}
+        for g in self.glyphs:
+            color = COLOR_CONFLICT if g.constraint_id in conflict else (COLOR_SELECTED if g.constraint_id in selected else COLOR_GLYPH)
+            self.glyph_colors[g.constraint_id] = color
+            self._glyph_actors.append(_make_text(self._renderer, g.text, self._world([g.pos])[0], color, 11))
 
     def clear(self) -> None:
-        for layer in (self.grid, self.construction, self.free, self.constrained, self.hover, self.selected, self.preview, self.marker):
+        for layer in (
+            self.grid, self.construction, self.free, self.constrained, self.hover, self.selected, self.preview,
+            self.marker, self.guides, self.window, self.conflict, self.sel_points,
+        ):
             layer.set([])
-        for a in self._labels:
+        for a in [*self._labels, *self._glyph_actors]:
             self._renderer.RemoveActor(a)
         self._labels.clear()
+        self._glyph_actors.clear()
+        self._set_inference_text("", None)
         self.label_texts = []
+        self.label_colors = []
+        self.glyphs = []
+        self.glyph_colors = {}
         self._plane = None
 
 
@@ -244,7 +375,7 @@ class SketchPanel(QWidget):
 
     finish_requested = Signal()
     cancel_requested = Signal()
-    dimension_value_edited = Signal(str, float)  # constraint id, value in mm
+    dimension_value_edited = Signal(str, float)  # constraint id, value in mm (degrees for angles)
     dimension_delete_requested = Signal(str)  # constraint id
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -312,7 +443,7 @@ class SketchPanel(QWidget):
             self.status_label.setText(status)
         self._loading = True
         try:
-            dims = session.dimensions()
+            dims = session.all_dimensions()
             self.table.setRowCount(len(dims))
             for r, c in enumerate(dims):
                 name_it = QTableWidgetItem(getattr(c, "name", None) or c.id)
@@ -320,10 +451,14 @@ class SketchPanel(QWidget):
                 name_it.setData(Qt.ItemDataRole.UserRole, c.id)
                 kind_it = QTableWidgetItem(dimension_kind_label(c))
                 kind_it.setFlags(kind_it.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                val = dimension_value_mm(c)
-                assert val is not None
-                val_it = QTableWidgetItem(f"{units.to_display(val):.4g}")
-                val_it.setToolTip(f"Value in {units.display_unit.value}")
+                val, kind = dimension_value(c) or (0.0, "length")
+                name_it.setData(Qt.ItemDataRole.UserRole + 1, kind)
+                if kind == "angle":
+                    val_it = QTableWidgetItem(f"{val:.4g}")
+                    val_it.setToolTip("Value in degrees")
+                else:
+                    val_it = QTableWidgetItem(f"{units.to_display(val):.4g}")
+                    val_it.setToolTip(f"Value in {units.display_unit.value}")
                 self.table.setItem(r, 0, name_it)
                 self.table.setItem(r, 1, kind_it)
                 self.table.setItem(r, 2, val_it)
@@ -343,6 +478,15 @@ class SketchPanel(QWidget):
         if self._loading or item.column() != 2:
             return
         cid = self.table.item(item.row(), 0).data(Qt.ItemDataRole.UserRole)
+        if self.table.item(item.row(), 0).data(Qt.ItemDataRole.UserRole + 1) == "angle":
+            try:
+                deg = float(item.text().strip().rstrip("\u00b0").strip())
+            except ValueError:
+                self.status_label.setText(f"'{item.text()}' is not an angle.")
+                self.dimension_value_edited.emit(str(cid), float("nan"))
+                return
+            self.dimension_value_edited.emit(str(cid), deg)
+            return
         try:
             length = Length.parse(item.text(), default_unit=self._units.display_unit)
         except Exception:
@@ -357,3 +501,164 @@ class SketchPanel(QWidget):
             return
         cid = self.table.item(min(rows), 0).data(Qt.ItemDataRole.UserRole)
         self.dimension_delete_requested.emit(str(cid))
+
+
+# ---------------------------------------------------------------------------
+# Typed-value HUD, inline value editor, keyboard cheat sheet
+# ---------------------------------------------------------------------------
+
+
+class HudWidget(QFrame):
+    """Floating box near the cursor with the active draw step's fields (e.g. ``L 25`` / ``A 30``).
+
+    Typed (locked) values are bright, live measurements dim; the active field is outlined. It never takes
+    focus or mouse input -- the main window forwards key presses to ``SketchToolState.hud_*``."""
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setStyleSheet(
+            "HudWidget { background: rgba(20, 24, 30, 215); border: 1px solid #4A5563; border-radius: 4px; }"
+            "QLabel { color: #C9D1D9; font-size: 10pt; padding: 1px 4px; }"
+        )
+        self._grid = QGridLayout(self)
+        self._grid.setContentsMargins(4, 3, 4, 3)
+        self._grid.setHorizontalSpacing(4)
+        self._grid.setVerticalSpacing(2)
+        self._rows: list[tuple[QLabel, QLabel]] = []
+        self.texts: tuple[str, ...] = ()
+        self.labels: tuple[str, ...] = ()
+        self.hide()
+
+    def show_view(self, view: HudView | None, pos: QPoint | None) -> None:
+        if view is None or pos is None:
+            self.hide()
+            return
+        while len(self._rows) < len(view.labels):
+            name, value = QLabel(self), QLabel(self)
+            value.setMinimumWidth(64)
+            self._grid.addWidget(name, len(self._rows), 0)
+            self._grid.addWidget(value, len(self._rows), 1)
+            self._rows.append((name, value))
+        for i, (name, value) in enumerate(self._rows):
+            visible = i < len(view.labels)
+            name.setVisible(visible)
+            value.setVisible(visible)
+            if not visible:
+                continue
+            name.setText(view.labels[i])
+            value.setText(view.texts[i] or " ")
+            locked = view.locked[i]
+            border = "1px solid #E8D58A" if i == view.active else "1px solid transparent"
+            color = "#FFF4C2; font-weight:600" if locked else "#8B96A3"
+            value.setStyleSheet(f"color:{color}; border:{border}; background: rgba(0,0,0,90);")
+        self.texts = view.texts
+        self.labels = view.labels
+        self.adjustSize()
+        parent = self.parentWidget()
+        x, y = pos.x() + 18, pos.y() + 18
+        if parent is not None:
+            x = min(x, max(0, parent.width() - self.width() - 4))
+            y = min(y, max(0, parent.height() - self.height() - 4))
+        self.move(x, y)
+        self.show()
+        self.raise_()
+
+
+class InlineValueEditor(QLineEdit):
+    """In-place value editor for a dimension (double-click a label, or the Dimension tool's new value).
+
+    Enter emits ``accepted(text)``; Esc emits ``cancelled``. ``context`` tells the window what to do with
+    the value (set an existing dimension, or add a new one)."""
+
+    accepted = Signal(str)
+    cancelled = Signal()
+
+    def __init__(self, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.context: object = None
+        self.setFixedWidth(110)
+        self.setStyleSheet("background:#1E242C; color:#FFF4C2; border:1px solid #E8D58A; padding:2px;")
+        self.returnPressed.connect(lambda: self.accepted.emit(self.text()))
+        self.hide()
+
+    def open_at(self, pos: QPoint, text: str, context: object, tooltip: str = "") -> None:
+        self.context = context
+        self.setText(text)
+        self.setToolTip(tooltip)
+        self.selectAll()
+        parent = self.parentWidget()
+        x, y = pos.x() - self.width() // 2, pos.y() - self.height() // 2
+        if parent is not None:
+            x = max(0, min(x, parent.width() - self.width()))
+            y = max(0, min(y, parent.height() - self.height()))
+        self.move(x, y)
+        self.show()
+        self.raise_()
+        self.setFocus(Qt.FocusReason.OtherFocusReason)
+
+    @property
+    def is_open(self) -> bool:
+        """Open for editing (independent of on-screen visibility, which needs a shown window)."""
+        return self.context is not None
+
+    def close_editor(self) -> None:
+        self.context = None
+        self.hide()
+
+    def keyPressEvent(self, ev: QKeyEvent) -> None:  # noqa: N802 (Qt API)
+        if ev.key() == Qt.Key.Key_Escape:
+            self.cancelled.emit()
+            ev.accept()
+            return
+        super().keyPressEvent(ev)
+
+
+# (key, action) rows of Help > Keyboard Shortcuts; single keys work while sketching
+SKETCH_SHORTCUTS: tuple[tuple[str, str], ...] = (
+    ("L", "Line"),
+    ("P", "Polyline (chained lines)"),
+    ("A", "3-point arc; in a polyline: toggle line / tangent arc"),
+    ("R", "Rectangle"),
+    ("C", "Circle"),
+    ("T", "Trim (click the piece to remove)"),
+    ("O", "Offset (type the distance, click the side)"),
+    ("D", "Dimension (Shift+click two lines = angle)"),
+    ("X", "Toggle construction on the selection"),
+    ("Esc", "Cancel the shape in progress, then back to Select"),
+    ("Delete", "Delete the selected geometry / constraints"),
+    ("0-9 . - /", "Type a value into the HUD while drawing (e.g. 25, 1/2)"),
+    ("Tab / Shift+Tab", "Next / previous HUD field"),
+    ("Enter", "Place the point with the typed values; finish a spline / end a polyline"),
+    ("Shift", "Force horizontal / vertical from the previous point"),
+    ("Ctrl", "Hold: no snapping (raw cursor); Ctrl+click: add to selection"),
+    ("Drag (Select)", "On geometry: drag it (constraints stay solved); on empty space: window select"),
+    ("Window select", "Left-to-right: entities fully inside; right-to-left: anything crossing"),
+    ("Double-click a dimension", "Edit its value in place"),
+    ("Ctrl+Z / Ctrl+Y", "Undo / redo inside the sketch"),
+)
+
+
+class ShortcutsDialog(QDialog):
+    """Help > Keyboard Shortcuts: the sketching cheat sheet."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Keyboard Shortcuts")
+        layout = QVBoxLayout(self)
+        layout.addWidget(QLabel("<b>Sketch mode</b>", self))
+        self.table = QTableWidget(len(SKETCH_SHORTCUTS), 2, self)
+        self.table.setHorizontalHeaderLabels(["Key", "Action"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        for r, (key, what) in enumerate(SKETCH_SHORTCUTS):
+            self.table.setItem(r, 0, QTableWidgetItem(key))
+            self.table.setItem(r, 1, QTableWidgetItem(what))
+        layout.addWidget(self.table)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+        self.resize(560, 520)

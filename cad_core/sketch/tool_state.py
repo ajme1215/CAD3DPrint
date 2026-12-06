@@ -74,7 +74,7 @@ class DimensionAction:
 
 @dataclass(frozen=True, slots=True)
 class SelectAction:
-    entity_id: str | None
+    entity_id: str | None  # an entity id, or a point id when the click was on a sketch point
     additive: bool = False
 
 
@@ -445,7 +445,7 @@ class SketchToolState:
     ) -> SketchAction | None:
         """Feed a left click (sketch mm). Returns an action when something is complete."""
         if self.tool == SELECT:
-            return SelectAction(session.nearest_entity(raw, tol_mm), additive=ctrl)
+            return SelectAction(self.select_target(session, raw, tol_mm), additive=ctrl)
 
         if self.tool == DIMENSION:
             return self._dimension_click(session, raw, tol_mm, shift)
@@ -515,6 +515,14 @@ class SketchToolState:
             return None
         return ModifyAction(self.tool, eid, pos, value)
 
+    @staticmethod
+    def select_target(session: SketchEditSession, raw: Point2, tol_mm: float) -> str | None:
+        """What a Select click picks: a sketch point close to the cursor, else the nearest entity."""
+        hit = session.nearest_point(raw, 0.6 * tol_mm)
+        if hit is not None:
+            return hit[0]
+        return session.nearest_entity(raw, tol_mm)
+
     def _dimension_click(self, session: SketchEditSession, raw: Point2, tol_mm: float, shift: bool) -> SketchAction | None:
         sk = session.sketch
         if self.pending_dim_line is not None:
@@ -561,7 +569,10 @@ class SketchToolState:
         self.last_tol_mm = float(tol_mm)
         self.last_shift = bool(shift)
         if self.tool == SELECT:
-            return PreviewState(hover_entity_id=session.nearest_entity(raw, tol_mm))
+            target = self.select_target(session, raw, tol_mm)
+            if target is not None and target in session.sketch.points:
+                return PreviewState(snap_marker=(session.sketch.points[target].x, session.sketch.points[target].y), snap_kind="point")
+            return PreviewState(hover_entity_id=target)
         if self.tool == DIMENSION:
             hit = session.nearest_point(raw, tol_mm)
             if hit is not None:
