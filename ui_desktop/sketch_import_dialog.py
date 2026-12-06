@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QRadioButton,
     QSplitter,
     QTableWidget,
     QTableWidgetItem,
@@ -597,6 +598,7 @@ class SketchImportDialog(QDialog):
 
         self.ingest_result: IngestResult | None = None
         self.generated_document: PartDocument | None = None
+        self.open_in_sketch_mode = False  # "Edit in Sketch Mode": the window opens the imported sketch
         self._image_path: Path | None = Path(initial_image_path) if initial_image_path else None
         self._suppress_table_signals = False
         self._worker: _WorkerThread | None = None
@@ -863,12 +865,31 @@ class SketchImportDialog(QDialog):
         self._progress_bar.setVisible(False)
         bottom_row.addWidget(self._status_lbl, 1)
         bottom_row.addWidget(self._progress_bar)
+        # How assigned dimensions are applied (hand-test item 12)
+        self.radio_drive = QRadioButton("Dimensions drive geometry", self)
+        self.radio_drive.setToolTip(
+            "The solver makes the shape match the dimensions exactly (80 x 50 comes out 80 x 50 whatever the\n"
+            "drawing's proportions); straight edges get H / V, corners stay joined, dimensions stay editable."
+        )
+        self.radio_proportional = QRadioButton("Proportional scaling", self)
+        self.radio_proportional.setToolTip("Stretch the drawing per axis to the width / height, then apply the dimensions.")
+        self.radio_drive.setChecked(True)
+        self._mode_group = QButtonGroup(self)
+        self._mode_group.addButton(self.radio_drive)
+        self._mode_group.addButton(self.radio_proportional)
+        bottom_row.addWidget(self.radio_drive)
+        bottom_row.addWidget(self.radio_proportional)
         btn_cancel = QPushButton("Cancel", self)
         btn_cancel.clicked.connect(self.reject)
+        self._btn_edit_sketch = QPushButton("Edit in Sketch Mode", self)
+        self._btn_edit_sketch.setToolTip("Build the part, then open the imported sketch in the main sketcher")
+        self._btn_edit_sketch.setEnabled(False)
+        self._btn_edit_sketch.clicked.connect(self._on_edit_in_sketch_mode)
         self._btn_generate = QPushButton("Generate 3D Model", self)
         self._btn_generate.setEnabled(False)
         self._btn_generate.clicked.connect(self._on_generate_3d)
         bottom_row.addWidget(btn_cancel)
+        bottom_row.addWidget(self._btn_edit_sketch)
         bottom_row.addWidget(self._btn_generate)
         root.addLayout(bottom_row)
 
@@ -920,7 +941,7 @@ class SketchImportDialog(QDialog):
         self._cfg_box.setEnabled(not busy)
         self._dim_box.setEnabled(not busy)
         if busy:
-            self._btn_generate.setEnabled(False)
+            self._set_generate_enabled(False)
             for b in self._shape_buttons:
                 b.setEnabled(False)
             self._btn_clear_sel.setEnabled(False)
@@ -933,7 +954,7 @@ class SketchImportDialog(QDialog):
                 or self.ingest_result.arcs
                 or self.ingest_result.splines
             )
-            self._btn_generate.setEnabled(has_geom)
+            self._set_generate_enabled(has_geom)
             has_sel = bool(self._selected_primitive_ids)
             for b in self._shape_buttons:
                 b.setEnabled(has_sel)
@@ -1130,7 +1151,7 @@ class SketchImportDialog(QDialog):
     def _update_geometry_dependent_controls(self) -> str:
         res = self.ingest_result
         has_geom = res is not None and bool(res.lines or res.circles or res.arcs or res.splines)
-        self._btn_generate.setEnabled(has_geom and self._worker is None)
+        self._set_generate_enabled(has_geom and self._worker is None)
         self._btn_select_holes.setEnabled(res is not None and bool(res.circles))
         return self._update_summary_label()
 
@@ -1230,7 +1251,7 @@ class SketchImportDialog(QDialog):
             self._fit_view()
 
             has_geom = bool(obj.lines or obj.circles or obj.arcs or obj.splines)
-            self._btn_generate.setEnabled(has_geom)
+            self._set_generate_enabled(has_geom)
             self._btn_select_holes.setEnabled(bool(obj.circles))
             self.select_primitives([])
             self._reset_history()
@@ -1931,6 +1952,20 @@ class SketchImportDialog(QDialog):
         if not rect.isNull():
             self._view.fitInView(rect.adjusted(-20, -20, 20, 20), Qt.AspectRatioMode.KeepAspectRatio)
 
+    @property
+    def import_mode(self) -> str:
+        """"drive" (dimensions drive geometry) or "proportional"."""
+        return "drive" if self.radio_drive.isChecked() else "proportional"
+
+    def _set_generate_enabled(self, enabled: bool) -> None:
+        self._btn_generate.setEnabled(enabled)
+        self._btn_edit_sketch.setEnabled(enabled)
+
+    def _on_edit_in_sketch_mode(self) -> None:
+        """Same as Generate 3D Model, then the main window opens the imported sketch for editing."""
+        self.open_in_sketch_mode = True
+        self._on_generate_3d()
+
     def _on_generate_3d(self) -> None:
         if self.ingest_result is None or self._worker is not None:
             return
@@ -1944,12 +1979,14 @@ class SketchImportDialog(QDialog):
         ingest_res = self.ingest_result
         part_name = self._image_path.stem.replace("_", " ").title() if self._image_path else "Imported Sketch"
         depth = Length.from_mm(float(self._spin_depth.value()))
+        mode = self.import_mode
 
         def _run_build() -> PartDocument:
             doc = ingest_to_part_document(
                 ingest_res,
                 part_name=part_name,
                 extrude_depth=depth,
+                mode=mode,
             )
             build = doc.rebuild()
             if not build.success:
@@ -1965,6 +2002,7 @@ class SketchImportDialog(QDialog):
             self.accept()
 
         def _on_err(msg: str) -> None:
+            self.open_in_sketch_mode = False
             self.generation_finished.emit(False)
             QMessageBox.critical(self, "3D Generation Failed", msg)
 

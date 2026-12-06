@@ -682,7 +682,15 @@ class CadMainWindow(QMainWindow):
     def _open_sketch_import_dialog(self) -> None:
         dlg = SketchImportDialog(self)
         if dlg.exec() and dlg.generated_document is not None:
-            self.load_document(dlg.generated_document)
+            self.accept_imported_document(dlg.generated_document, edit_sketch=dlg.open_in_sketch_mode)
+
+    def accept_imported_document(self, doc: PartDocument, *, edit_sketch: bool = False) -> None:
+        """Load a part made by the sketch import dialog; "Edit in Sketch Mode" opens its sketch at once."""
+        self.load_document(doc)
+        if edit_sketch:
+            sketch_id = next((f.id for f in doc.features if isinstance(f, SketchFeature)), None)
+            if sketch_id is not None:
+                self.edit_sketch(sketch_id)
 
     def rebuild_document(self, reset_camera: bool = False) -> None:
         result = self.document.rebuild()

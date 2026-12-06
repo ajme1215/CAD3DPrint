@@ -22,7 +22,7 @@ from cad_core.sketch.constraints import (
     VerticalConstraint,
     VerticalDistanceConstraint,
 )
-from cad_core.sketch.entities import SketchPoint
+from cad_core.sketch.entities import SketchCircle, SketchLine, SketchPoint
 from cad_core.sketch.solver import Sketch, SolveStatus
 from cad_core.units import Length
 from sketch_ingest.contracts import (
@@ -213,8 +213,22 @@ def _resolve_dimension_name(binding: DimensionBinding, used_names: set[str]) -> 
     return cand
 
 
+IMPORT_MODES = ("drive", "proportional")
+
+
 class SketchToCadBinder:
-    """Deterministically binds an IngestResult into a solvable cad_core.sketch.Sketch."""
+    """Deterministically binds an IngestResult into a solvable cad_core.sketch.Sketch.
+
+    Two modes:
+
+    * ``"proportional"`` (default for API callers): the drawing is pre-scaled per axis from the bound width /
+      height (uniformly from the other bindings), then the dimensions are added as constraints and solved.
+    * ``"drive"`` ("Dimensions drive geometry", the import dialog's default): the drawing keeps its own
+      proportions (one uniform pre-scale) and the **solver** makes it match the dimensions -- H / V on the
+      straight edges, shared corners, every assigned dimension a real named constraint. Holes are then placed
+      at the same relative position inside the solved outline (kept clear of the walls), so an 80 x 50 plate
+      comes out exactly 80 x 50 however the paper sketch was proportioned.
+    """
 
     def bind(
         self,
@@ -223,7 +237,11 @@ class SketchToCadBinder:
         sketch_id: str = "ingested_sketch",
         name: str = "Ingested Sketch",
         safe_fallback: bool = True,
+        mode: str = "proportional",
     ) -> Sketch:
+        if mode not in IMPORT_MODES:
+            raise ValueError(f"unknown import mode {mode!r} (expected one of {IMPORT_MODES})")
+        drive = mode == "drive"
         sketch = Sketch(id=sketch_id, name=name)
         snap_tol = max(0.01, result.config.snap_tolerance_mm)
         ortho_tol_rad = math.radians(result.config.ortho_angle_tolerance_deg)
@@ -256,6 +274,7 @@ class SketchToCadBinder:
         sx_ratios: list[float] = []
         sy_ratios: list[float] = []
         u_ratios: list[float] = []
+        max_target_mm = 0.0  # largest assigned dimension (drive mode: how far the solver may move points)
         bound_circle_target_radii: dict[str, float] = {}
 
         for b in result.bindings:
@@ -267,6 +286,7 @@ class SketchToCadBinder:
             target_mm = Length.from_value(c.value, c.unit).mm
             if target_mm <= 1e-6:
                 continue
+            max_target_mm = max(max_target_mm, target_mm)
             tid = b.target_primitive_id
             if tid in line_by_id:
                 ln = line_by_id[tid]
@@ -297,7 +317,16 @@ class SketchToCadBinder:
                 if measured > 1e-4:
                     u_ratios.append(target_mm / measured)
 
-        if sx_ratios and sy_ratios:
+        if drive:
+            # one uniform scale (the drawing keeps its proportions; the solver applies the dimensions), taken
+            # from the outline's width / height when bound (geometric mean: about the right area), else the rest
+            if sx_ratios and sy_ratios:
+                sx = sy = math.sqrt(float(statistics.median(sx_ratios)) * float(statistics.median(sy_ratios)))
+            elif sx_ratios or sy_ratios:
+                sx = sy = float(statistics.median(sx_ratios or sy_ratios))
+            else:
+                sx = sy = float(statistics.median(u_ratios)) if u_ratios else 1.0
+        elif sx_ratios and sy_ratios:
             sx = float(statistics.median(sx_ratios))
             sy = float(statistics.median(sy_ratios))
         elif sx_ratios:
@@ -449,8 +478,14 @@ class SketchToCadBinder:
             raw_ox0 = raw_oy0 = raw_ox1 = raw_oy1 = 0.0
             sc_ox0 = sc_oy0 = sc_ox1 = sc_oy1 = 0.0
 
+        hole_fracs: dict[str, tuple[float, float]] = {}  # drive mode: hole center as a fraction of the outline box
         for vcirc in result.circles:
             init_r = bound_circle_target_radii.get(vcirc.id, vcirc.radius_mm * r_scale)
+            if drive and raw_outer_pts and raw_ox1 - raw_ox0 > 1e-6 and raw_oy1 - raw_oy0 > 1e-6:
+                fx = (vcirc.center_mm[0] - raw_ox0) / (raw_ox1 - raw_ox0)
+                fy = (vcirc.center_mm[1] - raw_oy0) / (raw_oy1 - raw_oy0)
+                if 0.0 < fx < 1.0 and 0.0 < fy < 1.0 and not vcirc.construction:
+                    hole_fracs[vcirc.id] = (fx, fy)
             cx_s, cy_s = _xform_xy(vcirc.center_mm)
             if raw_outer_pts:
                 was_inside = (raw_ox0 < vcirc.center_mm[0] < raw_ox1) and (raw_oy0 < vcirc.center_mm[1] < raw_oy1)
@@ -597,6 +632,8 @@ class SketchToCadBinder:
             ys = [xy[1] for xy in orig_pts.values()] or [0.0]
             diag_mm = max(25.0, math.hypot(max(xs) - min(xs), max(ys) - min(ys)))
             max_allowed_shift = max(50.0, 0.75 * diag_mm)
+            if drive:  # the dimensions are meant to reshape the drawing: allow moves on their scale
+                max_allowed_shift = max(max_allowed_shift, 2.0 * max_target_mm)
 
             def _restore_orig() -> None:
                 for pid, (ox, oy) in orig_pts.items():
@@ -637,8 +674,62 @@ class SketchToCadBinder:
                 if res2.status == SolveStatus.CONFLICTING or _solve_exploded():
                     _restore_orig()
                     sketch.constraints = []
+        elif drive and sketch.constraints:
+            sketch.solve(max_nfev=200, fallback_on_diverge=True)
 
+        if drive and hole_fracs:
+            self._place_holes_in_outline(sketch, entity_map, hole_fracs)
+        if drive:
+            self._move_to_origin(sketch)
         return sketch
+
+    @staticmethod
+    def _move_to_origin(sketch: Sketch) -> None:
+        """Drive mode: shift the solved sketch so its lower-left corner is (0, 0) (a pure translation keeps
+        every constraint satisfied; fixed points move with it)."""
+        if not sketch.points:
+            return
+        dx = min(p.x for p in sketch.points.values())
+        dy = min(p.y for p in sketch.points.values())
+        circles = [e for e in sketch.entities.values() if isinstance(e, SketchCircle)]
+        for e in circles:
+            c = sketch.points[e.center_id]
+            dx = min(dx, c.x - float(e.radius))
+            dy = min(dy, c.y - float(e.radius))
+        for p in sketch.points.values():
+            p.x -= dx
+            p.y -= dy
+
+    @staticmethod
+    def _place_holes_in_outline(
+        sketch: Sketch, entity_map: dict[str, str], hole_fracs: dict[str, tuple[float, float]]
+    ) -> None:
+        """Drive mode: put each hole at its drawn relative position inside the solved outline, clear of the
+        walls (hole centers carry no constraints, so moving them keeps the sketch solved)."""
+        outline = [
+            sketch.points[pid]
+            for ent in sketch.entities.values()
+            if isinstance(ent, SketchLine) and not ent.construction
+            for pid in (ent.start_id, ent.end_id)
+        ]
+        if not outline:
+            return
+        x0, x1 = min(p.x for p in outline), max(p.x for p in outline)
+        y0, y1 = min(p.y for p in outline), max(p.y for p in outline)
+        for raw_id, (fx, fy) in hole_fracs.items():
+            ent = sketch.entities.get(entity_map.get(raw_id, ""))
+            if not isinstance(ent, SketchCircle):
+                continue
+            c = sketch.points[ent.center_id]
+            if c.fixed:
+                continue
+            margin = float(ent.radius) + 0.5
+            cx, cy = x0 + fx * (x1 - x0), y0 + fy * (y1 - y0)
+            if x1 - x0 > 2.0 * margin:
+                cx = min(max(cx, x0 + margin), x1 - margin)
+            if y1 - y0 > 2.0 * margin:
+                cy = min(max(cy, y0 + margin), y1 - margin)
+            c.x, c.y = cx, cy
 
 
 def ingest_to_part_document(
@@ -646,10 +737,14 @@ def ingest_to_part_document(
     *,
     part_name: str = "Imported Sketch Part",
     extrude_depth: Length | None = None,
+    mode: str = "proportional",
 ) -> PartDocument:
-    """Convert an IngestResult into a parametric PartDocument ready for rebuild & 3D export."""
+    """Convert an IngestResult into a parametric PartDocument ready for rebuild & 3D export.
+
+    ``mode``: ``"drive"`` (dimensions drive the geometry through the solver) or ``"proportional"`` (pre-scale
+    the drawing to the dimensions); see ``SketchToCadBinder``."""
     binder = SketchToCadBinder()
-    sketch = binder.bind(result, sketch_id="sk_imported", name="Imported Paper Sketch")
+    sketch = binder.bind(result, sketch_id="sk_imported", name="Imported Paper Sketch", mode=mode)
     depth = extrude_depth or Length.from_mm(result.config.extrude_depth_mm)
 
     doc = PartDocument(name=part_name)
