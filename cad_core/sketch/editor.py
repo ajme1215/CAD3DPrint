@@ -23,6 +23,12 @@ Constraint generation rules (``build_shape``):
   (the arc keeps it equidistant -> midpoint) and both diameters / the second side line are perpendicular
   to the first side line: 5 DOF (two centers and the radius), tangent by construction. Shift on the axis
   adds Horizontal / Vertical on the first side line.
+* Center rectangle: 4 lines with H/V + 2 construction diagonals; the center is the midpoint of one.
+* Polygon: N lines whose vertices lie on a construction circle, all lines Equal (center, radius and
+  rotation stay free). Ellipse: ``SketchEllipse`` (axes kept perpendicular by the solver).
+* Tangent arc (polyline arc mode): Tangent to the segment it continues. Spline: through points.
+* Modify operations (trim, extend, fillet, chamfer, offset, mirror, patterns) live in
+  ``cad_core.sketch.modify``; manual constraints go through ``add_constraint`` (``CONSTRAINT_KINDS``).
 * Inference (Phase 3A.5, ``cad_core.sketch.inference``): a click's ``inferred`` constraints become
   Midpoint / PointOnLine / PointOnCircle / Horizontal- or VerticalPoints on the new point, and Parallel /
   Perpendicular / Tangent on the new line. Like automatic H/V they are *droppable*: when one turns out
@@ -83,6 +89,10 @@ Point2 = tuple[float, float]
 ORIGIN_POINT_ID = "origin"
 # Drawn shapes smaller than this (mm) are rejected as accidental double-clicks.
 MIN_SHAPE_SIZE_MM = 1e-3
+CONSTRAINT_KINDS = (
+    "coincident", "horizontal", "vertical", "parallel", "perpendicular", "tangent", "equal", "concentric",
+    "midpoint", "fix", "symmetric",
+)
 DIMENSION_KINDS = ("line_length", "diameter", "radius", "distance", "point_line_distance", "angle")
 
 
@@ -262,15 +272,26 @@ def _new_constraint_id(sketch: Sketch, prefix: str, taken: set[str]) -> str:
 # ---------------------------------------------------------------------------
 
 
-def build_shape(sketch: Sketch, kind: str, clicks: Sequence[ClickInfo]) -> BuiltShape:
+def build_shape(
+    sketch: Sketch, kind: str, clicks: Sequence[ClickInfo], params: Mapping[str, float] | None = None
+) -> BuiltShape:
     """Add the points/entities of a completed draw-tool shape to ``sketch``; return them plus the generated
-    constraints (not yet added). Raises ValueError for degenerate input. See the module docstring."""
+    constraints (not yet added). Raises ValueError for degenerate input. See the module docstring.
+
+    ``params``: shape parameters that are not dimensions -- ``sides`` (polygon, default 6) and ``closed``
+    (spline, 1 = closed)."""
+    params = params or {}
     tool = kind.strip().lower()
-    if tool not in draw_tools.DRAW_TOOL_STEPS:
+    if tool not in draw_tools.SKETCH_TOOL_STEPS:
         raise ValueError(f"Unsupported draw tool: {kind!r}")
     need = draw_tools.draw_points_required(tool)
-    if len(clicks) != need:
-        raise ValueError(f"{tool.title()} needs {need} points, got {len(clicks)}.")
+    if tool == "spline":
+        if len(clicks) < need:
+            raise ValueError(f"Spline needs at least {need} points, got {len(clicks)}.")
+    elif len(clicks) != need:
+        raise ValueError(f"{tool.replace('_', ' ').title()} needs {need} points, got {len(clicks)}.")
+    if tool == "polyline":
+        tool = "line"
     pts = [(float(c.pos[0]), float(c.pos[1])) for c in clicks]
     taken: set[str] = set()
     constraints: list[SketchConstraint] = []
@@ -386,6 +407,108 @@ def build_shape(sketch: Sketch, kind: str, clicks: Sequence[ClickInfo]) -> Built
         inferred(pe.id, clicks[1])
         return BuiltShape([ctr.id, ps.id, pe.id], [arc.id], constraints, auto_hv, {"arc": arc.id, "radius": arc.id})
 
+    if tool == "center_rectangle":
+        if abs(pts[1][0] - pts[0][0]) < MIN_SHAPE_SIZE_MM / 2 or abs(pts[1][1] - pts[0][1]) < MIN_SHAPE_SIZE_MM / 2:
+            raise ValueError("Rectangle needs a non-zero width and height.")
+        corners = draw_tools.center_rectangle_corners(pts[0], pts[1])
+        ctr = sketch.add_point(*pts[0])
+        a, b, c, d = (sketch.add_point(*q) for q in corners)
+        lines = [sketch.add_line(a, b), sketch.add_line(b, c), sketch.add_line(c, d), sketch.add_line(d, a)]
+        # Construction diagonals; the center is the midpoint of one (the other then passes through it too)
+        diag1 = sketch.add_line(a, c, construction=True)
+        diag2 = sketch.add_line(b, d, construction=True)
+        clicked = min((a, b, c, d), key=lambda q: math.hypot(q.x - pts[1][0], q.y - pts[1][1]))
+        coincide(ctr.id, clicks[0])
+        coincide(clicked.id, clicks[1])
+        inferred(ctr.id, clicks[0])
+        inferred(clicked.id, clicks[1])
+        constraints.append(HorizontalConstraint(_new_constraint_id(sketch, "c_h", taken), lines[0].id))
+        constraints.append(VerticalConstraint(_new_constraint_id(sketch, "c_v", taken), lines[1].id))
+        constraints.append(HorizontalConstraint(_new_constraint_id(sketch, "c_h", taken), lines[2].id))
+        constraints.append(VerticalConstraint(_new_constraint_id(sketch, "c_v", taken), lines[3].id))
+        constraints.append(MidpointConstraint(_new_constraint_id(sketch, "c_mid", taken), ctr.id, diag1.id))
+        roles = {"bottom": lines[0].id, "right": lines[1].id, "width": lines[0].id, "height": lines[1].id, "center": ctr.id}
+        return BuiltShape(
+            [ctr.id, a.id, b.id, c.id, d.id], [*(ln.id for ln in lines), diag1.id, diag2.id], constraints, auto_hv, roles
+        )
+
+    if tool == "polygon":
+        sides = int(params.get("sides", 6))
+        if sides < 3 or sides > 64:
+            raise ValueError("A polygon needs 3 to 64 sides.")
+        r = draw_tools.dist(pts[0], pts[1])
+        if r < MIN_SHAPE_SIZE_MM:
+            raise ValueError("Polygon is too small.")
+        ctr = sketch.add_point(*pts[0])
+        circ = sketch.add_circle(ctr, r, construction=True)
+        verts = [sketch.add_point(*q) for q in draw_tools.regular_polygon_points(pts[0], pts[1], sides)]
+        lines = [sketch.add_line(verts[k], verts[(k + 1) % sides]) for k in range(sides)]
+        coincide(ctr.id, clicks[0])
+        coincide(verts[0].id, clicks[1])
+        inferred(ctr.id, clicks[0])
+        inferred(verts[0].id, clicks[1])
+        for v in verts:
+            constraints.append(PointOnCircleConstraint(_new_constraint_id(sketch, "c_poc", taken), v.id, circ.id))
+        for ln in lines[1:]:
+            constraints.append(EqualConstraint(_new_constraint_id(sketch, "c_eq", taken), lines[0].id, ln.id))
+        return BuiltShape(
+            [ctr.id, *(v.id for v in verts)], [circ.id, *(ln.id for ln in lines)], constraints, auto_hv,
+            {"diameter": circ.id, "center": ctr.id},
+        )
+
+    if tool == "ellipse":
+        a_len = draw_tools.dist(pts[0], pts[1])
+        minor_pt = draw_tools.ellipse_minor_point(pts[0], pts[1], pts[2])
+        if a_len < MIN_SHAPE_SIZE_MM or draw_tools.dist(pts[0], minor_pt) < MIN_SHAPE_SIZE_MM / 2:
+            raise ValueError("Ellipse is too small.")
+        ctr = sketch.add_point(*pts[0])
+        maj = sketch.add_point(*pts[1])
+        mnr = sketch.add_point(*minor_pt)
+        ell = SketchEllipse(id=sketch._next_id("ellipse"), center_id=ctr.id, major_id=maj.id, minor_id=mnr.id)
+        sketch.entities[ell.id] = ell
+        coincide(ctr.id, clicks[0])
+        coincide(maj.id, clicks[1])
+        inferred(ctr.id, clicks[0])
+        inferred(maj.id, clicks[1])
+        return BuiltShape([ctr.id, maj.id, mnr.id], [ell.id], constraints, auto_hv, {"center": ctr.id, "major": maj.id, "minor": mnr.id})
+
+    if tool == "tangent_arc":
+        # Polyline arc mode: leaves the previous segment tangentially (click 0 carries the tangent reference)
+        ref = next((ic.ref for ic in clicks[0].inferred if ic.kind == "tangent" and ic.scope == "segment"), None)
+        anchor = clicks[0].snap_point_id
+        if ref is None or anchor is None or ref not in sketch.entities:
+            raise ValueError("A tangent arc must continue from the end of a line or an arc.")
+        tdir = segment_exit_direction(sketch, ref, anchor)
+        if tdir is None:
+            raise ValueError("A tangent arc must continue from the end of a line or an arc.")
+        res = draw_tools.tangent_arc_center(pts[0], tdir, pts[1])
+        if res is None or draw_tools.dist(pts[0], pts[1]) < MIN_SHAPE_SIZE_MM:
+            raise ValueError("The end point is straight ahead; draw a line instead.")
+        (cx, cy), ccw = res
+        ctr = sketch.add_point(cx, cy)
+        ps = sketch.add_point(*pts[0])
+        pe = sketch.add_point(*pts[1])
+        arc = sketch.add_arc(ctr, ps, pe, ccw=ccw)
+        coincide(ps.id, clicks[0])
+        coincide(pe.id, clicks[1])
+        inferred(pe.id, clicks[1])
+        constraints.append(TangentConstraint(_new_constraint_id(sketch, "c_tan", taken), ref, arc.id))
+        return BuiltShape([ctr.id, ps.id, pe.id], [arc.id], constraints, auto_hv, {"arc": arc.id, "radius": arc.id})
+
+    if tool == "spline":
+        closed = bool(params.get("closed", 0.0))
+        if closed and len(clicks) < 3:
+            raise ValueError("A closed spline needs at least 3 points.")
+        for i in range(1, len(pts)):
+            if draw_tools.dist(pts[i - 1], pts[i]) < MIN_SHAPE_SIZE_MM / 10:
+                raise ValueError("Spline points must be distinct.")
+        sp_pts = [sketch.add_point(*q) for q in pts]
+        for q, click in zip(sp_pts, clicks):
+            coincide(q.id, click)
+            inferred(q.id, click)
+        spl = sketch.add_spline(sp_pts, degree=3, closed=closed)
+        return BuiltShape([q.id for q in sp_pts], [spl.id], constraints, auto_hv, {})
+
     # Slot: cap centers c1, c2 and a side point setting the half width
     c1_pt, c2_pt, side = pts
     if draw_tools.dist(c1_pt, c2_pt) < MIN_SHAPE_SIZE_MM:
@@ -426,9 +549,68 @@ def build_shape(sketch: Sketch, kind: str, clicks: Sequence[ClickInfo]) -> Built
     )
 
 
+def remove_from_sketch(sketch: Sketch, entity_ids: Iterable[str] = (), constraint_ids: Iterable[str] = ()) -> None:
+    """Remove entities (with their constraints and now-unused points) and constraints, in place.
+
+    Points no entity uses any more are dropped with every constraint on them; so are entity-less helper
+    points (e.g. a fillet's virtual sharp) whose last constraint went away. The origin always stays."""
+    sk = sketch
+    ent_sel = {e for e in entity_ids if e in sk.entities}
+    con_sel = set(constraint_ids)
+    candidates: set[str] = set()
+    for eid in ent_sel:
+        candidates.update(sk.entity_point_ids(eid))
+        del sk.entities[eid]
+    used: set[str] = {ORIGIN_POINT_ID}
+    for eid in sk.entities:
+        used.update(sk.entity_point_ids(eid))
+    dead_pts = {pid for pid in candidates if pid not in used}
+    kept: list[SketchConstraint] = []
+    for c in sk.constraints:
+        p_refs, e_refs = constraint_references(c)
+        if c.id in con_sel or (p_refs & dead_pts) or (e_refs & ent_sel):
+            candidates.update(p_refs - used)
+            continue
+        kept.append(c)
+    referenced = set().union(*(constraint_references(c)[0] for c in kept)) if kept else set()
+    dead_pts |= {pid for pid in candidates if pid not in used and pid not in referenced}
+    for pid in dead_pts:
+        sk.points.pop(pid, None)
+    sk.constraints = [c for c in kept if not (constraint_references(c)[0] & dead_pts)]
+
+
 # ---------------------------------------------------------------------------
 # Geometry queries on a sketch
 # ---------------------------------------------------------------------------
+
+
+def segment_exit_direction(sketch: Sketch, entity_id: str, point_id: str) -> Point2 | None:
+    """Unit direction in which a path leaving ``entity_id`` at its end ``point_id`` continues smoothly
+    (lines: away from the other end; arcs: along the tangent, continuing the arc's travel). None when
+    ``point_id`` is not an end of the entity."""
+    ent = sketch.entities.get(entity_id)
+    pts = sketch.points
+    if isinstance(ent, SketchLine):
+        if point_id == ent.end_id:
+            a, b = pts[ent.start_id], pts[ent.end_id]
+        elif point_id == ent.start_id:
+            a, b = pts[ent.end_id], pts[ent.start_id]
+        else:
+            return None
+        d = math.hypot(b.x - a.x, b.y - a.y)
+        return ((b.x - a.x) / d, (b.y - a.y) / d) if d > 1e-12 else None
+    if isinstance(ent, SketchArc):
+        c = pts[ent.center_id]
+        if point_id not in (ent.start_id, ent.end_id):
+            return None
+        p = pts[point_id]
+        rx, ry = p.x - c.x, p.y - c.y
+        r = math.hypot(rx, ry)
+        if r <= 1e-12:
+            return None
+        tx, ty = (-ry / r, rx / r) if ent.ccw else (ry / r, -rx / r)  # travel direction at p
+        return (tx, ty) if point_id == ent.end_id else (-tx, -ty)
+    return None
 
 
 def _arc_geometry(sketch: Sketch, arc: SketchArc) -> tuple[Point2, float, float, float]:
@@ -868,7 +1050,7 @@ class SketchEditSession:
         named driving dimensions of the shape in the same undo step; the whole edit rolls back if they
         cannot be satisfied."""
         def mutate() -> dict:
-            built = build_shape(self.sketch, kind, clicks)
+            built = build_shape(self.sketch, kind, clicks, typed)
             for c in built.constraints:
                 self.sketch.add_constraint(c)
             dims = self._typed_dimensions(built, typed or {})
@@ -894,8 +1076,8 @@ class SketchEditSession:
             return _new_constraint_id(sk, "c_dim", set())
 
         for key, value in typed.items():
-            if key == "sides":
-                continue  # a shape parameter, not a dimension
+            if key in ("sides", "closed"):
+                continue  # shape parameters, not dimensions
             if key == "angle" and "line" in roles:
                 add(DirectionAngleConstraint(cid(), roles["line"], Angle.from_degrees(float(value)), name=self.next_dimension_name()))
                 continue
@@ -999,27 +1181,191 @@ class SketchEditSession:
         def mutate() -> dict:
             if not ent_sel and not any(c.id in con_sel for c in self.sketch.constraints):
                 raise ValueError("Nothing selected")
-            sk = self.sketch
-            removed_pts_candidates: set[str] = set()
-            for eid in ent_sel:
-                removed_pts_candidates.update(sk.entity_point_ids(eid))
-                del sk.entities[eid]
-            used: set[str] = {ORIGIN_POINT_ID}
-            for eid in sk.entities:
-                used.update(sk.entity_point_ids(eid))
-            dead_pts = {pid for pid in removed_pts_candidates if pid not in used}
-            for pid in dead_pts:
-                sk.points.pop(pid, None)
-            kept: list[SketchConstraint] = []
-            for c in sk.constraints:
-                p_refs, e_refs = constraint_references(c)
-                if c.id in con_sel or (p_refs & dead_pts) or (e_refs & ent_sel):
-                    continue
-                kept.append(c)
-            sk.constraints = kept
+            remove_from_sketch(self.sketch, ent_sel, con_sel)
             return {}
 
         return self._apply_edit("Delete", mutate, reject_redundant=False)
+
+    # -- modify operations (cad_core.sketch.modify) ------------------------------------
+
+    def _modify(self, label: str, fn, *args, **kwargs) -> EditOutcome:
+        from cad_core.sketch import modify  # modify builds on this module's helpers
+
+        dropped: list[str] = []
+
+        def mutate() -> dict:
+            info = getattr(modify, fn)(self.sketch, *args, **kwargs)
+            dropped.extend(info.get("dropped_measures", ()))
+            return info
+
+        out = self._apply_edit(label, mutate, reject_redundant=False)
+        if out.ok and dropped:
+            n = len(dropped)
+            return EditOutcome(
+                out.ok, f"{out.message} ({n} dimension{'s' if n > 1 else ''} on the changed geometry removed)",
+                out.entity_ids, out.constraint_ids, out.dropped_constraint_ids, out.solve, out.conflict_ids,
+            )
+        return out
+
+    def trim(self, entity_id: str, pick: Point2) -> EditOutcome:
+        return self._modify("Trim", "trim", entity_id, pick)
+
+    def extend(self, entity_id: str, pick: Point2) -> EditOutcome:
+        return self._modify("Extend", "extend", entity_id, pick)
+
+    def fillet(self, point_id: str, radius_mm: float) -> EditOutcome:
+        return self._modify("Fillet", "fillet", point_id, radius_mm, name=self.next_dimension_name())
+
+    def chamfer(self, point_id: str, distance_mm: float) -> EditOutcome:
+        return self._modify("Chamfer", "chamfer", point_id, distance_mm)
+
+    def offset(self, entity_ids: Iterable[str], distance_mm: float, side_pt: Point2) -> EditOutcome:
+        return self._modify("Offset", "offset", list(entity_ids), distance_mm, side_pt, name=self.next_dimension_name())
+
+    def mirror(self, entity_ids: Iterable[str], axis_line_id: str) -> EditOutcome:
+        return self._modify("Mirror", "mirror", list(entity_ids), axis_line_id)
+
+    def linear_pattern(self, entity_ids: Iterable[str], step: Point2, count: int) -> EditOutcome:
+        return self._modify("Linear Pattern", "linear_pattern", list(entity_ids), step, int(count))
+
+    def circular_pattern(
+        self, entity_ids: Iterable[str], center: Point2, count: int, total_angle_deg: float = 360.0
+    ) -> EditOutcome:
+        return self._modify("Circular Pattern", "circular_pattern", list(entity_ids), center, int(count), total_angle_deg)
+
+    def toggle_construction(self, entity_ids: Iterable[str]) -> EditOutcome:
+        return self._modify("Construction", "toggle_construction", list(entity_ids))
+
+    def chain_of(self, entity_id: str) -> list[str]:
+        """Lines / arcs connected end-to-end with ``entity_id`` (what Offset uses without a selection)."""
+        from cad_core.sketch import modify
+
+        return modify.chain_of(self.sketch, entity_id)
+
+    # -- manual constraints ----------------------------------------------------------
+
+    def add_constraint(self, kind: str, refs: Sequence[str]) -> EditOutcome:
+        """Apply a geometric constraint to selected points / entities (``CONSTRAINT_KINDS``).
+
+        coincident: 2 points | point + line / circle / arc (point on curve); horizontal / vertical: lines |
+        2 points; parallel / perpendicular: 2+ lines; tangent: line / circle / arc pairs; equal: 2+ lines or
+        2+ circles / arcs; concentric: 2+ circles / arcs / ellipses; midpoint: point + line; fix: points
+        and / or entities (all their points); symmetric: 2 points + line, or 2 lines / circles + line.
+        Redundant or conflicting constraints are rejected and named, like dimensions."""
+        k = kind.strip().lower()
+        if k not in CONSTRAINT_KINDS:
+            return EditOutcome(False, f"Unknown constraint {kind!r}")
+        label = k.title()
+
+        def mutate() -> dict:
+            cons = self._constraints_for(k, list(refs))
+            for c in cons:
+                self.sketch.add_constraint(c)
+            return {"constraint_ids": [c.id for c in cons]}
+
+        return self._apply_edit(label, mutate, reject_redundant=True)
+
+    def _constraints_for(self, kind: str, refs: list[str]) -> list[SketchConstraint]:
+        sk = self.sketch
+        taken: set[str] = set()
+        pts = [r for r in refs if r in sk.points]
+        ents = [r for r in refs if r in sk.entities]
+        if len(pts) + len(ents) != len(refs):
+            raise KeyError("Unknown selection")
+        lines = [e for e in ents if isinstance(sk.entities[e], SketchLine)]
+        curves = [e for e in ents if isinstance(sk.entities[e], (SketchCircle, SketchArc))]
+
+        def cid(prefix: str) -> str:
+            return _new_constraint_id(sk, prefix, taken)
+
+        def chain(cls, items: list[str], prefix: str) -> list[SketchConstraint]:
+            return [cls(cid(prefix), items[0], other) for other in items[1:]]
+
+        if kind == "coincident":
+            if len(pts) == 2 and not ents:
+                return [CoincidentConstraint(cid("c_co"), pts[0], pts[1])]
+            if len(pts) == 1 and len(ents) == 1:
+                if lines:
+                    return [PointOnLineConstraint(cid("c_pol"), pts[0], lines[0])]
+                if curves:
+                    return [PointOnCircleConstraint(cid("c_poc"), pts[0], curves[0])]
+            raise ValueError("Coincident needs two points, or a point and a line / circle / arc")
+        if kind in ("horizontal", "vertical"):
+            if lines and not pts and len(lines) == len(ents):
+                cls = HorizontalConstraint if kind == "horizontal" else VerticalConstraint
+                return [cls(cid("c_hv"), ln) for ln in lines]
+            if len(pts) == 2 and not ents:
+                cls2 = HorizontalPointsConstraint if kind == "horizontal" else VerticalPointsConstraint
+                return [cls2(cid("c_hv"), pts[0], pts[1])]
+            raise ValueError(f"{kind.title()} needs lines, or two points")
+        if kind in ("parallel", "perpendicular"):
+            if len(lines) >= 2 and len(lines) == len(refs):
+                if kind == "parallel":
+                    return chain(ParallelConstraint, lines, "c_par")
+                if len(lines) == 2:
+                    return [PerpendicularConstraint(cid("c_perp"), lines[0], lines[1])]
+            raise ValueError(f"{kind.title()} needs two lines" + (" or more" if kind == "parallel" else ""))
+        if kind == "tangent":
+            if len(ents) == 2 and not pts and (curves and len(lines) + len(curves) == 2):
+                return [TangentConstraint(cid("c_tan"), ents[0], ents[1])]
+            raise ValueError("Tangent needs a line and a circle / arc, or two circles / arcs")
+        if kind == "equal":
+            if not pts and len(ents) >= 2 and (len(lines) == len(ents) or len(curves) == len(ents)):
+                return chain(EqualConstraint, ents, "c_eq")
+            raise ValueError("Equal needs two or more lines, or two or more circles / arcs")
+        if kind == "concentric":
+            centered = [e for e in ents if hasattr(sk.entities[e], "center_id")]
+            if not pts and len(centered) >= 2 and len(centered) == len(ents):
+                return chain(ConcentricConstraint, centered, "c_conc")
+            raise ValueError("Concentric needs two or more circles / arcs / ellipses")
+        if kind == "midpoint":
+            if len(pts) == 1 and len(lines) == 1 and len(ents) == 1:
+                return [MidpointConstraint(cid("c_mid"), pts[0], lines[0])]
+            raise ValueError("Midpoint needs a point and a line")
+        if kind == "fix":
+            ids: list[str] = list(pts)
+            for e in ents:
+                ids.extend(sk.entity_point_ids(e))
+            ids = list(dict.fromkeys(ids))
+            if not ids:
+                raise ValueError("Fix needs points or geometry")
+            return [FixedPointConstraint(cid("c_fix"), pid, sk.points[pid].x, sk.points[pid].y) for pid in ids]
+        # symmetric
+        if len(pts) == 2 and len(lines) == 1 and len(ents) == 1:
+            return [SymmetricConstraint(cid("c_sym"), pts[0], pts[1], lines[0])]
+        if not pts and len(ents) == 3 and lines and ents[-1] in lines:
+            axis = ents[-1]
+            a, b = ents[0], ents[1]
+            ea, eb = sk.entities[a], sk.entities[b]
+            if isinstance(ea, SketchLine) and isinstance(eb, SketchLine):
+                # pair each end of a with the nearer end of b's mirror image
+                pa = [ea.start_id, ea.end_id]
+                pb = [eb.start_id, eb.end_id]
+                ax_ln = sk.entities[axis]
+                a0, a1 = sk.points[ax_ln.start_id], sk.points[ax_ln.end_id]
+                dx, dy = a1.x - a0.x, a1.y - a0.y
+                l2 = dx * dx + dy * dy or 1.0
+
+                def refl(pid: str) -> Point2:
+                    q = sk.points[pid]
+                    t = ((q.x - a0.x) * dx + (q.y - a0.y) * dy) / l2
+                    return (2 * (a0.x + t * dx) - q.x, 2 * (a0.y + t * dy) - q.y)
+
+                def d(p1: str, p2: str) -> float:
+                    r = refl(p1)
+                    return math.hypot(r[0] - sk.points[p2].x, r[1] - sk.points[p2].y)
+
+                straight = d(pa[0], pb[0]) + d(pa[1], pb[1])
+                crossed = d(pa[0], pb[1]) + d(pa[1], pb[0])
+                if crossed < straight:
+                    pb.reverse()
+                return [SymmetricConstraint(cid("c_sym"), pa[i], pb[i], axis) for i in range(2)]
+            if isinstance(ea, (SketchCircle, SketchArc)) and isinstance(eb, (SketchCircle, SketchArc)):
+                return [
+                    SymmetricConstraint(cid("c_sym"), ea.center_id, eb.center_id, axis),
+                    EqualConstraint(cid("c_eq"), a, b),
+                ]
+        raise ValueError("Symmetric needs two points (or two lines / two circles) and then the axis line")
 
     # -- finish ---------------------------------------------------------------------
 

@@ -50,6 +50,10 @@ HUD_FIELDS: dict[tuple[str, int], tuple[HudField, ...]] = {
     ("polygon", 1): (_D, _N),
     ("ellipse", 1): (HudField("major", "R1", LENGTH),),
     ("ellipse", 2): (HudField("minor", "R2", LENGTH),),
+    # Modify tools: the operation's value, shown and typed before picking (step 0)
+    ("fillet", 0): (_R,),
+    ("chamfer", 0): (HudField("distance", "D", LENGTH),),
+    ("offset", 0): (HudField("distance", "D", LENGTH),),
 }
 
 _NUM_RE = re.compile(r"^\s*(-?)\s*(?:(\d+(?:\.\d*)?|\.\d+)\s*(?:[ -]\s*(\d+)\s*/\s*(\d+))?|(\d+)\s*/\s*(\d+))\s*$")

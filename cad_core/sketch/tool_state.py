@@ -6,7 +6,14 @@ resolves snapping and returns *actions* for the window to apply to the ``SketchE
 
 * ``DrawAction(kind, clicks, typed)`` when a draw shape is complete (``typed``: HUD values -> dimensions),
 * ``DimensionAction(request)`` when the Dimension tool has picked its target(s),
-* ``SelectAction(entity_id | None, additive)`` for the Select tool.
+* ``SelectAction(entity_id | None, additive)`` for the Select tool,
+* ``ModifyAction(kind, target, pos, value)`` for the modify tools: trim / extend / offset / mirror pick an
+  entity, fillet / chamfer pick a corner point; ``value`` is the radius / distance (HUD, remembered).
+
+Multi-click tools: Polyline chains segments -- after the window applied a segment it calls
+``on_applied`` and the next segment starts at its end; A toggles tangent-arc mode (``toggle_arc``); Enter or
+Esc ends the chain. Spline adds a through point per click; Enter (``finish``) or clicking its first point
+(closed) completes it.
 
 Snapping per click role (``draw_tools.DRAW_TOOL_STEPS``), in priority order:
 
@@ -36,16 +43,19 @@ from collections import deque
 from dataclasses import dataclass, field
 
 from cad_core.sketch import draw_tools, hud as hud_mod
-from cad_core.sketch.editor import ClickInfo, DimensionRequest, SketchEditSession
+from cad_core.sketch.editor import ClickInfo, DimensionRequest, EditOutcome, SketchEditSession, segment_exit_direction
 from cad_core.sketch.entities import SketchArc, SketchCircle, SketchLine
-from cad_core.sketch.inference import Anchor, Inference, SnapIndex, infer
+from cad_core.sketch.inference import Anchor, Inference, InferredConstraint, SnapIndex, infer
 
 SELECT = "select"
 DIMENSION = "dimension"
-SKETCH_TOOLS: tuple[str, ...] = (SELECT, *draw_tools.DRAW_TOOLS, DIMENSION)
+MODIFY_TOOLS: tuple[str, ...] = ("trim", "extend", "fillet", "chamfer", "offset", "mirror")
+SKETCH_TOOLS: tuple[str, ...] = (SELECT, *draw_tools.SKETCH_DRAW_TOOLS, *MODIFY_TOOLS, DIMENSION)
 
 # Draw steps whose click ends a straight segment from the previous click (direction hints apply)
-_SEGMENT_STEPS: frozenset[tuple[str, int]] = frozenset({("line", 1)})
+_SEGMENT_STEPS: frozenset[tuple[str, int]] = frozenset({("line", 1), ("polyline", 1)})
+# Modify tools that pick a corner point (the others pick an entity)
+_POINT_PICK_TOOLS = frozenset({"fillet", "chamfer"})
 
 Point2 = tuple[float, float]
 
@@ -68,7 +78,15 @@ class SelectAction:
     additive: bool = False
 
 
-SketchAction = DrawAction | DimensionAction | SelectAction
+@dataclass(frozen=True, slots=True)
+class ModifyAction:
+    kind: str  # one of MODIFY_TOOLS
+    target: str  # entity id (trim / extend / offset / mirror axis) or corner point id (fillet / chamfer)
+    pos: Point2  # the pick position (trim piece, extend end, offset side)
+    value: float | None = None  # fillet radius / chamfer or offset distance, mm
+
+
+SketchAction = DrawAction | DimensionAction | SelectAction | ModifyAction
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +144,11 @@ class SketchToolState:
         self._index_key: tuple[int, int] | None = None
         self._index: SnapIndex | None = None
         self.last_inference: Inference | None = None  # of the last resolve() of a "point" click
+        self.arc_mode = False  # polyline: next segment is a tangent arc
+        self.chain_ref: str | None = None  # polyline: entity the next segment continues from
+        self.polygon_sides = 6
+        # Modify tool values (mm); a typed HUD value replaces them for later picks
+        self.values: dict[str, float] = {"fillet": 2.0, "chamfer": 1.0, "offset": 2.0}
 
     # -- tool switching ---------------------------------------------------------
 
@@ -138,6 +161,7 @@ class SketchToolState:
 
     def clear_pending(self) -> None:
         self.pending.clear()
+        self.chain_ref = None
         self.pending_dim_point = None
         self.pending_dim_line = None
         self.typed = {}
@@ -170,8 +194,30 @@ class SketchToolState:
                 "Dimension: click a line (length), circle (diameter), arc (radius), a point then a point / line "
                 "(distance), or Shift+click a line then another line (angle)."
             )
+        modify_prompts = {
+            "trim": "Trim: click the piece of a line / arc / circle to remove (Esc = Select).",
+            "extend": "Extend: click near the end of a line / arc to extend it to the next curve.",
+            "fillet": "Fillet: click a corner where two lines meet (type R for the radius).",
+            "chamfer": "Chamfer: click a corner where two lines meet (type D for the distance).",
+            "offset": "Offset: click the selection or a chain on the side to offset to (type D for the distance).",
+            "mirror": "Mirror: click the line to mirror the selection about.",
+        }
+        if self.tool in modify_prompts:
+            return modify_prompts[self.tool]
+        if self.tool == "polyline" and self.pending:
+            mode = "tangent arc" if self._kind() == "tangent_arc" else "line"
+            return (
+                f"Polyline ({mode}): click the next point; A toggles line / tangent arc, Enter or Esc ends the chain."
+                + (" Type a value (Tab = next field)." if self.hud.visible else "")
+            )
+        if self.tool == "spline":
+            return "Spline: click through points; Enter finishes, clicking the first point closes it (Esc cancels)."
         names = {
             ("line", 0): "start point", ("line", 1): "end point (Shift = H/V)",
+            ("polyline", 0): "start point",
+            ("center_rectangle", 0): "center", ("center_rectangle", 1): "corner",
+            ("polygon", 0): "center", ("polygon", 1): f"first vertex ({self.polygon_sides} sides; type N to change)",
+            ("ellipse", 0): "center", ("ellipse", 1): "end of the first axis", ("ellipse", 2): "a point setting the other axis",
             ("rectangle", 0): "first corner", ("rectangle", 1): "opposite corner",
             ("circle", 0): "center", ("circle", 1): "rim point",
             ("arc", 0): "start point", ("arc", 1): "end point (Shift = H/V)", ("arc", 2): "a point on the arc",
@@ -179,7 +225,8 @@ class SketchToolState:
         }
         step = len(self.pending)
         tail = " Type a value (Tab = next field, Enter = place)." if self.hud.visible else ""
-        return f"{self.tool.title()}: click the {names.get((self.tool, step), 'next point')} (Ctrl = no snap, Esc cancels).{tail}"
+        title = self.tool.replace("_", " ").title()
+        return f"{title}: click the {names.get((self.tool, step), 'next point')} (Ctrl = no snap, Esc cancels).{tail}"
 
     # -- snapping -----------------------------------------------------------------
 
@@ -193,10 +240,36 @@ class SketchToolState:
             self._index_key = key
         return self._index
 
+    def _kind(self) -> str:
+        """The shape the next click builds: the tool, or "tangent_arc" for a polyline in arc mode."""
+        if self.tool == "polyline" and self.arc_mode and self.chain_ref is not None and self.pending:
+            return "tangent_arc"
+        return self.tool
+
+    def _role(self, step: int) -> str:
+        roles = draw_tools.SKETCH_TOOL_STEPS.get(self._kind(), ())
+        return roles[step] if step < len(roles) else "point"
+
     def _step_fields(self) -> tuple[hud_mod.HudField, ...]:
         if self.tool in (SELECT, DIMENSION):
             return ()
-        return hud_mod.hud_fields(self.tool, len(self.pending))
+        if self.tool in MODIFY_TOOLS:
+            return hud_mod.hud_fields(self.tool, 0)
+        return hud_mod.hud_fields(self._kind(), len(self.pending))
+
+    def toggle_arc(self) -> bool:
+        """Polyline: switch the next segment between line and tangent arc (A). Returns the new arc mode."""
+        self.arc_mode = not self.arc_mode
+        self.hud.configure(self._step_fields())
+        return self.arc_mode
+
+    def _tangent_dir(self, session: SketchEditSession) -> Point2 | None:
+        if self._kind() != "tangent_arc" or self.chain_ref is None or not self.pending:
+            return None
+        pid = self.pending[0].snap_point_id
+        if pid is None or self.chain_ref not in session.sketch.entities:
+            return None
+        return segment_exit_direction(session.sketch, self.chain_ref, pid)
 
     def _typed_values(self) -> dict[str, float]:
         return self.hud.locked(self.mm_per_display_unit)
@@ -206,8 +279,8 @@ class SketchToolState:
     ) -> tuple[ClickInfo, str]:
         """Resolve the next draw click of the active tool. Returns (click, snap kind)."""
         step = len(self.pending)
-        roles = draw_tools.DRAW_TOOL_STEPS.get(self.tool, ())
-        role = roles[step] if step < len(roles) else "point"
+        kind = self._kind()
+        role = self._role(step)
         rx, ry = float(raw[0]), float(raw[1])
         self.last_inference = None
 
@@ -215,7 +288,7 @@ class SketchToolState:
         self.hud.configure(self._step_fields())
         typed = self._typed_values()
         if typed and self.pending:
-            pos = hud_mod.apply_typed(self.tool, step, [c.pos for c in self.pending], (rx, ry), typed)
+            pos = hud_mod.apply_typed(kind, step, [c.pos for c in self.pending], (rx, ry), typed)
             return ClickInfo(pos), "typed"
 
         if ctrl:
@@ -230,8 +303,8 @@ class SketchToolState:
                 (rx, ry),
                 tol_mm,
                 anchor=anchor,
-                allow_direction=(self.tool, step) in _SEGMENT_STEPS,
-                allow_hv=draw_tools.step_allows_hv(self.tool, step),
+                allow_direction=(kind, step) in _SEGMENT_STEPS,
+                allow_hv=draw_tools.step_allows_hv(kind, step),
                 shift=shift,
                 recent_lines=tuple(self._recent_lines),
                 grid_step=self.grid_step_mm,
@@ -239,6 +312,16 @@ class SketchToolState:
             )
             self.last_inference = inf
             return ClickInfo(inf.pos, snap_point_id=inf.point_id, hv=inf.hv, inferred=inf.constraints), _compat_kind(inf)
+
+        if role == "minor" and len(self.pending) >= 2:
+            # ellipse: only the distance from the first axis matters; snap it to the grid
+            minor = draw_tools.ellipse_minor_point(self.pending[0].pos, self.pending[1].pos, (rx, ry))
+            cx, cy = self.pending[0].pos
+            b = math.hypot(minor[0] - cx, minor[1] - cy)
+            if b <= 1e-12 or not self.grid_snap:
+                return ClickInfo(minor), ""
+            k = max(self._grid(b), self.grid_step_mm) / b
+            return ClickInfo((cx + (minor[0] - cx) * k, cy + (minor[1] - cy) * k)), "grid"
 
         if role in ("radius", "width") and self.pending:
             if role == "radius":
@@ -266,33 +349,76 @@ class SketchToolState:
     # -- HUD (typed values) -------------------------------------------------------
 
     def hud_type(self, text: str) -> bool:
-        """Type into the active HUD field (only while a shape is in progress). True when consumed."""
-        if not self.pending:
+        """Type into the active HUD field (while a shape is in progress, or a modify tool's value). True when consumed."""
+        if not self._hud_live():
             return False
         self.hud.configure(self._step_fields())
         return self.hud.type_text(text)
 
+    def _hud_live(self) -> bool:
+        return bool(self.pending) or self.tool in MODIFY_TOOLS
+
     def hud_backspace(self) -> bool:
-        return bool(self.pending) and self.hud.backspace()
+        return self._hud_live() and self.hud.backspace()
 
     def hud_tab(self, backwards: bool = False) -> bool:
-        if not self.pending or not self.hud.visible:
+        if not self._hud_live() or not self.hud.visible:
             return False
         self.hud.tab(backwards)
         return True
 
     def hud_enter(self, session: SketchEditSession) -> SketchAction | None:
-        """Enter: place the click at the last cursor position (with the typed values applied)."""
+        """Enter: place the click at the last cursor position (with the typed values applied). With nothing
+        typed it finishes a spline / ends a polyline chain."""
+        if self.tool in MODIFY_TOOLS:
+            v = self._typed_values()
+            if v:  # keep the typed value for the next picks
+                self.values[self.tool] = next(iter(v.values()))
+                self.hud.clear()
+            return None
         if not self.pending or self.last_raw is None:
             return None
+        if not self.hud.typing and self.tool in draw_tools.MULTI_CLICK_TOOLS and (self.tool == "spline" or self.chain_ref):
+            return self.finish(session)
         return self.click(session, self.last_raw, tol_mm=self.last_tol_mm, shift=self.last_shift)
+
+    def finish(self, session: SketchEditSession) -> SketchAction | None:
+        """Complete a multi-click tool: a spline with its points so far; ends a polyline chain."""
+        if self.tool == "spline" and len(self.pending) >= 2:
+            action = DrawAction("spline", tuple(self.pending))
+            self.clear_pending()
+            return action
+        if self.tool == "polyline":
+            self.clear_pending()
+        return None
+
+    def on_applied(self, session: SketchEditSession, action: SketchAction, outcome: EditOutcome) -> None:
+        """The window applied ``action``: a polyline continues from the end of the segment it drew."""
+        if self.tool != "polyline" or not isinstance(action, DrawAction):
+            return
+        if not outcome.ok or not outcome.entity_ids:
+            self.pending = [action.clicks[0]]  # retry this segment from the same start
+            return
+        eid = outcome.entity_ids[0]
+        ent = session.sketch.entities.get(eid)
+        if ent is None or not hasattr(ent, "end_id"):
+            return
+        end = session.sketch.points[ent.end_id]
+        self.pending = [ClickInfo((end.x, end.y), snap_point_id=ent.end_id)]
+        self.chain_ref = eid
+        self.typed = {}
+        self.hud.configure(self._step_fields())
+        self.hud.clear()
 
     def hud_view(self, session: SketchEditSession, pos: Point2) -> HudView | None:
         fields = self._step_fields()
-        if not fields or not self.pending:
+        if not fields or not self._hud_live():
             return None
         self.hud.configure(fields)
-        live = hud_mod.measure(self.tool, len(self.pending), [c.pos for c in self.pending], pos)
+        if self.tool in MODIFY_TOOLS:
+            live = {f.key: self.values[self.tool] for f in fields}
+        else:
+            live = hud_mod.measure(self._kind(), len(self.pending), [c.pos for c in self.pending], pos)
         texts, locked = [], []
         for f in fields:
             typed = self.hud.texts.get(f.key, "")
@@ -324,25 +450,70 @@ class SketchToolState:
         if self.tool == DIMENSION:
             return self._dimension_click(session, raw, tol_mm, shift)
 
+        if self.tool in MODIFY_TOOLS:
+            return self._modify_click(session, raw, tol_mm)
+
+        # Spline: clicking its first point again closes it
+        if self.tool == "spline" and len(self.pending) >= 3 and not ctrl:
+            first = self.pending[0].pos
+            if math.hypot(raw[0] - first[0], raw[1] - first[1]) <= tol_mm:
+                action = DrawAction("spline", tuple(self.pending), (("closed", 1.0),))
+                self.clear_pending()
+                return action
+
         self.last_raw = (float(raw[0]), float(raw[1]))
         self.last_tol_mm = float(tol_mm)
         self.last_shift = bool(shift)
         # Values typed for this step are locked into the shape (they become dimensions)
+        kind = self._kind()
         self.hud.configure(self._step_fields())
         step_typed = self._typed_values() if self.pending else {}
         click, _ = self.resolve(session, raw, tol_mm=tol_mm, shift=shift, ctrl=ctrl)
         self.pending.append(click)
         self.typed.update(step_typed)
-        self.hud.configure(self._step_fields())
-        self.hud.clear()
-        if len(self.pending) < draw_tools.draw_points_required(self.tool):
+        if self.tool == "spline":
+            self.hud.configure(())
             return None
+        if len(self.pending) < draw_tools.draw_points_required(kind):
+            self.hud.configure(self._step_fields())
+            self.hud.clear()
+            return None
+        clicks = list(self.pending)
+        if kind == "tangent_arc" and self.chain_ref is not None:
+            start = clicks[0]
+            clicks[0] = ClickInfo(
+                start.pos, snap_point_id=start.snap_point_id, hv=start.hv,
+                inferred=(InferredConstraint("tangent", self.chain_ref, "segment"),),
+            )
+        typed = dict(self.typed)
+        if kind == "polygon":
+            if "sides" in typed:
+                self.polygon_sides = int(typed["sides"])
+            typed["sides"] = float(self.polygon_sides)
         # typed values keep the HUD field order (so a line's length is named before its angle)
-        action = DrawAction(self.tool, tuple(self.pending), tuple(self.typed.items()))
-        self.pending.clear()
+        action = DrawAction(kind, tuple(clicks), tuple(typed.items()))
+        self.pending.clear()  # a polyline continues in on_applied
         self.typed = {}
         self.hud.configure(())
+        self.hud.clear()
         return action
+
+    def _modify_click(self, session: SketchEditSession, raw: Point2, tol_mm: float) -> SketchAction | None:
+        typed = self._typed_values()
+        if typed:
+            self.values[self.tool] = next(iter(typed.values()))
+            self.hud.clear()
+        pos = (float(raw[0]), float(raw[1]))
+        value = self.values.get(self.tool)
+        if self.tool in _POINT_PICK_TOOLS:
+            hit = session.nearest_point(raw, tol_mm)
+            return ModifyAction(self.tool, hit[0], pos, value) if hit is not None else None
+        eid = session.nearest_entity(raw, tol_mm)
+        if eid is None:
+            return None
+        if self.tool == "mirror" and not isinstance(session.sketch.entities.get(eid), SketchLine):
+            return None
+        return ModifyAction(self.tool, eid, pos, value)
 
     def _dimension_click(self, session: SketchEditSession, raw: Point2, tol_mm: float, shift: bool) -> SketchAction | None:
         sk = session.sketch
@@ -396,6 +567,12 @@ class SketchToolState:
             if hit is not None:
                 return PreviewState(snap_marker=hit[1], snap_kind="point")
             return PreviewState(hover_entity_id=session.nearest_entity(raw, tol_mm))
+        if self.tool in MODIFY_TOOLS:
+            hud = self.hud_view(session, (float(raw[0]), float(raw[1])))
+            if self.tool in _POINT_PICK_TOOLS:
+                hit = session.nearest_point(raw, tol_mm)
+                return PreviewState(snap_marker=hit[1] if hit else None, snap_kind="point" if hit else "", hud=hud)
+            return PreviewState(hover_entity_id=session.nearest_entity(raw, tol_mm), hud=hud)
         near = session.nearest_entity(raw, tol_mm)
         if near is not None and isinstance(session.sketch.entities.get(near), SketchLine):
             if near in self._recent_lines:
@@ -407,7 +584,9 @@ class SketchToolState:
         glyph, guides = (inf.glyph, list(inf.guides)) if inf is not None else ("", [])
         marker = click.pos if kind not in ("grid", "", "typed") else None
         return PreviewState(
-            polylines=draw_tools.preview_polylines(self.tool, pts),
+            polylines=draw_tools.preview_polylines(
+                self._kind(), pts, sides=self.polygon_sides, tangent=self._tangent_dir(session)
+            ),
             snap_marker=marker,
             snap_kind=kind,
             glyph=glyph,

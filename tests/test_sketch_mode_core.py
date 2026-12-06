@@ -484,8 +484,9 @@ def test_tool_state_snapping_priority_and_actions():
     assert act.request.kind == "distance" and act.request.refs[1] == ctr
     assert "Dimension" in t.prompt()
 
+    # "spline" was the unknown-tool example until Phase 3A.5 made it a real tool
     with pytest.raises(ValueError):
-        t.set_tool("spline")
+        t.set_tool("bezier_lasso")
 
 
 def test_grid_snap_toggle_and_disabled_grid():

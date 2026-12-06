@@ -48,6 +48,7 @@ from cad_core.sketch.tool_state import (
     SKETCH_TOOLS,
     DimensionAction,
     DrawAction,
+    ModifyAction,
     PreviewState,
     SelectAction,
     SketchToolState,
@@ -294,7 +295,10 @@ class CadMainWindow(QMainWindow):
         self.sketch_tool_actions: dict[str, QAction] = {}
         tool_labels = {
             "select": "Select", "line": "Line", "rectangle": "Rectangle", "circle": "Circle",
-            "arc": "3-Pt Arc", "slot": "Slot", "dimension": "Dimension",
+            "arc": "3-Pt Arc", "slot": "Slot", "dimension": "Dimension", "polyline": "Polyline",
+            "center_rectangle": "Center Rect", "polygon": "Polygon", "ellipse": "Ellipse", "spline": "Spline",
+            "trim": "Trim", "extend": "Extend", "fillet": "Fillet", "chamfer": "Chamfer", "offset": "Offset",
+            "mirror": "Mirror",
         }
         for tool in SKETCH_TOOLS:
             act = QAction(tool_labels.get(tool, tool.title()), self)
@@ -1025,11 +1029,38 @@ class CadMainWindow(QMainWindow):
             self._refresh_sketch_view()
             return
         if isinstance(action, DrawAction):
-            outcome = session.add_shape(action.kind, list(action.clicks))
+            outcome = session.add_shape(action.kind, list(action.clicks), dict(action.typed))
+            self.sketch_tools.on_applied(session, action, outcome)  # a polyline continues from its end
             self._after_sketch_edit(outcome)
             return
         if isinstance(action, DimensionAction):
             self.add_sketch_dimension(action.request)
+            return
+        if isinstance(action, ModifyAction):
+            self._after_sketch_edit(self._apply_modify(action))
+
+    def _apply_modify(self, action: ModifyAction) -> EditOutcome:
+        """Run a modify tool's pick on the session (selection-based for offset / mirror)."""
+        assert self.sketch_session is not None
+        session = self.sketch_session
+        value = float(action.value) if action.value is not None else 0.0
+        if action.kind == "trim":
+            return session.trim(action.target, action.pos)
+        if action.kind == "extend":
+            return session.extend(action.target, action.pos)
+        if action.kind == "fillet":
+            return session.fillet(action.target, value)
+        if action.kind == "chamfer":
+            return session.chamfer(action.target, value)
+        if action.kind == "offset":
+            # the selection when the pick is on it, else the clicked entity's chain
+            ids = sorted(self.sketch_selection) if action.target in self.sketch_selection else session.chain_of(action.target)
+            return session.offset(ids, value, action.pos)
+        # mirror: the clicked line is the axis
+        targets = [e for e in sorted(self.sketch_selection) if e != action.target]
+        if not targets:
+            return EditOutcome(False, "Mirror: select the geometry to mirror first, then click the axis line.")
+        return session.mirror(targets, action.target)
 
     def add_sketch_dimension(self, request: DimensionRequest) -> EditOutcome | None:
         """Dimension tool result: ask for the value (display units), then add it with solve/rollback."""

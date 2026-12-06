@@ -27,19 +27,41 @@ DRAW_TOOL_STEPS: dict[str, tuple[str, ...]] = {
 }
 DRAW_TOOLS: tuple[str, ...] = tuple(DRAW_TOOL_STEPS)
 
+# Interactive sketch mode (``cad_core.sketch.tool_state``) offers more shapes than the paper-sketch editor.
+# Extra click roles: "minor" - ellipse minor-axis point: only its distance from the major axis matters.
+# "polyline" chains segments (each click ends one; "tangent_arc" is a polyline segment in arc mode) and
+# "spline" takes any number of through points (finished with Enter / by clicking its first point).
+SKETCH_TOOL_STEPS: dict[str, tuple[str, ...]] = {
+    **DRAW_TOOL_STEPS,
+    "polyline": ("point", "point"),
+    "tangent_arc": ("point", "point"),
+    "center_rectangle": ("point", "point"),
+    "polygon": ("point", "point"),
+    "ellipse": ("point", "point", "minor"),
+    "spline": ("point", "point"),  # at least two; more clicks keep adding points
+}
+SKETCH_DRAW_TOOLS: tuple[str, ...] = (
+    "line", "polyline", "rectangle", "center_rectangle", "circle", "arc", "slot", "polygon", "ellipse", "spline",
+)
+MULTI_CLICK_TOOLS: frozenset[str] = frozenset({"polyline", "spline"})
+
 # Shift = H/V applies to the second defining point of a line, an arc chord, or a slot axis.
 # (A rectangle is axis-aligned by construction; H/V on its opposite corner would make it degenerate.)
-HV_STEPS: frozenset[tuple[str, int]] = frozenset({("line", 1), ("arc", 1), ("slot", 1)})
+HV_STEPS: frozenset[tuple[str, int]] = frozenset({("line", 1), ("arc", 1), ("slot", 1), ("polyline", 1)})
 
 
 def draw_points_required(kind: str) -> int:
-    """Number of canvas clicks that complete a shape of the given draw tool."""
-    return len(DRAW_TOOL_STEPS[kind.lower()])
+    """Number of canvas clicks that complete a shape of the given draw tool (the minimum for a spline)."""
+    k = kind.lower()
+    return len(DRAW_TOOL_STEPS[k] if k in DRAW_TOOL_STEPS else SKETCH_TOOL_STEPS[k])
 
 
 def step_snaps_to_endpoints(kind: str, step: int) -> bool:
     """True when click number ``step`` (0-based) of ``kind`` snaps to existing endpoints."""
-    roles = DRAW_TOOL_STEPS[kind.lower()]
+    k = kind.lower()
+    roles = DRAW_TOOL_STEPS[k] if k in DRAW_TOOL_STEPS else SKETCH_TOOL_STEPS[k]
+    if k == "spline" and step >= len(roles):
+        return True
     return 0 <= step < len(roles) and roles[step] == "point"
 
 
@@ -167,17 +189,126 @@ def slot_corner_points(
 # ---------------------------------------------------------------------------
 
 
-def preview_polylines(kind: str, points: Sequence[Sequence[float]]) -> list[list[Point2]]:
+def regular_polygon_points(center: Sequence[float], vertex: Sequence[float], sides: int) -> list[Point2]:
+    """Vertices of a regular polygon around ``center`` with one vertex at ``vertex`` (counter-clockwise)."""
+    cx, cy = float(center[0]), float(center[1])
+    r = dist(center, vertex)
+    a0 = math.atan2(float(vertex[1]) - cy, float(vertex[0]) - cx)
+    n = max(3, int(sides))
+    return [(cx + r * math.cos(a0 + 2.0 * math.pi * k / n), cy + r * math.sin(a0 + 2.0 * math.pi * k / n)) for k in range(n)]
+
+
+def center_rectangle_corners(center: Sequence[float], corner: Sequence[float]) -> list[Point2]:
+    """Corners (bottom-left, bottom-right, top-right, top-left) of a rectangle centered on ``center``."""
+    cx, cy = float(center[0]), float(center[1])
+    w, h = abs(float(corner[0]) - cx), abs(float(corner[1]) - cy)
+    return [(cx - w, cy - h), (cx + w, cy - h), (cx + w, cy + h), (cx - w, cy + h)]
+
+
+def ellipse_minor_point(center: Sequence[float], major: Sequence[float], side: Sequence[float]) -> Point2:
+    """The minor-axis end: perpendicular to center->major, at the side point's distance from the major axis."""
+    cx, cy = float(center[0]), float(center[1])
+    ux, uy = float(major[0]) - cx, float(major[1]) - cy
+    a = math.hypot(ux, uy)
+    if a <= 1e-12:
+        return (cx, cy)
+    ux, uy = ux / a, uy / a
+    nx, ny = -uy, ux
+    signed = (float(side[0]) - cx) * nx + (float(side[1]) - cy) * ny
+    return (cx + signed * nx, cy + signed * ny)
+
+
+def sample_ellipse(center: Sequence[float], major: Sequence[float], minor: Sequence[float], steps: int = 72) -> list[Point2]:
+    cx, cy = float(center[0]), float(center[1])
+    ax, ay = float(major[0]) - cx, float(major[1]) - cy
+    bx, by = float(minor[0]) - cx, float(minor[1]) - cy
+    return [
+        (cx + ax * math.cos(2 * math.pi * i / steps) + bx * math.sin(2 * math.pi * i / steps),
+         cy + ay * math.cos(2 * math.pi * i / steps) + by * math.sin(2 * math.pi * i / steps))
+        for i in range(steps + 1)
+    ]
+
+
+def tangent_arc_center(start: Sequence[float], tangent: Sequence[float], end: Sequence[float]) -> tuple[Point2, bool] | None:
+    """(center, ccw) of the arc leaving ``start`` along unit ``tangent`` and ending at ``end``; None if straight."""
+    sx, sy = float(start[0]), float(start[1])
+    tx, ty = float(tangent[0]), float(tangent[1])
+    nx, ny = -ty, tx  # left normal
+    vx, vy = float(end[0]) - sx, float(end[1]) - sy
+    den = 2.0 * (vx * nx + vy * ny)
+    if abs(den) <= 1e-9 * max(1.0, math.hypot(vx, vy)):
+        return None
+    s = (vx * vx + vy * vy) / den
+    return (sx + s * nx, sy + s * ny), s > 0
+
+
+def sample_spline_through(points: Sequence[Sequence[float]], closed: bool = False, per_span: int = 12) -> list[Point2]:
+    """Uniform Catmull-Rom preview through ``points`` (the wire builder interpolates with OCCT)."""
+    pts = [(float(p[0]), float(p[1])) for p in points]
+    if len(pts) < 3:
+        return pts + ([pts[0]] if closed and pts else [])
+    if closed:
+        ext = [pts[-1], *pts, pts[0], pts[1]]
+        spans = len(pts)
+    else:
+        ext = [pts[0], *pts, pts[-1]]
+        spans = len(pts) - 1
+    out: list[Point2] = []
+    for i in range(spans):
+        p0, p1, p2, p3 = ext[i], ext[i + 1], ext[i + 2], ext[i + 3]
+        for k in range(per_span):
+            t = k / per_span
+            t2, t3 = t * t, t * t * t
+            out.append(tuple(  # type: ignore[arg-type]
+                0.5 * (2 * p1[j] + (-p0[j] + p2[j]) * t + (2 * p0[j] - 5 * p1[j] + 4 * p2[j] - p3[j]) * t2
+                       + (-p0[j] + 3 * p1[j] - 3 * p2[j] + p3[j]) * t3)
+                for j in (0, 1)
+            ))
+    out.append(pts[0] if closed else pts[-1])
+    return out
+
+
+def preview_polylines(
+    kind: str, points: Sequence[Sequence[float]], *, sides: int = 6, tangent: Sequence[float] | None = None
+) -> list[list[Point2]]:
     """Live rubber-band preview polylines for committed clicks plus the current cursor point.
 
     Returns an empty list while fewer than 2 points are known or when the partial shape is degenerate.
+    ``sides``: polygon side count; ``tangent``: unit start direction of a tangent arc.
     """
     tool = kind.strip().lower()
-    pts: list[Point2] = [(float(p[0]), float(p[1])) for p in points][: draw_points_required(tool)]
+    pts: list[Point2] = [(float(p[0]), float(p[1])) for p in points]
+    if tool != "spline":
+        pts = pts[: draw_points_required(tool)]
     if len(pts) < 2:
         return []
-    if tool == "line":
+    if tool in ("line", "polyline"):
         return [[pts[0], pts[1]]]
+    if tool == "tangent_arc":
+        res = tangent_arc_center(pts[0], tangent, pts[1]) if tangent is not None else None
+        if res is None:
+            return [[pts[0], pts[1]]]
+        center, ccw = res
+        return [sample_arc_directed(center, pts[0], pts[1], ccw)]
+    if tool == "center_rectangle":
+        if dist(pts[0], pts[1]) <= 1e-9:
+            return []
+        corners = center_rectangle_corners(pts[0], pts[1])
+        return [[*corners, corners[0]]]
+    if tool == "polygon":
+        if dist(pts[0], pts[1]) <= 1e-9:
+            return []
+        verts = regular_polygon_points(pts[0], pts[1], sides)
+        return [[*verts, verts[0]]]
+    if tool == "ellipse":
+        if dist(pts[0], pts[1]) <= 1e-9:
+            return []
+        if len(pts) == 2:
+            return [[(2 * pts[0][0] - pts[1][0], 2 * pts[0][1] - pts[1][1]), pts[1]]]
+        minor = ellipse_minor_point(pts[0], pts[1], pts[2])
+        return [sample_ellipse(pts[0], pts[1], minor)]
+    if tool == "spline":
+        return [sample_spline_through(pts)]
     if tool == "rectangle":
         (ax, ay), (bx, by) = pts[0], pts[1]
         return [[(ax, ay), (bx, ay), (bx, by), (ax, by), (ax, ay)]]

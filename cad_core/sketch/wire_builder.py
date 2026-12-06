@@ -18,9 +18,9 @@ from OCP.ShapeFix import ShapeFix_Face
 from OCP.TColgp import TColgp_Array1OfPnt
 from OCP.TopAbs import TopAbs_REVERSED
 from OCP.TopoDS import TopoDS, TopoDS_Edge, TopoDS_Face, TopoDS_Wire
-from OCP.gp import gp_Circ, gp_Pln, gp_Pnt
+from OCP.gp import gp_Ax2, gp_Circ, gp_Dir, gp_Elips, gp_Pln, gp_Pnt, gp_Vec
 
-from cad_core.sketch.entities import SketchArc, SketchCircle, SketchLine, SketchSpline
+from cad_core.sketch.entities import SketchArc, SketchCircle, SketchEllipse, SketchLine, SketchSpline
 from cad_core.sketch.solver import Sketch, SolveStatus
 
 if TYPE_CHECKING:
@@ -152,6 +152,31 @@ def _build_edge_segments(sketch: Sketch, plane: SketchPlane) -> list[_2DEdgeSegm
                     sample_2d=pts_2d,
                 )
             )
+
+        elif isinstance(ent, SketchEllipse):
+            pc = sketch.points[ent.center_id]
+            pm = sketch.points[ent.major_id]
+            pn = sketch.points[ent.minor_id]
+            a = _dist2d((pc.x, pc.y), (pm.x, pm.y))
+            b = _dist2d((pc.x, pc.y), (pn.x, pn.y))
+            if a <= 1e-5 or b <= 1e-5:
+                continue
+            # OpenCascade needs major >= minor: swap the axes when the "minor" one is longer
+            ax_pt = pm if a >= b else pn
+            big, small = max(a, b), min(a, b)
+            p3c = plane.to_3d(pc.x, pc.y)
+            xdir = gp_Dir(gp_Vec(p3c, plane.to_3d(ax_pt.x, ax_pt.y)))
+            normal = plane.to_gp_ax2_at(pc.x, pc.y).Direction()
+            elips = gp_Elips(gp_Ax2(p3c, normal, xdir), big, small)
+            edge = BRepBuilderAPI_MakeEdge(elips).Edge()
+            ux, uy = pm.x - pc.x, pm.y - pc.y
+            vx, vy = pn.x - pc.x, pn.y - pc.y
+            pts = [
+                (pc.x + ux * math.cos(2.0 * math.pi * i / 48) + vx * math.sin(2.0 * math.pi * i / 48),
+                 pc.y + uy * math.cos(2.0 * math.pi * i / 48) + vy * math.sin(2.0 * math.pi * i / 48))
+                for i in range(48)
+            ]
+            segments.append(_2DEdgeSegment(edge_3d=edge, start_2d=pts[0], end_2d=pts[0], sample_2d=pts, closed_single=True))
 
         elif isinstance(ent, SketchSpline):
             ctrl_pts = [sketch.points[pid] for pid in ent.control_point_ids]
