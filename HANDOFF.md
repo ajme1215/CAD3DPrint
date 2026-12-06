@@ -7,8 +7,8 @@ state, the code map, known issues and the roadmap.
 
 ## 0. Cold-start checklist
 1. Read `GEMINI.md` (hard rules) and this file.
-2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`286 passed`**.
-3. **Next task:** improve the paper-sketch dimension-label OCR (§6 "NEXT"); **then** Phase 3B — solids. Propose a
+2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`313 passed`**.
+3. **Next task:** the owner hand-tests the new label reading (§6 "NEXT"); **then** Phase 3B — solids. Propose a
    design to the owner before building, and **never commit or push without the owner's approval.**
 
 ## 1. Current Status
@@ -17,7 +17,7 @@ state, the code map, known issues and the roadmap.
   Phase 3A (interactive 2D sketching in the main window), **Phase 3A.5 (pro sketching UX)** and the **3A.5 hand-test
   fix round (owner feedback items 1–12, groups A–D)** — hand-tested and **approved by the owner on 2026-12-06,
   pushed to `origin/main`**.
-- **Tests:** **`286 passed`** (226 after 3A.5; the fix round added `test_handtest_fixes` 21, `test_sketch_commands`
+- **Tests:** **`313 passed`** (286 after the fix round; the label-reading work added `test_label_reading` 27. 226 after 3A.5; the fix round added `test_handtest_fixes` 21, `test_sketch_commands`
   27, `test_ui_discoverability` 9, `test_import_drive_mode` 7, plus the ingest scoop-shim test). Usually ~15–21 s;
   during the fix round every full run took **4–5 min** (the slow process-launch state, §5 item 4).
 - **Git history:** `dc863d0` initial, `3ff9b63` Phase 1, `b0aea56` / `590cc26` Phase 2 checkpoints, `621799d` Phase 2
@@ -88,8 +88,9 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
   - `tessellation.py` (B-Rep → mesh), `sample_parts.py` (built-in mounting bracket).
 - **`print_export/`** — `validation.py` (watertight / manifold / volume checks), `exporters.py` (`.3mf`, `.stl`, `.step`).
 - **`sketch_ingest/`** — Phase 2 paper-sketch pipeline: `contracts.py` (dataclasses), `preprocess.py`, `vectorizer.py`,
-  `ocr_dimensions.py`, `pipeline.py` (`SketchIngestPipeline`, `SketchToCadBinder`), `editing.py` (review-dialog editing
-  helpers, `EditHistory`).
+  `label_ocr.py` (label blobs, crop variants, glyph-shape digit check, batched Tesseract), `ocr_dimensions.py`
+  (parsing, read consolidation, placement binding `bind_labels`, `sanity_check_callouts`), `pipeline.py`
+  (`SketchIngestPipeline`, `SketchToCadBinder`), `editing.py` (review-dialog editing helpers, `EditHistory`).
 - **`ui_desktop/`** — Qt 6 GUI:
   - `app.py` (entry point), `main_window.py` (`CadMainWindow`: menus / toolbars, sketch-mode state machine
     `idle` / `pick_face` / `editing`, document undo / redo), `viewport.py` (VTK viewport, picking, sketch input hooks,
@@ -250,10 +251,23 @@ Start: `.\.venv\Scripts\python.exe -m ui_desktop.app`.
    - **Owner follow-ups:** (a) ask GitHub Support to purge cached views of the old commits `64cdc25` / `3c34dfa` / `40981d2`; (b) clones/forks made before the purge still hold the GPS photos, so treat that location as exposed; (c) local backups `C:\Projects\CAD3DPrint-backup.git` and `C:\Projects\CAD3DPrint-pre-purge.bundle` still contain the originals: keep private, delete when no longer needed.
 4. **Test runtime — cause found:** usually ~15–21 s, but some runs take 2–3.5 min with no code change. Every heavy test slows down together; profiling `test_real_hand_sketch_benchmark` (6 s → 174 s) showed 163 s in `_winapi.CreateProcess`: in the slow state **any** process launch on this machine takes ~1 s (even `python -c pass` takes 2 s), most likely antivirus / Defender real-time scanning, and it comes and goes. The pipeline launches Tesseract ~80 times per photo.
    - **Done:** `find_tesseract_executable` now resolves the scoop shim to the real exe (the shim cost a second launch per call), with a test.
-   - **Owner options:** Defender exclusions for `scoop\apps\tesseract` and `.venv`; later, batch OCR crops into fewer Tesseract calls (separate task).
+   - **Done:** OCR crops are batched: one Tesseract launch per `--psm` config (4, in parallel) instead of ~80 per photo; a photo's OCR now takes ~0.3–1.5 s (was 30–90 s in the slow state).
+   - **Owner option:** Defender exclusions for `scoop\apps\tesseract` and `.venv`.
    - Side note: `pytest -q` hides the "N passed" line (`addopts = -q` + `-q` = `-qq`); use `-v` or no flag.
 5. **Known issue — holes very close to the border (sketch import):** holes are searched inside the outline eroded by 11 px (`inner_zone` in `_separate_structural_and_text`, `preprocess.py`). A hole whose edge is within ~5 px of the border's inner edge gets clipped open and can be lost or merged into the wall. Not fixed; needs a different inner-zone strategy (e.g. wall-aware masking instead of a uniform erosion).
-6. **Known issue — OCR on IMG_5992:** Tesseract misreads its handwriting (e.g. `7`, and `GS 5 50 O Q` → 5.0), flagged `needs_review`; enter dimensions manually.
+6. **Label reading (OCR) — improved, still limited by Tesseract on handwriting.** Golden tests
+   (`tests/test_label_reading.py`) score each written label as correct / flagged (red "Check value") / wrong / missed:
+   - IMG_5992: 80 → bottom edge (horizontal), 50 → right edge (vertical): **2/2 correct** (before: 0/2, both wrong).
+   - IMG_5991: 80 → bottom ✓, 20 depth note read and left unbound ✓, 2 of 4 hole labels read 10 ✓; the other two
+     read 40 and are **flagged** with 10 suggested (holes of one size must share a diameter); **"50 mm" is missed**
+     (its "5" is scribbled over). Nothing wrong drives geometry unflagged (before: `30` and `1` both bound to the
+     bottom edge).
+   - IMG_5988: its outline has pen gaps and is **not vectorized** (no geometry → nothing to bind). 50 is read; "80" is
+     read as **60** (its open-topped 8 has one loop, so the two-loop check cannot fix it): with a hand-measured outline
+     the two disagree, so **both are flagged**. "20MM" and "10mm DIA" are missed.
+   - Tesseract's confidence is not reliable on handwriting (the wrong "60" scores 0.93), so the sanity check, not the
+     confidence, decides what is flagged. Remaining ideas: a vectorizer fix for IMG_5988's outline gaps; reading the
+     scribbled "5".
 7. **Line endings:** `.gitattributes` pins `*.py` / `*.md` to LF; keep new files LF.
 8. **Known issue (revisit in 3B) — face sketches keep a fixed plane copy:** "Sketch on Face" stores a copy of the face's plane (origin / normal / X axis) in the `SketchFeature`; there is **no link back to the face**. If upstream features change (e.g. the base plate gets thicker), the sketch stays where it was and does not follow the face. Needs persistent face references (topological naming) or re-deriving the plane from a referenced feature + face selector at rebuild.
 9. **Sketch-mode limitations left after 3A.5:** while editing an existing sketch the full current model is shown (not rolled back to before the sketch); the plane grid is hard to see through a solid whose face lies exactly on the sketch plane (the sketch itself is always visible via the overlay layer). Patterns are plain copies (count / spacing not editable afterwards — linked patterns are in 3B). Trim / extend work on lines, arcs and circles only (not ellipses / splines); the circular-pattern center is the sketch origin when chosen through the dialog. Glyphs are laid out in mm, so they re-space on the next edit after a zoom, not during it. The interaction is covered by offscreen tests and a real-VTK smoke run, but has not been tried by hand on a high-DPI screen.
@@ -263,15 +277,15 @@ Start: `.\.venv\Scripts\python.exe -m ui_desktop.app`.
 
 ## 6. Roadmap
 - **Phase 1, Phase 2, Phase 3A, Phase 3A.5 + hand-test fix round — Done** (hand-tested, approved, pushed).
-- **NEXT — improve paper-sketch label OCR** (`sketch_ingest/ocr_dimensions.py`: `_prepare_ocr_crops`,
-  `_ocr_single_crop`, `parse_dimension_text`, `TesseractDimensionExtractor`). Today hand-printed labels are often
-  misread or missed (§5 item 6: IMG_5992 `7`, `GS 5 50 O Q` → 5.0) and the owner types them in by hand. Ideas, all
-  deterministic (Tesseract + OpenCV only, **no ML packages**): better crop preprocessing (deskew, stroke
-  thickening, adaptive threshold, padding / upscaling), digit-only whitelists / `--psm` choices per crop, voting
-  across crop variants, stricter plausibility checks against the bound line / circle size, and batching crops into
-  fewer Tesseract launches (also fixes the slow-run cost, §5 item 4). Measure first: build a small labelled set of
-  label crops from `IMG_5991` / `IMG_5992` / `tests/fixtures` and report read accuracy before and after; keep
-  `needs_review` for anything uncertain.
+- **Done (local commit, not pushed) — paper-sketch label reading** (`sketch_ingest/label_ocr.py`,
+  `ocr_dimensions.py`; Tesseract + OpenCV only). Per-label blobs with sketch lines removed, several orientations
+  and preprocess variants per blob, whitelisted `--psm 7/8/6` reads batched into one Tesseract launch per config;
+  parser splits number / unit / DIA / Ø / R and fixes letter→digit confusions only inside the number; an OpenCV
+  glyph check (two stacked loops = 8, thin bar = 1); placement drives binding; a sanity check marks reads that do
+  not fit the drawn proportions (or that disagree with similar holes) as red **"Check value"** with a suggestion
+  ("Use Suggested Value" in the review dialog; `SketchToCadBinder` ignores such reads). Results: §5 item 6.
+- **NEXT — owner hand-test of the label reading** (import IMG_5991 / IMG_5992: red rows, Use Suggested Value, unbound
+  depth note with an empty target), then push on approval.
 - **THEN — Phase 3B — solids:** interactive 3D feature authoring from sketches / picked faces and edges: **Extrude Boss / Cut**, **Hole**, **Fillet**, **Chamfer**, **Boolean Combine / Cut**, **Mirror / Pattern** (Extrude from a finished sketch is the natural first step: sketches already rebuild into faces). Fix §5 item 8 (face sketches following their face). Also from 3A.5: **linked sketch patterns** (editable count /
   spacing) and rolling the model back while editing an older sketch (§5 item 9).
 - **Phase 3C — print tools:** 3D-printing–oriented tooling on top of `print_export/` (scope to be agreed with the owner).

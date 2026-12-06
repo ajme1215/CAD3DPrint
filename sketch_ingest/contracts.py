@@ -114,6 +114,11 @@ class DimensionCallout:
     multiplicity: int = 1
     needs_review: bool = False
     center_mm: tuple[float, float] | None = None
+    # Sanity check against the drawing (``sanity_check_callouts``): the read does not fit the drawn proportions.
+    check_value: bool = False
+    suggested_value: float | None = None  # closest other read of the same label, if any
+    candidates: tuple[float, ...] = ()  # distinct values the label was read as, best first
+    note: str = ""  # human-readable reason (shown as a tooltip in the review dialog)
 
 
 @dataclass(frozen=True, slots=True)

@@ -97,6 +97,11 @@ _DRAW_PROMPTS: dict[str, tuple[str, ...]] = {
 }
 
 
+# Status-cell data roles (UserRole = needs_review, UserRole + 1 = confidence)
+_ROLE_CHECK = Qt.ItemDataRole.UserRole + 2  # read does not fit the drawing
+_ROLE_SUGGESTED = Qt.ItemDataRole.UserRole + 3  # closest other read (float | None)
+_ROLE_NOTE = Qt.ItemDataRole.UserRole + 4  # why the row is flagged
+
 class _WorkerThread(QThread):
     """Background worker QThread keeping OpenCV, Tesseract, and B-Rep rebuilds off the UI thread."""
 
@@ -843,11 +848,18 @@ class SketchImportDialog(QDialog):
         self._btn_assign_dim.clicked.connect(self._assign_dimension_to_selected)
         btn_del_dim = QPushButton("- Remove Selected", dim_box)
         btn_del_dim.clicked.connect(self._remove_selected_dimension)
+        self._btn_use_suggested = QPushButton("Use Suggested Value", dim_box)
+        self._btn_use_suggested.setEnabled(False)
+        self._btn_use_suggested.setToolTip(
+            "A red \"Check value\" row was read but does not fit the drawn proportions: apply the closest other read"
+        )
+        self._btn_use_suggested.clicked.connect(self.use_suggested_value)
         tbl_btns.addWidget(btn_add_dim)
         tbl_btns.addWidget(self._btn_select_holes)
         tbl_btns.addWidget(self._spin_sel_dim)
         tbl_btns.addWidget(self._btn_assign_dim)
         tbl_btns.addWidget(btn_del_dim)
+        tbl_btns.addWidget(self._btn_use_suggested)
         tbl_btns.addStretch(1)
         dim_vbox.addLayout(tbl_btns)
 
@@ -1015,6 +1027,9 @@ class SketchImportDialog(QDialog):
                     target_id=cmb_target.currentText() if cmb_target is not None else "",
                     needs_review=needs_review,
                     confidence=float(conf_data) if conf_data is not None else 1.0,
+                    check_value=bool(it_status.data(_ROLE_CHECK)) if it_status is not None else False,
+                    suggested_value=it_status.data(_ROLE_SUGGESTED) if it_status is not None else None,
+                    note=str(it_status.data(_ROLE_NOTE) or "") if it_status is not None else "",
                 )
             )
         return rows
@@ -1034,6 +1049,9 @@ class SketchImportDialog(QDialog):
                         target_id=r.target_id,
                         needs_review=r.needs_review,
                         confidence=r.confidence,
+                        check_value=r.check_value,
+                        suggested_value=r.suggested_value,
+                        note=r.note,
                     )
             finally:
                 self._suppress_table_signals = False
@@ -1298,24 +1316,48 @@ class SketchImportDialog(QDialog):
                         value=c.value,
                         unit=c.unit.value,
                         kind=b.kind if b else "line_length",
-                        target_id=b.target_primitive_id if b else (prim_ids[0] if prim_ids else ""),
+                        # a label the reader could not place stays unbound: the user picks its target
+                        target_id=b.target_primitive_id if b and b.target_primitive_id in prim_ids else "",
                         needs_review=c.needs_review,
                         confidence=c.confidence,
+                        check_value=c.check_value,
+                        suggested_value=c.suggested_value,
+                        note=c.note,
                     )
             finally:
                 self._suppress_table_signals = False
 
     @staticmethod
-    def _style_status_item(it_status: QTableWidgetItem, *, needs_review: bool, confidence: float) -> None:
+    def _style_status_item(
+        it_status: QTableWidgetItem,
+        *,
+        needs_review: bool,
+        confidence: float,
+        check_value: bool = False,
+        suggested_value: float | None = None,
+        note: str = "",
+    ) -> None:
         it_status.setText(f"Review ({confidence * 100:.0f}%)" if needs_review else f"OK ({confidence * 100:.0f}%)")
         it_status.setData(Qt.ItemDataRole.UserRole, bool(needs_review))
         it_status.setData(Qt.ItemDataRole.UserRole + 1, float(confidence))
-        if needs_review:
+        it_status.setData(_ROLE_CHECK, bool(check_value))
+        it_status.setData(_ROLE_SUGGESTED, float(suggested_value) if suggested_value is not None else None)
+        it_status.setData(_ROLE_NOTE, note or "")
+        tip = note or ""
+        if check_value:
+            # the read does not fit the drawing: red, with the closest other read as a suggestion
+            it_status.setText(f"Check value (try {suggested_value:g})" if suggested_value is not None else "Check value")
+            it_status.setBackground(QColor("#7F1D1D"))
+            it_status.setForeground(QColor("#FF8A80"))
+            if suggested_value is not None:
+                tip += " Use Suggested Value applies it."
+        elif needs_review:
             it_status.setBackground(QColor("#664400"))
             it_status.setForeground(QColor("#FFD54F"))
         else:
             it_status.setBackground(QColor(0, 0, 0, 0))
             it_status.setForeground(QColor("#81C784"))
+        it_status.setToolTip(tip.strip())
 
     def _append_table_row(
         self,
@@ -1328,6 +1370,9 @@ class SketchImportDialog(QDialog):
         target_id: str,
         needs_review: bool,
         confidence: float,
+        check_value: bool = False,
+        suggested_value: float | None = None,
+        note: str = "",
     ) -> None:
         with self._history_suspended():
             row = self._dim_table.rowCount()
@@ -1356,6 +1401,7 @@ class SketchImportDialog(QDialog):
 
             cmb_target = QComboBox(self._dim_table)
             prim_ids = self._available_primitive_ids()
+            cmb_target.addItem("")  # unbound (the label's edge / hole was not found)
             if prim_ids:
                 cmb_target.addItems(prim_ids)
             if target_id and target_id in prim_ids:
@@ -1364,7 +1410,14 @@ class SketchImportDialog(QDialog):
 
             it_status = QTableWidgetItem()
             it_status.setFlags(it_status.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            self._style_status_item(it_status, needs_review=needs_review, confidence=confidence)
+            self._style_status_item(
+                it_status,
+                needs_review=needs_review,
+                confidence=confidence,
+                check_value=check_value,
+                suggested_value=suggested_value,
+                note=note,
+            )
             self._dim_table.setItem(row, 6, it_status)
 
             # User edits of unit / kind / target each record one undo step
@@ -1382,6 +1435,12 @@ class SketchImportDialog(QDialog):
             return
         # A typed Value cell is the dimension (Enter commits it); keep the Assign / Update box in step
         val = self.parse_value_text(item.text())
+        it_status = self._dim_table.item(item.row(), 6)
+        if it_status is not None and it_status.data(_ROLE_CHECK) and val is not None and val > 0:
+            # the user typed (or applied) a value: it no longer stands as the doubtful read
+            conf = it_status.data(Qt.ItemDataRole.UserRole + 1)
+            self._style_status_item(it_status, needs_review=False, confidence=float(conf) if conf is not None else 1.0)
+            self._update_suggest_button()
         if val is not None and val > 0 and item.row() == self._dim_table.currentRow():
             self._spin_sel_dim.blockSignals(True)
             self._spin_sel_dim.setValue(val)
@@ -1433,6 +1492,26 @@ class SketchImportDialog(QDialog):
         if row >= 0:
             self._dim_table.removeRow(row)
             self._commit_history("Remove Dimension")
+
+    def _suggested_value_of_row(self, row: int) -> float | None:
+        it_status = self._dim_table.item(row, 6) if row >= 0 else None
+        if it_status is None or not it_status.data(_ROLE_CHECK):
+            return None
+        sug = it_status.data(_ROLE_SUGGESTED)
+        return float(sug) if sug is not None else None
+
+    def _update_suggest_button(self) -> None:
+        self._btn_use_suggested.setEnabled(self._suggested_value_of_row(self._dim_table.currentRow()) is not None)
+
+    def use_suggested_value(self, row: int | None = None) -> bool:
+        """Apply the suggested value of a red "Check value" row (the current row by default); False if it has none."""
+        row = self._dim_table.currentRow() if row is None else row
+        sug = self._suggested_value_of_row(row)
+        if sug is None:
+            return False
+        self._dim_table.item(row, 2).setText(f"{sug:.3f}")  # the value edit clears the flag (one undo step)
+        self._update_suggest_button()
+        return True
 
     def _describe_primitive(self, prim_id: str) -> tuple[str, str, float]:
         """Return (label_text, default_kind, measured_value_in_active_unit) for a primitive ID."""
@@ -1659,6 +1738,7 @@ class SketchImportDialog(QDialog):
                     cur = replacement
                 cmb_target.blockSignals(True)
                 cmb_target.clear()
+                cmb_target.addItem("")
                 if prim_ids:
                     cmb_target.addItems(prim_ids)
                     if cur in prim_ids:
@@ -1704,6 +1784,7 @@ class SketchImportDialog(QDialog):
         if self._suppress_table_signals:
             return
         row = self._dim_table.currentRow()
+        self._update_suggest_button()
         if row < 0:
             return
         cmb_target: QComboBox = self._dim_table.cellWidget(row, 5)  # type: ignore[assignment]
@@ -1935,13 +2016,13 @@ class SketchImportDialog(QDialog):
             bx, by, bw, bh = c.bbox_px
             if bw <= 0 or bh <= 0:
                 continue
-            col = QColor("#FFB300") if c.needs_review else QColor("#00E676")
+            col = QColor("#FF5252") if c.check_value else QColor("#FFB300") if c.needs_review else QColor("#00E676")
             rect_item = QGraphicsRectItem(bx, by, bw, bh)
             rect_item.setPen(QPen(col, 1.8, Qt.PenStyle.DashLine))
             rect_item.setZValue(3)
             self._scene.addItem(rect_item)
 
-            lbl = QGraphicsSimpleTextItem(f"{c.value:g} {c.unit.value}")
+            lbl = QGraphicsSimpleTextItem(f"{c.value:g} {c.unit.value}" + ("  Check value" if c.check_value else ""))
             lbl.setBrush(col)
             lbl.setPos(bx, max(0, by - 18))
             lbl.setZValue(4)

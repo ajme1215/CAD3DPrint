@@ -327,6 +327,9 @@ class DimensionRow:
     target_id: str
     needs_review: bool = False
     confidence: float = 1.0
+    check_value: bool = False  # the read does not fit the drawing (red "Check value")
+    suggested_value: float | None = None
+    note: str = ""
 
 
 @dataclass(frozen=True, slots=True)

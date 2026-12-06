@@ -281,7 +281,8 @@ class SketchToCadBinder:
             c = callout_by_id.get(b.callout_id)
             if c is None:
                 continue
-            if c.needs_review and c.confidence < result.config.min_ocr_confidence:
+            # a doubtful read, or one that does not fit the drawing ("Check value"), must not drive geometry
+            if c.check_value or (c.needs_review and c.confidence < result.config.min_ocr_confidence):
                 continue
             target_mm = Length.from_value(c.value, c.unit).mm
             if target_mm <= 1e-6:
@@ -540,7 +541,7 @@ class SketchToCadBinder:
             callout = callout_by_id.get(binding.callout_id)
             if callout is None:
                 continue
-            if callout.needs_review and callout.confidence < result.config.min_ocr_confidence:
+            if callout.check_value or (callout.needs_review and callout.confidence < result.config.min_ocr_confidence):
                 continue
             target_id = entity_map.get(binding.target_primitive_id)
             if target_id is None:

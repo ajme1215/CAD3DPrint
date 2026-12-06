@@ -14,7 +14,7 @@
   - **Desktop GUI (Qt 6):** `PySide6` (`PySide6>=6.8,<6.13`; note: use `PySide6`, not `PyQt6`)
   - **Numericals & Geometry:** `numpy`, `scipy`
   - **Image Processing:** `opencv-python` (`cv2`)
-  - **OCR:** `pytesseract` + local Tesseract OCR binary (Windows auto-discovery in `sketch_ingest/ocr_dimensions.py`; locally installed at `C:\Users\Aaron\scoop\shims\tesseract.exe` with `eng.traineddata` under `C:\Users\Aaron\scoop\persist\tesseract\tessdata`)
+  - **OCR:** local Tesseract OCR binary, run directly as a batched subprocess by `sketch_ingest/label_ocr.py` (`pytesseract` is still listed in `pyproject.toml` but no longer imported); Windows auto-discovery in `sketch_ingest/ocr_dimensions.py`; locally installed at `C:\Users\Aaron\scoop\shims\tesseract.exe` with `eng.traineddata` under `C:\Users\Aaron\scoop\persist\tesseract\tessdata`)
 - **Canonical Units:** Internal geometry is strictly millimeters (`mm`) with lossless `mm` ↔ `in` (`25.4`) conversion handled via `cad_core.units`.
 
 ## 3. Repository Architecture
@@ -33,7 +33,8 @@
   - `contracts.py`: typed dataclasses (`RawSketchImage`, `VectorLine`, `VectorCircle`, `VectorArc`, `VectorSpline`, `DimensionCallout`, `DimensionBinding`, `VectorizationConfig`, `IngestResult`)
   - `preprocess.py`: page-quad perspective deskew, illumination normalization, blue/ruled notebook line suppression, pen-gap bridging (disc closing, escalating to H/V line closings for end-to-end stroke gaps; outline floor `MIN_OUTER_CAVITY_FRAC`), structural vs. text/dimension-bar separation, multi-stroke hole coalescing
   - `vectorizer.py`: jitter-smoothed corner/curvature splitting, line/circle/arc/spline fitting (`fit_circle_kasa`, `fit_circle_taubin`), orthogonal & collinear cleanup, leader-tick pruning, `HoughCircles` fallback, and interactive shape conversion (`convert_selected_primitives`)
-  - `ocr_dimensions.py`: multi-PSM Tesseract OCR (`--psm 7` / `--psm 6`), dimension unit/fraction/hand-print parsing, spatial binding & outlier-filtered calibration
+  - `label_ocr.py`: GUI-free label reading: text ink = binary ink minus geometry and long straight strokes (any angle; line-cut glyphs healed), label blobs (writing-line split), orientation candidates (level / baseline / principal axis, 90° for vertical text), crop variants (mask / Otsu / adaptive, upscaled to ~56 px glyphs), glyph-shape digit check (two stacked loops = 8, thin loop-less glyph = 1), and `TesseractBatchRunner` (all crops in one Tesseract launch per `--psm` config, configs in parallel)
+  - `ocr_dimensions.py`: dimension parsing (`split_label_text` / `parse_dimension_text`: number vs. unit / DIA / Ø / R, letter→digit fixes only inside the number, merged digit gaps), read consolidation per label, placement-driven binding (`bind_labels`: beside a vertical edge = vertical distance, under / over a horizontal edge = horizontal distance, DIA near a circle = diameter, inherited by similar unlabeled holes), `sanity_check_callouts` (reads vs. drawn proportions and vs. similar holes → `check_value` + `suggested_value`), outlier-filtered calibration
   - `editing.py`: GUI-free review-dialog editing helpers: px↔mm mapping (`PxMmMapper`), draw-tool shape builders (line / rectangle / circle / 3-point arc / slot), `delete_primitives`, per-hole `convert_selection_grouped`, and the deep-copy snapshot `EditHistory` (undo/redo, 100 steps; `UndoHistory[EditSnapshot]`). Snapping / preview / H/V helpers are re-exported from `cad_core/sketch/draw_tools.py`.
   - `pipeline.py`: `SketchIngestPipeline`, `SketchToCadBinder` (proportional X/Y pre-scaling, `(0,0)` origin normalization, interior hole clearance guard, named parameters, divergence fallback), `ingest_to_part_document`
 - **`ui_desktop/`** — Qt 6 desktop GUI:

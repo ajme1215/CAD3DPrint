@@ -18,10 +18,13 @@ from sketch_ingest.ocr_dimensions import (
     ParsedDimension,
     TesseractDimensionExtractor,
     bind_callouts_to_primitives,
+    bind_labels,
     calibrate_scale_from_bindings,
     find_tesseract_executable,
     get_tesseract_status,
     parse_dimension_text,
+    sanity_check_callouts,
+    split_label_text,
 )
 from sketch_ingest.pipeline import (
     DimensionOcrExtractor,
@@ -80,6 +83,7 @@ __all__ = [
     "VectorizationConfig",
     "add_drawn_shape",
     "bind_callouts_to_primitives",
+    "bind_labels",
     "calibrate_scale_from_bindings",
     "capture_snapshot",
     "convert_selected_primitives",
@@ -91,6 +95,8 @@ __all__ = [
     "ingest_to_part_document",
     "load_sketch_image",
     "parse_dimension_text",
+    "sanity_check_callouts",
+    "split_label_text",
     "plan_conversion_groups",
     "restore_snapshot",
 ]
