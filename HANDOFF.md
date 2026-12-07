@@ -10,10 +10,10 @@ state, the code map, known issues and the roadmap.
 2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`8182 passed`** (~7.7k of them are the generated click matrix).
    The generated sets (`test_sketch_click_matrix`, `test_sketch_random_actions`) carry the `slow` marker:
    `-m "not slow"` gives a quick check while iterating (495 tests, 7687 deselected), but the full `pytest -v` is what must pass before a commit.
-3. **Current state:** Phase 3B run 1 (Extrude, Revolve, face sketches following their face) is merged on local
-   `main`, **not pushed, awaiting the owner's hand test** (§4 "Phase 3B run 1" has the checklist). **Next task after
-   approval:** Phase 3B run 2 — hole wizard + fillet / chamfer on picked edges (§6 "NEXT"). Propose a design to the
-   owner before building, and **never commit or push without the owner's approval.**
+3. **Current state:** Phase 3B run 1 (Extrude, Revolve, face sketches following their face) is **hand-tested and
+   approved by the owner on 2026-12-07, pushed to `origin/main`** (`17d8e9c`). **Next task:** Phase 3B run 2 — hole
+   wizard + fillet / chamfer on picked edges (§6 "NEXT"), run as "team mode". Propose a design to the owner before
+   building, and **never commit or push without the owner's approval.**
 
 ## 1. Current Status
 - **Workspace:** `C:\Projects\CAD3DPrint` · **Remote:** `https://github.com/ajme1215/CAD3DPrint.git` (public) · branch `main`.
@@ -22,9 +22,10 @@ state, the code map, known issues and the roadmap.
   fix round (owner feedback items 1–12, groups A–D)** — hand-tested and **approved by the owner on 2026-12-06,
   pushed to `origin/main`**; then the **paper-sketch label reading** (`12986a9`, §5 item 6) — hand-tested and
   approved by the owner on 2026-12-06, pushed.
-- **Phase 3B run 1 (team mode, not pushed):** step 0 `ec55b5b` (interface skeleton + pre-3B fixtures), slices S1
-  solid ops (`380e407`, `83ab483`), S2 face references + rebuild (`522e7cb`, `d81b73b`, `d1a0804`), S3 feature
-  editing UI (`3fafff5`, `2edb190`), merge `e291c80`, then the integration tests + docs commit.
+- **Phase 3B run 1 (team mode) — hand-tested and approved by the owner on 2026-12-07, pushed:** step 0 `ec55b5b`
+  (interface skeleton + pre-3B fixtures), slices S1 solid ops (`380e407`, `83ab483`), S2 face references + rebuild
+  (`522e7cb`, `d81b73b`, `d1a0804`), S3 feature editing UI (`3fafff5`, `2edb190`), merge `e291c80`, then the
+  integration tests + docs commit `17d8e9c`.
 - **Tests:** **`8182 passed`** after Phase 3B run 1 (`test_solid_ops`, `test_face_refs`, `test_rebuild_3b`,
   `test_feature_edit`, `test_ui_solids`, `test_solids_integration`). **`8039 passed`** after the **hardening pass** (313 before it: + `test_sketch_click_matrix` ~7.7k generated cases, `test_sketch_random_actions`, `test_dimension_pick_pairs`, `test_crash_guard`, `test_review_fixes`). (286 after the fix round; the label-reading work added `test_label_reading` 27. 226 after 3A.5; the fix round added `test_handtest_fixes` 21, `test_sketch_commands`
   27, `test_ui_discoverability` 9, `test_import_drive_mode` 7, plus the ingest scoop-shim test). Usually ~15–21 s;
@@ -269,7 +270,7 @@ Goal: the sketcher never ends up broken or red from normal clicking. Commits `44
   ellipse equations; drive-mode origin includes arc bulges; Tesseract batch has one deadline and never orphans
   a process. The `Sketch` / `CAD Toolbar` toolbars got object names (Qt `saveState()` warning).
 
-### Phase 3B run 1 — Extrude, Revolve, face-linked sketches (team mode; merged locally, not pushed)
+### Phase 3B run 1 — Extrude, Revolve, face-linked sketches (team mode; hand-tested, approved 2026-12-07, pushed)
 Built as three parallel slices on a shared interface skeleton (`ec55b5b`), each peer-reviewed, plus a combined-diff
 review (a second Claude reviewer: the `gemini` CLI now reports "This client is no longer supported"), then merged.
 - **Extrude** (Solid → Extrude... or **E**, on the sketch selected in Feature History, else the latest sketch no
@@ -363,9 +364,8 @@ Start: `.\.venv\Scripts\python.exe -m ui_desktop.app`. "Status bar" = the line a
     looks like File → Load Sample: Mounting Bracket.
 21. Toolbar **Validate Mesh**: "PRINT READY". File → Export STL (mm)...: open it in Bambu Studio.
 
-**Not verified by hand yet:** everything above (offscreen tests, a real-window smoke run and one real-window
-screenshot of the Extrude panel only). Arrow drag, Enter / focus and face picking on a real high-DPI screen are the
-likeliest rough edges.
+**Hand-tested and approved by the owner on 2026-12-07.** Before that it was covered by offscreen tests, a real-window
+smoke run and one real-window screenshot of the Extrude panel only.
 
 ### Hand-test checklist (fix round; for the owner)
 Start: `.\.venv\Scripts\python.exe -m ui_desktop.app`.
@@ -453,7 +453,7 @@ Start: `.\.venv\Scripts\python.exe -m ui_desktop.app`.
   glyph check (two stacked loops = 8, thin bar = 1); placement drives binding; a sanity check marks reads that do
   not fit the drawn proportions (or that disagree with similar holes) as red **"Check value"** with a suggestion
   ("Use Suggested Value" in the review dialog; `SketchToCadBinder` ignores such reads). Results: §5 item 6.
-- **Phase 3B run 1 — Done (merged locally, awaiting the owner's hand test, not pushed):** items 1 (Extrude) and 2
+- **Phase 3B run 1 — Done (hand-tested, approved 2026-12-07, pushed):** items 1 (Extrude) and 2
   (Revolve) plus §5 item 8 (face sketches follow their face). See §4.
 - **NEXT — Phase 3B run 2** (team mode, CLAUDE.md): items 3 (**hole wizard** on a face: simple / counterbore /
   countersink, M3–M8 clearance and tap sizes, heat-set insert presets) and 4 (**fillet and chamfer on picked edges**
