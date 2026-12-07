@@ -15,10 +15,12 @@ from cad_core.modeling.features import (
     BooleanFeature,
     BooleanOp,
     ChamferFeature,
+    EdgeSelector,
     ExtrudeExtent,
     ExtrudeFeature,
     Feature,
     FilletFeature,
+    HoleFeature,
     OperationType,
     RevolveFeature,
     SketchFeature,
@@ -35,7 +37,9 @@ from cad_core.modeling.operations import (
     get_indexed_faces,
     select_edges,
 )
+from cad_core.modeling.edge_refs import resolve_edge_refs
 from cad_core.modeling.errors import FeatureError
+from cad_core.modeling.hole_ops import build_hole
 from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.references import (
     FaceMatcher,
@@ -59,6 +63,7 @@ _FEATURE_KINDS: dict[type, str] = {
     FilletFeature: "fillet",
     ChamferFeature: "chamfer",
     BooleanFeature: "boolean",
+    HoleFeature: "hole",
 }
 
 
@@ -107,6 +112,9 @@ class BuildResult:
     # one asks).
     face_refs: InitVar[dict[int, FaceRef] | None] = None
     face_ref_source: Callable[[], dict[int, FaceRef]] | None = field(default=None, repr=False, compare=False)
+    # Phase 3B run 2: feature id -> the face matchers of every extrude / revolve that built (history order), so a
+    # caller can move pick-time positions with their faces (``edge_refs.resolve_edge_refs`` on ``shape``)
+    face_matchers: dict[str, list[FaceMatcher]] = field(default_factory=dict, repr=False, compare=False)
     _face_refs: dict[int, FaceRef] | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self, face_refs: dict[int, FaceRef] | None) -> None:
@@ -316,12 +324,7 @@ class PartDocument:
                     target = bodies.get(feat.body_name)
                     if target is None:
                         raise FeatureError(f"Body '{feat.body_name}' not found")
-                    edges = select_edges(
-                        target,
-                        feat.edge_selector,
-                        explicit_indices=feat.edge_indices,
-                        z_mm=feat.z_plane.mm if feat.z_plane is not None else None,
-                    )
+                    edges, warning = self._feature_edges(feat, target, descriptors)
                     bodies[feat.body_name] = apply_fillet(target, edges, feat.radius.mm)
                     active_body_name = feat.body_name
                     msg = f"Filleted {len(edges)} edge(s) at R={feat.radius.mm:.3f} mm"
@@ -330,15 +333,24 @@ class PartDocument:
                     target = bodies.get(feat.body_name)
                     if target is None:
                         raise FeatureError(f"Body '{feat.body_name}' not found")
-                    edges = select_edges(
-                        target,
-                        feat.edge_selector,
-                        explicit_indices=feat.edge_indices,
-                        z_mm=feat.z_plane.mm if feat.z_plane is not None else None,
-                    )
+                    edges, warning = self._feature_edges(feat, target, descriptors)
                     bodies[feat.body_name] = apply_chamfer(target, edges, feat.distance.mm)
                     active_body_name = feat.body_name
                     msg = f"Chamfered {len(edges)} edge(s) at {feat.distance.mm:.3f} mm"
+
+                elif isinstance(feat, HoleFeature):
+                    sk_feat = self._input_sketch(feat.sketch_id, sketches)
+                    target = bodies.get(feat.body_name)
+                    if target is None:
+                        raise FeatureError("A hole needs a body to cut into: extrude or revolve a solid first")
+                    hole = build_hole(sk_feat, feat, target)
+                    result = boolean_cut(target, hole.tool)
+                    if _is_empty(result):
+                        raise FeatureError(f"The holes remove the whole body '{feat.body_name}' - nothing would be left")
+                    bodies[feat.body_name] = result
+                    active_body_name = feat.body_name
+                    warning = hole.warning
+                    msg = f"Cut {len(hole.centers_2d)} hole(s), diameter {feat.diameter.mm:.3f} mm"
 
                 elif isinstance(feat, BooleanFeature):
                     target = bodies.get(feat.target_body)
@@ -435,6 +447,7 @@ class PartDocument:
             feature_statuses=statuses,
             total_elapsed_ms=(time.perf_counter() - t0) * 1000.0,
             face_ref_source=source,
+            face_matchers=dict(descriptors),
         )
         self.last_build = result
         return result
@@ -478,6 +491,42 @@ class PartDocument:
         if dx * dx + dy * dy <= 1e-18:
             raise FeatureError(f"Revolve axis: line '{line_id}' in sketch '{sk_feat.name}' has zero length")
         return (p0.x, p0.y), (dx, dy)
+
+    def _feature_edges(
+        self, feat: FilletFeature | ChamferFeature, target: TopoDS_Shape, descriptors: dict[str, list[FaceMatcher]]
+    ) -> tuple[list[Any], str]:
+        """(edges of ``target``, warning) a fillet / chamfer works on.
+
+        ``PICKED``: its ``edge_refs`` found again on ``target`` (``resolve_edge_refs`` with the face provenance of
+        ``target`` from the features built so far); missing edges are skipped with a warning, and none found is a
+        ``FeatureError``. Other selectors: ``select_edges`` as before (indices / geometric predicates).
+        """
+        if feat.edge_selector != EdgeSelector.PICKED:
+            edges = select_edges(
+                target,
+                feat.edge_selector,
+                explicit_indices=feat.edge_indices,
+                z_mm=feat.z_plane.mm if feat.z_plane is not None else None,
+            )
+            return edges, ""
+        if not feat.edge_refs:
+            raise FeatureError("No edges picked: click the edges to round / chamfer")
+        built = [f.id for f in self.features if f.id in descriptors]
+        matchers = [m for fid in built for m in descriptors[fid]]
+        try:
+            face_refs = identify_faces(target, matchers) if matchers else {}
+        except Exception:  # provenance must never break a rebuild: rule 3 (geometry) still works
+            _log.warning("Rebuild: face provenance failed for '%s' (%s)", feat.name, feat.id, exc_info=True)
+            face_refs = {}
+        res = resolve_edge_refs(target, feat.edge_refs, face_refs, descriptors)
+        total = len(feat.edge_refs)
+        if not res.edges:
+            what = "The picked edge no longer exists" if total == 1 else f"None of the {total} picked edges exist anymore"
+            raise FeatureError(f"{what} (an earlier change removed them): edit the feature and pick again")
+        warning = ""
+        if res.missing:
+            warning = f"{len(res.missing)} of {total} picked edges not found - skipped"
+        return res.edges, warning
 
     @staticmethod
     def _safe_matchers(feat: Feature, make: Callable[[], list[FaceMatcher]]) -> list[FaceMatcher]:
