@@ -25,6 +25,7 @@
     - Phase 3A sketch mode (GUI-free): `draw_tools.py` (shared draw-tool roles, snapping, Shift H/V, previews, arc/slot geometry), `picking.py` (camera ray -> plane picking), `editor.py` (`SketchEditSession`: shapes -> entities + constraints, solve/rollback, dimensions, undo), `tool_state.py` (Select / Draw / Dimension state machine)
   - `undo.py`: generic `UndoHistory` (import dialog, sketch session, main-window document history)
   - `modeling/`: `planes.py` (datum / face planes, plane <-> world transforms, ray intersection, camera pose), `features.py`, `operations.py`, `document.py` (`PartDocument` feature tree & `.cadproj.json` persistence)
+    - Phase 3B solids (GUI-free): `solid_ops.py` (`extrude_profile`: blind / through all / up to face, normal / reverse / symmetric, draft; `revolve_profile`), `references.py` (`FaceRef`, face provenance `identify_faces`, face-following `FaceMatcher.resolve`), `errors.py` (`FeatureError`, user-facing build failures), `feature_edit.py` (`SolidFeatureSession`: create / edit an Extrude or Revolve on a document copy with preview; depth-arrow math)
   - `tessellation.py`: adaptive B-Rep-to-triangle-mesh conversion (`tessellate_shape`)
   - `sample_parts.py`: built-in parametric test bracket (`create_mounting_bracket_document`)
 - **`print_export/`** — 3D printing validation & exporters:
@@ -41,8 +42,9 @@
 - **`ui_desktop/`** — Qt 6 desktop GUI:
   - `app.py`, `main_window.py` (`CadMainWindow`: sketch mode state machine, Sketch menu/toolbars, document undo/redo), `viewport.py`, `feature_tree.py`, `inspector.py`
   - `sketch_mode.py`: sketch-mode presentation only (`SketchOverlay` VTK actors on an overlay renderer layer, `SketchPanel` with the "DOF remaining" readout and dimension table)
+  - `solid_panel.py` (Phase 3B): the Extrude / Revolve Feature panel (typed values, live preview, depth arrow wiring lives in `main_window.py` / `viewport.py`)
   - `sketch_import_dialog.py`: background `QThread` import & review dialog with ~14 px picking, hover/selection halos, left-drag rubber-band box selection, Shapes conversion toolbar, Draw toolbar (Select / Line / Rectangle / Circle / Arc / Slot), Undo / Redo (`Ctrl+Z`, `Ctrl+Y` / `Ctrl+Shift+Z`), Delete Selected, and batch hole/dimension assignment; editing logic lives in `sketch_ingest/editing.py`
-- **`tests/`** & **`tests/fixtures/`** — `pytest` suite (`test_units.py`, `test_sketch_solver.py`, `test_modeling.py`, `test_print_export.py`, `test_sketch_ingest.py`, `test_sketch_editing.py`, `test_ui_smoke.py`, `test_sketch_mode_core.py`, `test_ui_sketch_mode.py`).
+- **`tests/`** & **`tests/fixtures/`** — `pytest` suite (`test_units.py`, `test_sketch_solver.py`, `test_modeling.py`, `test_print_export.py`, `test_sketch_ingest.py`, `test_sketch_editing.py`, `test_ui_smoke.py`, `test_sketch_mode_core.py`, `test_ui_sketch_mode.py`, Phase 3B: `test_solid_ops.py`, `test_face_refs.py`, `test_rebuild_3b.py`, `test_feature_edit.py`, `test_ui_solids.py`, `test_solids_integration.py`).
 
 ## 4. Mandatory Verification
 - Always run the full test suite after making changes:

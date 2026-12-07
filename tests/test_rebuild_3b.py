@@ -315,11 +315,26 @@ def test_empty_final_shape_gives_no_shape_and_no_metrics(monkeypatch):
     assert not res.success
 
 
-def test_parameter_value_error_passes_through_as_a_user_message():
+def test_parameter_value_error_passes_through_as_a_user_message(monkeypatch):
+    # Merge note (lead): this test was written against the step-0 stub, where a negative distance reached the Phase 1
+    # ``extrude_faces`` ValueError ("... must be positive ..."). The merged S1 ``extrude_profile`` checks the distance
+    # itself and raises a FeatureError, so the plain-ValueError path is now driven explicitly with the same message.
+    import cad_core.modeling.document as document_mod
+
+    def _raise_value_error(*_args, **_kwargs):
+        raise ValueError("Extrude distance must be positive, got -1.0")
+
     doc = plate_doc()
-    doc.get_feature("ex_plate").distance = Length.from_mm(-1.0)
+    monkeypatch.setattr(document_mod, "extrude_profile", _raise_value_error)
     st = status(doc.rebuild(), "ex_plate")
     assert not st.success and "must be positive" in st.message
+    assert not st.message.startswith("OpenCascade")
+    monkeypatch.undo()
+
+    # the real path for the same input: S1's FeatureError, also shown as is
+    doc.get_feature("ex_plate").distance = Length.from_mm(-1.0)
+    st = status(doc.rebuild(), "ex_plate")
+    assert not st.success and "greater than zero" in st.message
     assert not st.message.startswith("OpenCascade")
 
 

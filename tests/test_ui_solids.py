@@ -632,7 +632,15 @@ def test_target_sketch_prefers_an_unused_one_and_close_ends_the_session():
 
 
 def test_inch_minimum_up_to_face_rules_and_stale_face_cleared():
-    win = _window(_rect_doc(extrude_mm=10.0))
+    # Merge note (lead): after the 3B merge every face of ext_1 is linked to ext_1 itself, and a feature may not
+    # extrude up to its own face, so the up-to-face part edits a second extrude (ext_2, on top of ext_1) and picks
+    # ext_1's top face; picking ext_2's own face is checked to be refused.
+    doc = _rect_doc(extrude_mm=10.0)
+    sk2 = Sketch(id="sk_2", name="Sketch 2")
+    sk2.add_rectangle(5.0, 5.0, 10.0, 10.0)
+    doc.add_feature(SketchFeature("sk_2", "Sketch 2", SketchPlane.XY(10.0), sk2))
+    doc.add_feature(ExtrudeFeature("ext_2", "Extrude 2", "sk_2", Length.from_mm(2.0)))
+    win = _window(doc)
     win._cmb_units.setCurrentIndex(win._cmb_units.findData("in"))
     assert win.start_solid_feature("extrude", "sk_1")
     p = win.feature_panel
@@ -641,7 +649,7 @@ def test_inch_minimum_up_to_face_rules_and_stale_face_cleared():
     assert p.spin_distance.value() > 0.0
     win.cancel_solid_feature()
 
-    win.edit_solid_feature("ext_1")
+    win.edit_solid_feature("ext_2")
     model = p.cmb_operation.model()
     p.cmb_extent.setCurrentIndex(p.cmb_extent.findData("through_all"))
     assert not model.item(p.cmb_operation.findData("new_body")).isEnabled()  # Through All needs a body
@@ -649,15 +657,22 @@ def test_inch_minimum_up_to_face_rules_and_stale_face_cleared():
     assert model.item(p.cmb_operation.findData("new_body")).isEnabled()
     assert not p.cmb_direction.isEnabled()  # the side is automatic
     shape = win._last_build.shape
-    top = next(i for i in range(len(get_indexed_faces(shape)))
-               if (lambda pl: pl.normal[2] > 0.99)(SketchPlane.from_shape_face(shape, i)))
+
+    def _top_at(z: float) -> int:
+        return next(i for i in range(len(get_indexed_faces(shape)))
+                    if (lambda pl: pl.normal[2] > 0.99 and abs(pl.origin_mm[2] - z) < 1e-6)(
+                        SketchPlane.from_shape_face(shape, i)))
+
     win.start_up_to_face_pick()
-    win._on_entity_selected(SelectionInfo(kind="face", entity_id=top))
+    win._on_entity_selected(SelectionInfo(kind="face", entity_id=_top_at(12.0)))  # ext_2's own top: refused
+    assert win.feature_session.feature.up_to_face is None and "Pick a face made before it" in win._status_label.text()
+    win._on_entity_selected(SelectionInfo(kind="face", entity_id=_top_at(10.0)))  # ext_1's top: an earlier feature
     assert win.feature_session.feature.up_to_face is not None
+    assert win.feature_session.feature.up_to_face.feature_id == "ext_1"
     p.cmb_extent.setCurrentIndex(p.cmb_extent.findData("blind"))
     p.spin_distance.setValue(1.0)
-    assert win.commit_solid_feature() == "ext_1"
-    f = win.document.get_feature("ext_1")
+    assert win.commit_solid_feature() == "ext_2"
+    f = win.document.get_feature("ext_2")
     assert f.extent == ExtrudeExtent.BLIND and f.up_to_face is None
     win.close()
 

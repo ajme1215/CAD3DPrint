@@ -7,11 +7,13 @@ state, the code map, known issues and the roadmap.
 
 ## 0. Cold-start checklist
 1. Read `GEMINI.md` (hard rules) and this file.
-2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`8039 passed`** (~7.7k of them are the generated click matrix).
+2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`8182 passed`** (~7.7k of them are the generated click matrix).
    The generated sets (`test_sketch_click_matrix`, `test_sketch_random_actions`) carry the `slow` marker:
-   `-m "not slow"` gives a quick check while iterating (352 tests, 7687 deselected), but the full `pytest -v` is what must pass before a commit.
-3. **Next task:** Phase 3B — solids (§6 "NEXT"). Propose a
-   design to the owner before building, and **never commit or push without the owner's approval.**
+   `-m "not slow"` gives a quick check while iterating (495 tests, 7687 deselected), but the full `pytest -v` is what must pass before a commit.
+3. **Current state:** Phase 3B run 1 (Extrude, Revolve, face sketches following their face) is merged on local
+   `main`, **not pushed, awaiting the owner's hand test** (§4 "Phase 3B run 1" has the checklist). **Next task after
+   approval:** Phase 3B run 2 — hole wizard + fillet / chamfer on picked edges (§6 "NEXT"). Propose a design to the
+   owner before building, and **never commit or push without the owner's approval.**
 
 ## 1. Current Status
 - **Workspace:** `C:\Projects\CAD3DPrint` · **Remote:** `https://github.com/ajme1215/CAD3DPrint.git` (public) · branch `main`.
@@ -20,7 +22,11 @@ state, the code map, known issues and the roadmap.
   fix round (owner feedback items 1–12, groups A–D)** — hand-tested and **approved by the owner on 2026-12-06,
   pushed to `origin/main`**; then the **paper-sketch label reading** (`12986a9`, §5 item 6) — hand-tested and
   approved by the owner on 2026-12-06, pushed.
-- **Tests:** **`8039 passed`** after the **hardening pass** (313 before it: + `test_sketch_click_matrix` ~7.7k generated cases, `test_sketch_random_actions`, `test_dimension_pick_pairs`, `test_crash_guard`, `test_review_fixes`). (286 after the fix round; the label-reading work added `test_label_reading` 27. 226 after 3A.5; the fix round added `test_handtest_fixes` 21, `test_sketch_commands`
+- **Phase 3B run 1 (team mode, not pushed):** step 0 `ec55b5b` (interface skeleton + pre-3B fixtures), slices S1
+  solid ops (`380e407`, `83ab483`), S2 face references + rebuild (`522e7cb`, `d81b73b`, `d1a0804`), S3 feature
+  editing UI (`3fafff5`, `2edb190`), merge `e291c80`, then the integration tests + docs commit.
+- **Tests:** **`8182 passed`** after Phase 3B run 1 (`test_solid_ops`, `test_face_refs`, `test_rebuild_3b`,
+  `test_feature_edit`, `test_ui_solids`, `test_solids_integration`). **`8039 passed`** after the **hardening pass** (313 before it: + `test_sketch_click_matrix` ~7.7k generated cases, `test_sketch_random_actions`, `test_dimension_pick_pairs`, `test_crash_guard`, `test_review_fixes`). (286 after the fix round; the label-reading work added `test_label_reading` 27. 226 after 3A.5; the fix round added `test_handtest_fixes` 21, `test_sketch_commands`
   27, `test_ui_discoverability` 9, `test_import_drive_mode` 7, plus the ingest scoop-shim test). Usually ~15–21 s;
   during the fix round every full run took **4–5 min** (the slow process-launch state, §5 item 4).
 - **Git history:** `dc863d0` initial, `3ff9b63` Phase 1, `b0aea56` / `590cc26` Phase 2 checkpoints, `621799d` Phase 2
@@ -59,6 +65,22 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
     `ChamferFeature`, `BooleanFeature` and the OCP operations behind them.
   - `modeling/planes.py` — datum / face planes: `to_world` / `to_local`, `intersect_ray`, `camera_pose`,
     `from_planar_face`, `from_shape_face`.
+  - **Solids (Phase 3B, GUI-free):**
+    - `modeling/solid_ops.py` — `extrude_profile` (extent Blind / Through All / Up to Face, direction Normal /
+      Reverse / Symmetric as a span along the sketch normal, draft as ruled lofts between each loop and its in-plane
+      offset; full circles are offset directly, never through `BRepOffsetAPI_MakeOffset`) and `revolve_profile`
+      (Normal / Reverse / Symmetric, crossing-axis check).
+    - `modeling/references.py` — `FaceRef` (feature id + role `end_cap` / `start_cap` / `side` / `revolve_start` /
+      `revolve_end` / `fixed`), analytic face descriptors (`extrude_face_matchers`, `revolve_face_matchers`),
+      `identify_faces` (face provenance of a build, lazy: `BuildResult.face_ref(i)`), `FaceMatcher.resolve` (moves a
+      picked plane rigidly to where its face is now).
+    - `modeling/errors.py` — `FeatureError` (a user-facing build failure; shown as is).
+    - `modeling/document.py` — rebuild resolves face-linked sketch planes (written into `SketchFeature.plane`),
+      `up_to_face`, revolve `axis_ref`; `FeatureBuildStatus.warning` ("Not following its face: …"); plain error
+      messages (other exceptions are logged and summarised).
+    - `modeling/feature_edit.py` — `SolidFeatureSession` (create / edit an Extrude or Revolve on a copy of the
+      document, preview, commit = one undo step, cancel = nothing), `axis_choices`, depth-arrow math
+      (`drag_distance`, `arrow_hit`), `sketch_profile_anchor`, `describe_face_ref`.
   - `sketch/entities.py`, `constraints.py`, `solver.py` — sketch model and the bounded `least_squares` solver
     (`solve()`, `analyze_dof()`, `fully_constrained_entity_ids()`); `wire_builder.py` — sketch → OCP wires / faces.
   - **Shared sketch modules** (used by both the import dialog and sketch mode):
@@ -105,12 +127,17 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
   - `sketch_ui.py` (fix round) — code-drawn icons, `FlowLayout`, `SketchRibbon` (the grouped tool panel),
     `CommandLine` (prompt line), `HoverTip`, `QuickTipsPanel`.
   - `sketch_import_dialog.py` — Phase 2 import & review dialog (+ import mode choice, Edit in Sketch Mode).
+  - `solid_panel.py` (3B) — `SolidFeaturePanel`, the Extrude / Revolve property dock (tabbed with the Inspector);
+    `main_window.py` adds the Solid menu / toolbar, `sketch_state == "feature"`, the up-to-face pick and the depth
+    arrow wiring; `viewport.py` the tinted preview and the draggable arrow.
 - **`tests/`** — `test_units`, `test_sketch_solver`, `test_modeling`, `test_print_export`, `test_sketch_ingest`,
   `test_sketch_editing`, `test_ui_smoke`, `test_sketch_mode_core` (GUI-free 3A), `test_ui_sketch_mode` (offscreen 3A),
   `test_sketch_solver_core`, `test_sketch_inference_hud`, `test_sketch_modify_tools` (GUI-free 3A.5),
   `test_ui_sketch_pro` (offscreen 3A.5), `test_handtest_fixes` (fix round A–B), `test_sketch_commands` (GUI-free C),
-  `test_ui_discoverability` (offscreen C), `test_import_drive_mode` (D); `conftest.py` (QSettings isolation);
-  photos in `tests/fixtures/`.
+  `test_ui_discoverability` (offscreen C), `test_import_drive_mode` (D); 3B: `test_solid_ops` (S1),
+  `test_face_refs` + `test_rebuild_3b` (S2), `test_feature_edit` + `test_ui_solids` (S3), `test_solids_integration`
+  (cross-slice, pre-3B files, STL); `conftest.py` (QSettings isolation); photos and the pre-3B project files
+  (`pre3b_*.cadproj.json` + `pre3b_expected.json`, saved by `1883db6`) in `tests/fixtures/`.
 
 ## 4. What Is Working
 ### Phase 1 — Core CAD Engine, Desktop Viewer & Print Export
@@ -242,6 +269,104 @@ Goal: the sketcher never ends up broken or red from normal clicking. Commits `44
   ellipse equations; drive-mode origin includes arc bulges; Tesseract batch has one deadline and never orphans
   a process. The `Sketch` / `CAD Toolbar` toolbars got object names (Qt `saveState()` warning).
 
+### Phase 3B run 1 — Extrude, Revolve, face-linked sketches (team mode; merged locally, not pushed)
+Built as three parallel slices on a shared interface skeleton (`ec55b5b`), each peer-reviewed, plus a combined-diff
+review (a second Claude reviewer: the `gemini` CLI now reports "This client is no longer supported"), then merged.
+- **Extrude** (Solid → Extrude... or **E**, on the sketch selected in Feature History, else the latest sketch no
+  feature uses yet): extent **Blind / Through All / Up to Face**, direction **Normal / Reverse / Symmetric**,
+  operation **Add / Cut / New body**, **draft** (+ narrows away from the sketch plane, holes widen; symmetric =
+  widest at the sketch plane). Through All ends exactly at the body's extent (an added one is flush). Up to Face
+  goes to the picked face's *plane* (also past its edges; inclined → wedge); its side is automatic (Direction is
+  disabled). A new Cut on a face sketch defaults to Reverse (into the body). Through All + New body is refused.
+- **Revolve** (Solid → Revolve...): axis = sketch X / Y axis or any sketch line (construction lines first; the axis
+  follows the line at every rebuild and runs from the line's start to its end), angle (0, 360], Normal / Reverse /
+  Symmetric. A profile that crosses the axis is refused with a plain message.
+- **Feature panel** ("Feature" tab next to the Inspector): typed values (the distance has focus), live preview after
+  120 ms (tinted: green add, orange cut, purple new body), a draggable **depth arrow** for blind extrudes (4 px drag
+  threshold; dragging through the sketch plane flips Normal / Reverse; 0.1 mm / 0.01 in snap), red errors / amber
+  warnings including downstream features that would fail or lose their face. **Enter = OK** (only from the panel or
+  the view), **Esc = Cancel** (first Esc stops a face pick). OK = one undo step; OK without a change = none;
+  Cancel = nothing. While the panel is open the tree, Inspector and document actions are locked.
+- **Edit**: double-click an Extrude / Revolve in Feature History (or right-click → Edit Feature...). Suppressed
+  features preview as active and stay suppressed. Downstream features rebuild.
+- **Sketch on Face follows its face** (fixes §5 item 8): Sketch on Face stores a `FaceRef` (producer feature +
+  role). Extrude caps, extrude side faces from sketch lines (straight walls), Through All start caps and the end
+  faces of a partial revolve are linked; the rebuild moves the sketch rigidly with its face (translation for caps,
+  rotation for revolve ends / turning side lines). If the face can't be followed (producer deleted, suppressed,
+  failed, later in the tree, or the face is gone) the sketch keeps its last plane and gets an amber **Warning**
+  badge ("Not following its face: …"). The Inspector says "On face: linked to … / not linked (fixed plane)".
+- **Errors**: `FeatureError` messages show as is ("The cut removes the whole body 'Main' - nothing would be left",
+  "Through All: the body is not on this side of the sketch (try the other direction)", "draft angle too large for
+  this depth …"); other kernel exceptions are logged and summarised ("OpenCascade could not build this extrude
+  (…)"). A rebuild never raises.
+- **Compatibility**: pre-3B `.cadproj.json` files load and rebuild to the identical shape (fixtures saved by
+  `1883db6`); new JSON keys are optional.
+- **Test changes at the merge** (both slice tests had been written against the step-0 stubs; their assertions are
+  kept and the merged behaviour is asserted too): `test_rebuild_3b::test_parameter_value_error_passes_through_as_a_user_message`
+  now drives the plain-`ValueError` path with a monkeypatch (a negative distance is caught by S1 as a
+  `FeatureError` now, also asserted); `test_ui_solids::test_inch_minimum_up_to_face_rules_and_stale_face_cleared`
+  edits a second extrude and picks the first one's top face (a feature may not extrude up to its own face, which
+  only became visible once faces were linked; the refusal is asserted). S3 also changed one assertion in its own
+  new test during its fix round (a reversed sketch axis is no longer "the same axis").
+- **Review fixes worth knowing**: OpenCascade 7.9.3 *crashes the process* when `BRepOffsetAPI_MakeOffset` offsets a
+  single full circle of r ≤ 1 inward (a drafted M2 hole / 2 mm pin) — full circles are now offset analytically, with
+  a subprocess regression test. Booleans with `SameParameter` mutated the caller's sketch faces in the drafted path —
+  each drafted half works on a copy.
+
+### Hand-test checklist — Phase 3B run 1 (for the owner)
+Start: `.\.venv\Scripts\python.exe -m ui_desktop.app`. "Status bar" = the line at the very bottom (size, volume).
+**A. Extrude**
+1. Sketch → New Sketch on XY Plane. Press `R`, click near (0, 0), then near (40, 30). Click **Finish Sketch**.
+2. Press `E` (or Solid → Extrude...). The **Feature** tab opens on the right with the Distance selected. Type `5`:
+   after a moment the plate preview appears (green) with a yellow arrow. Press **Enter**. Feature History shows
+   `[Extrude] Extrude 1  OK`.
+3. Ctrl+Z: the plate disappears. Ctrl+Y: it is back.
+4. Double-click `Extrude 1` in Feature History. Grab the **yellow arrow tip** with the left mouse and drag up: the
+   Distance follows. Release, then just click the arrow without moving: the value does not change. Press **Esc**:
+   the plate is unchanged; the Edit menu's Undo item still names "Add Extrude 1" (Cancel added no step).
+5. Double-click `Extrude 1` again, set **Draft** `10`: the preview tapers. Set it back to `0`, click **OK** (no
+   change → no new undo step).
+**B. A sketch that follows its face**
+6. Sketch → Sketch on Face..., click the **top** of the plate. Press `C`, click the middle, click ~5 mm out.
+   Finish Sketch. Select `Sketch 2` in Feature History, open the **Inspector** tab: "On face: linked to Extrude 1 end
+   cap".
+7. With `Sketch 2` selected press `E`, Distance `4`, Draft `5`, Enter: a tapered boss on top.
+8. Double-click `Extrude 1`, Distance `12`, Enter: the boss rides up with the top face (status bar height 16).
+   Ctrl+Z: back to height 9.
+9. Double-click `Extrude 1`, Direction **Reverse**, OK: the plate now goes down from z = 0 and the boss sits on its
+   (now bottom) face, outside the plate, no warning. Ctrl+Z.
+10. Right-click `Extrude 1` → Suppress Feature: `Sketch 2` shows an amber **Warning** badge; hover it: "Not following
+    its face: … suppressed – using the last known plane". Right-click → Unsuppress Feature: the warning goes away.
+**C. Through All and Up to Face**
+11. Sketch on Face on the top again, draw a small circle (~Ø6) near a corner, Finish. Press `E`, Operation **Cut**:
+    Direction switches to **Reverse** by itself. Extent **Through All**: orange preview of the hole. OK. Orbit
+    (left-drag in empty space): the hole goes all the way through.
+12. Double-click `Extrude 1`, Distance `20`, OK: the hole still goes all the way through.
+13. Sketch → New Sketch on XY Plane, draw a circle **outside** the plate (e.g. centre near (60, 15)), Finish. Press `E`,
+    Extent **Up to Face** (Direction greys out), click **Pick Face**, click the plate's top face: a post grows from
+    z = 0 to the top of the plate. OK. Double-click `Extrude 1`, Distance `8`, OK: the post follows (height 8).
+**D. Revolve**
+14. Sketch → New Sketch on XZ Plane (away from the plate, at negative X). Press `L`, draw a vertical line from about
+    (-40, 0) to (-40, 20), press Esc twice, click the line and press `X`: it turns grey (construction). Press `R`,
+    draw a rectangle from about (-30, 0) to (-20, 10). Finish Sketch.
+15. Solid → Revolve...: Axis shows the construction line first; pick it. Angle `360`: a full ring. Angle `90`,
+    Direction **Symmetric**: a quarter ring centred on the sketch plane. OK.
+16. Double-click the revolve, Angle `180`, OK: a half ring. Ctrl+Z / Ctrl+Y work.
+17. Sketch on Face on one flat **end** of the half ring, draw a small circle, Finish, `E`, Distance `3`, OK. Double-
+    click the revolve, Angle `120`, OK: the little boss turns with the end face.
+**E. Units, files, export**
+18. Toolbar **Units:** `in`. Double-click `Extrude 1`, click OK without touching anything: the Edit menu's Undo item
+    still names the previous step (no rounding change). Units back to `mm`.
+19. File → Save Project..., then File → New Empty Part, then File → Open Project... the saved file: the same model,
+    all features OK.
+20. File → Open Project... `tests\fixtures\pre3b_mounting_bracket.cadproj.json` (saved before 3B): it opens and
+    looks like File → Load Sample: Mounting Bracket.
+21. Toolbar **Validate Mesh**: "PRINT READY". File → Export STL (mm)...: open it in Bambu Studio.
+
+**Not verified by hand yet:** everything above (offscreen tests, a real-window smoke run and one real-window
+screenshot of the Extrude panel only). Arrow drag, Enter / focus and face picking on a real high-DPI screen are the
+likeliest rough edges.
+
 ### Hand-test checklist (fix round; for the owner)
 Start: `.\.venv\Scripts\python.exe -m ui_desktop.app`.
 1. The window opens on an empty part. File → Load Sample: Mounting Bracket shows it; File → New Empty Part → the 3D
@@ -300,7 +425,20 @@ Start: `.\.venv\Scripts\python.exe -m ui_desktop.app`.
      confidence, decides what is flagged. Remaining ideas: a vectorizer fix for IMG_5988's outline gaps; reading the
      scribbled "5".
 7. **Line endings:** `.gitattributes` pins `*.py` / `*.md` to LF; keep new files LF.
-8. **Known issue (revisit in 3B) — face sketches keep a fixed plane copy:** "Sketch on Face" stores a copy of the face's plane (origin / normal / X axis) in the `SketchFeature`; there is **no link back to the face**. If upstream features change (e.g. the base plate gets thicker), the sketch stays where it was and does not follow the face. Needs persistent face references (topological naming) or re-deriving the plane from a referenced feature + face selector at rebuild.
+8. ~~Face sketches keep a fixed plane copy~~ — **Done (Phase 3B run 1)**: Sketch on Face stores a `FaceRef` and the
+   rebuild moves the sketch with its face (§4 "Phase 3B run 1"). **Remaining limits:** faces are identified by
+   geometry against analytic descriptors (no topological naming): a face merged from two features (e.g. a flush top
+   made by two extrudes, `UnifySameDomain`), fillet / chamfer / boolean-only faces, drafted side walls (B-spline
+   ruled lofts), Through All end caps, symmetric Through All caps and a revolve's flat faces perpendicular to its
+   axis are **not linked** (fixed plane, as before). A cap that flips (Normal → Reverse) mirrors off-centre content
+   across the profile centroid line (the face is now seen from the other side). Side-face content pivots on the
+   line's current start point. Cut orientation relies on the feature's Cut flag.
+11. **3B run 1 limitations:** an extrude uses every closed loop of its sketch (no region picking yet). Up to Face
+    means the face's plane; non-planar targets are refused. Drafted walls are B-spline surfaces (exact volume; ~0.07 %
+    twist when the offset drops a short edge; a concave profile whose offset splits is refused). Revolve has no
+    viewport handle (angle is typed). New body: the viewport shows the last active body only (pre-existing rebuild
+    behaviour: `BuildResult.shape` is the active body). The Feature panel is not in View → panels. Inspector edits
+    of solids have no preview (use the panel).
 9. **Sketch-mode limitations left after 3A.5:** while editing an existing sketch the full current model is shown (not rolled back to before the sketch); the plane grid is hard to see through a solid whose face lies exactly on the sketch plane (the sketch itself is always visible via the overlay layer). Patterns are plain copies (count / spacing not editable afterwards — linked patterns are in 3B). Trim / extend work on lines, arcs and circles only (not ellipses / splines); the circular-pattern center is the sketch origin when chosen through the dialog. Glyphs are laid out in mm, so they re-space on the next edit after a zoom, not during it. The interaction is covered by offscreen tests and a real-VTK smoke run, but has not been tried by hand on a high-DPI screen.
 10. **Fix-round limitations:** the right-click menu decides "fits" by reference types (plus: no H / V again on a line that already has one); a fitting constraint can still be refused by the solver as redundant / conflicting (reported in the panel as before). Drive-mode import leaves hole *positions* free (only their diameters are dimensioned): add position dimensions in the sketcher if they matter. Drive mode is not the API default (`ingest_to_part_document` keeps `"proportional"` so older callers / tests are unchanged). The tool panel takes 2 rows (~160 px) at 1380 px width; on very small screens it takes 3. A long command-line prompt is clipped (full text in its tooltip). The 3D view stays orbit-free only while sketching (right-drag pans there).
 
@@ -315,21 +453,16 @@ Start: `.\.venv\Scripts\python.exe -m ui_desktop.app`.
   glyph check (two stacked loops = 8, thin bar = 1); placement drives binding; a sanity check marks reads that do
   not fit the drawn proportions (or that disagree with similar holes) as red **"Check value"** with a suggestion
   ("Use Suggested Value" in the review dialog; `SketchToCadBinder` ignores such reads). Results: §5 item 6.
-- **NEXT — Phase 3B — solids** (run as "team mode", CLAUDE.md). Scope in priority order (stop cleanly wherever
-  it gets to):
-  1. **Extrude:** blind / symmetric / through-all / up-to-face, add vs. cut, optional draft; live preview, a drag
-     arrow in the viewport for depth, and a typed value.
-  2. **Revolve** around a sketch line or axis; partial angles.
-  3. **Hole wizard** on a face: simple / counterbore / countersink, M3–M8 clearance and tap sizes, heat-set insert
-     presets.
-  4. **Fillet and chamfer** on picked edges, with live preview.
-  5. **Shell** (pick faces to remove), and **Mirror / Linear / Circular pattern** of features.
-  6. **Measure tool** (distance, angle, radius) and **reference planes** (offset, through 3 points).
-
-  Every feature: editable from the history tree (double-click), rebuilds downstream, a clear error when it fails,
-  undo works. Commit locally after each merged slice with the full `pytest -v` green; never push. Extrude from a
-  finished sketch is the natural first step (sketches already rebuild into faces). Fix §5 item 8 (face sketches following their face). Also from 3A.5: **linked sketch patterns** (editable count /
-  spacing) and rolling the model back while editing an older sketch (§5 item 9).
+- **Phase 3B run 1 — Done (merged locally, awaiting the owner's hand test, not pushed):** items 1 (Extrude) and 2
+  (Revolve) plus §5 item 8 (face sketches follow their face). See §4.
+- **NEXT — Phase 3B run 2** (team mode, CLAUDE.md): items 3 (**hole wizard** on a face: simple / counterbore /
+  countersink, M3–M8 clearance and tap sizes, heat-set insert presets) and 4 (**fillet and chamfer on picked edges**
+  with live preview), reusing `SolidFeatureSession`, the Feature panel, the preview and `FaceRef`. Edge references
+  will need the same treatment faces got (edges are still picked by index today). Then run 3: items 5 (**Shell**,
+  **Mirror / Linear / Circular pattern** of features) and 6 (**Measure** tool, **reference planes**: offset, through
+  3 points). Every feature: editable from the history tree, rebuilds downstream, a clear error, undo works. Also
+  from 3A.5: **linked sketch patterns** (editable count / spacing) and rolling the model back while editing an older
+  sketch (§5 item 9).
 - **Backlog** (not scheduled):
   - **Local AI label assist** — optional, LOCAL only (e.g. PaddleOCR / TrOCR for handwritten labels), off by default;
     every read still passes the parser and `sanity_check_callouts`; never upload user photos online (GEMINI.md §1).
