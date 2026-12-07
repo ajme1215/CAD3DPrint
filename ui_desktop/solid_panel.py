@@ -1,4 +1,4 @@
-"""Extrude / Revolve feature panel (Phase 3B): presentation only.
+"""Extrude / Revolve / Hole / Fillet / Chamfer feature panel (Phase 3B): presentation only.
 
 The panel shows the candidate feature's fields and reports changes; the GUI-free ``SolidFeatureSession``
 (``cad_core/modeling/feature_edit.py``) owned by the main window rebuilds the preview. Every change starts a short
@@ -7,6 +7,11 @@ debounce timer; when it fires the panel emits ``preview_requested`` and the wind
 Spin boxes round (3 decimals, display units; 2 for degrees), so the panel remembers the exact value each spin box
 stands for: a spin box the user has not changed sends that exact value, never its rounded text (OK without a
 change must not alter the feature).
+
+Phase 3B run 2 adds rows per kind: the hole wizard (type, size / fit presets with a "Custom" note, the dimensions
+the type and extent use, drill point, direction, the hole positions with Pick Face / Remove Last / Clear) and the
+fillet radius / chamfer distance with the picked-edge list (Remove / Clear). Rows a kind does not use are hidden.
+Presets, positions and edges are applied by the window on the session (signals below); the panel only shows them.
 """
 
 from __future__ import annotations
@@ -15,11 +20,13 @@ from typing import Any, Sequence
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFormLayout,
     QHBoxLayout,
     QLabel,
+    QListWidget,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -27,12 +34,17 @@ from PySide6.QtWidgets import (
 
 from cad_core.modeling.feature_edit import AxisChoice, PreviewResult
 from cad_core.modeling.features import (
+    ChamferFeature,
     ExtrudeDirection,
     ExtrudeExtent,
     ExtrudeFeature,
+    FilletFeature,
+    HoleFeature,
+    HoleType,
     OperationType,
     RevolveFeature,
 )
+from cad_core.modeling.hole_standards import FITS, SIZES
 from cad_core.units import DocumentUnits, Length, Unit
 
 PREVIEW_DEBOUNCE_MS = 120
@@ -40,6 +52,14 @@ PREVIEW_DEBOUNCE_MS = 120
 EXTENT_LABELS = ((ExtrudeExtent.BLIND, "Blind"), (ExtrudeExtent.THROUGH_ALL, "Through All"), (ExtrudeExtent.UP_TO_FACE, "Up to Face"))
 DIRECTION_LABELS = ((ExtrudeDirection.NORMAL, "Normal"), (ExtrudeDirection.REVERSE, "Reverse"), (ExtrudeDirection.SYMMETRIC, "Symmetric"))
 OPERATION_LABELS = ((OperationType.ADD, "Add"), (OperationType.CUT, "Cut"), (OperationType.NEW_BODY, "New body"))
+# Phase 3B run 2
+HOLE_TYPE_LABELS = ((HoleType.SIMPLE, "Simple"), (HoleType.COUNTERBORE, "Counterbore"), (HoleType.COUNTERSINK, "Countersink"))
+HOLE_EXTENT_LABELS = ((ExtrudeExtent.BLIND, "Blind"), (ExtrudeExtent.THROUGH_ALL, "Through All"))
+HOLE_DIRECTION_LABELS = ((ExtrudeDirection.NORMAL, "Normal"), (ExtrudeDirection.REVERSE, "Reverse"))
+#: Hole length fields (spin box key = HoleFeature field)
+HOLE_LENGTH_FIELDS = ("diameter", "depth", "cbore_diameter", "cbore_depth", "csk_diameter")
+EDGE_HINT = "Click edges to add / remove them; click a face to add all its edges"
+RUN2_KINDS = ("hole", "fillet", "chamfer")
 
 
 class SolidFeaturePanel(QWidget):
@@ -48,7 +68,14 @@ class SolidFeaturePanel(QWidget):
     preview_requested = Signal()  # debounced: some field changed
     ok_requested = Signal()
     cancel_requested = Signal()
-    pick_face_requested = Signal()  # "Up to face: [Pick face]"
+    pick_face_requested = Signal()  # "Up to face: [Pick face]" / hole positions "[Pick Face]"
+    # Phase 3B run 2 (applied on the session by the window, which then reloads the fields)
+    preset_requested = Signal(str, str)  # hole size, fit (chosen again = re-apply the preset)
+    hole_type_changed = Signal(str)  # HoleType value
+    remove_last_position_requested = Signal()
+    clear_positions_requested = Signal()
+    remove_edge_requested = Signal(int)  # row of the edge list
+    clear_edges_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -126,6 +153,100 @@ class SolidFeaturePanel(QWidget):
             self.cmb_operation.addItem(text, op.value)
         self.form.addRow("Operation:", self.cmb_operation)
 
+        # Hole rows (Phase 3B run 2)
+        self.cmb_hole_type = QComboBox(self)
+        for ht, text in HOLE_TYPE_LABELS:
+            self.cmb_hole_type.addItem(text, ht.value)
+        self.form.addRow("Type:", self.cmb_hole_type)
+        self.cmb_size = QComboBox(self)
+        for size in SIZES:
+            self.cmb_size.addItem(size, size)
+        self.cmb_size.setToolTip("ISO metric screw size: fills in the dimensions (choose it again to re-apply)")
+        self.form.addRow("Size:", self.cmb_size)
+        self.cmb_fit = QComboBox(self)
+        for key, text in FITS.items():
+            self.cmb_fit.addItem(text, key)
+        self.cmb_fit.setToolTip("Clearance hole, tap drill or heat-set insert: fills in the dimensions")
+        self.form.addRow("Fit:", self.cmb_fit)
+        self.custom_label = QLabel("", self)
+        self.custom_label.setWordWrap(True)
+        self.custom_label.setStyleSheet("color:#E8D58A; font-style:italic;")
+        self.form.addRow("", self.custom_label)
+        self.hole_spins: dict[str, QDoubleSpinBox] = {}
+        for key, label in (("diameter", "Diameter:"),):
+            self.hole_spins[key] = self._length_spin()
+            self.form.addRow(label, self.hole_spins[key])
+        self.cmb_hole_extent = QComboBox(self)
+        for ext, text in HOLE_EXTENT_LABELS:
+            self.cmb_hole_extent.addItem(text, ext.value)
+        self.form.addRow("Extent:", self.cmb_hole_extent)
+        for key, label in (
+            ("depth", "Depth:"), ("cbore_diameter", "Counterbore dia.:"), ("cbore_depth", "Counterbore depth:"),
+            ("csk_diameter", "Countersink dia.:"),
+        ):
+            self.hole_spins[key] = self._length_spin()
+            self.form.addRow(label, self.hole_spins[key])
+        self.spin_csk_angle = QDoubleSpinBox(self)
+        self.spin_csk_angle.setDecimals(2)
+        self.spin_csk_angle.setRange(1.0, 179.0)
+        self.spin_csk_angle.setSuffix(" deg")
+        self.spin_csk_angle.setToolTip("Included angle of the countersink cone (90 deg for metric flat heads)")
+        self.form.addRow("Countersink angle:", self.spin_csk_angle)
+        self.chk_drill_point = QCheckBox("118 deg drill point at the bottom", self)
+        self.form.addRow("Drill point:", self.chk_drill_point)
+        self.cmb_hole_direction = QComboBox(self)
+        for d, text in HOLE_DIRECTION_LABELS:
+            self.cmb_hole_direction.addItem(text, d.value)
+        self.cmb_hole_direction.setToolTip("Reverse goes against the sketch normal (into the body for a face sketch)")
+        self.form.addRow("Direction:", self.cmb_hole_direction)
+        pos_row = QWidget(self)
+        pv = QVBoxLayout(pos_row)
+        pv.setContentsMargins(0, 0, 0, 0)
+        self.positions_label = QLabel("", pos_row)
+        self.positions_label.setWordWrap(True)
+        pv.addWidget(self.positions_label)
+        pb = QHBoxLayout()
+        self.btn_hole_pick_face = QPushButton("Pick Face", pos_row)
+        self.btn_hole_pick_face.setToolTip("Click a planar face in the view, then click where each hole goes")
+        self.btn_hole_pick_face.clicked.connect(self.pick_face_requested.emit)
+        self.btn_remove_last = QPushButton("Remove Last", pos_row)
+        self.btn_remove_last.clicked.connect(self.remove_last_position_requested.emit)
+        self.btn_clear_positions = QPushButton("Clear", pos_row)
+        self.btn_clear_positions.clicked.connect(self.clear_positions_requested.emit)
+        for b in (self.btn_hole_pick_face, self.btn_remove_last, self.btn_clear_positions):
+            pb.addWidget(b)
+        pv.addLayout(pb)
+        self.positions_row = pos_row
+        self.form.addRow("Positions:", pos_row)
+
+        # Fillet / chamfer rows (Phase 3B run 2)
+        self.spin_radius = self._length_spin()
+        self.form.addRow("Radius:", self.spin_radius)
+        self.spin_edge_distance = self._length_spin()
+        self.spin_edge_distance.setToolTip("Equal distance on both faces")
+        self.form.addRow("Distance:", self.spin_edge_distance)
+        edges_row = QWidget(self)
+        ev = QVBoxLayout(edges_row)
+        ev.setContentsMargins(0, 0, 0, 0)
+        self.edge_list = QListWidget(edges_row)
+        self.edge_list.setMinimumHeight(90)
+        ev.addWidget(self.edge_list)
+        eb = QHBoxLayout()
+        self.btn_remove_edge = QPushButton("Remove", edges_row)
+        self.btn_remove_edge.setToolTip("Remove the edge selected in the list")
+        self.btn_remove_edge.clicked.connect(self._on_remove_edge)
+        self.btn_clear_edges = QPushButton("Clear", edges_row)
+        self.btn_clear_edges.clicked.connect(self.clear_edges_requested.emit)
+        eb.addWidget(self.btn_remove_edge)
+        eb.addWidget(self.btn_clear_edges)
+        ev.addLayout(eb)
+        self.edge_hint_label = QLabel(EDGE_HINT, edges_row)
+        self.edge_hint_label.setWordWrap(True)
+        self.edge_hint_label.setStyleSheet("color:#9AA5B1;")
+        ev.addWidget(self.edge_hint_label)
+        self.edges_row = edges_row
+        self.form.addRow("Edges:", edges_row)
+
         self.error_label = QLabel("", self)
         self.error_label.setWordWrap(True)
         self.error_label.setStyleSheet("color:#EF5350; font-weight:600;")
@@ -157,6 +278,35 @@ class SolidFeaturePanel(QWidget):
             cmb.currentIndexChanged.connect(self._changed)
         for spin in (self.spin_distance, self.spin_draft, self.spin_angle):
             spin.valueChanged.connect(self._changed)
+        # run 2
+        for cmb in (self.cmb_hole_extent, self.cmb_hole_direction):
+            cmb.currentIndexChanged.connect(self._changed)
+        for spin in (*self.hole_spins.values(), self.spin_csk_angle, self.spin_radius, self.spin_edge_distance):
+            spin.valueChanged.connect(self._changed)
+        self.chk_drill_point.toggled.connect(self._changed)
+        self.cmb_hole_type.currentIndexChanged.connect(self._on_hole_type)
+        self.cmb_size.activated.connect(self._on_preset)
+        self.cmb_fit.activated.connect(self._on_preset)
+        self.edge_list.currentRowChanged.connect(lambda _row: self._update_edge_buttons())
+        self._has_placement = False
+        # run 2: fields the user changed since the last (re)load; only these are sent (``values``)
+        self._touched: set[str] = set()
+        self.cmb_hole_extent.currentIndexChanged.connect(lambda *_: self._touch("extent"))
+        self.cmb_hole_direction.currentIndexChanged.connect(lambda *_: self._touch("direction"))
+        self.chk_drill_point.toggled.connect(lambda *_: self._touch("drill_point"))
+        self.spin_csk_angle.valueChanged.connect(lambda *_: self._touch("csk_angle"))
+        for key, spin in self.hole_spins.items():
+            spin.valueChanged.connect(lambda *_, k=key: self._touch(k))
+        self.spin_radius.valueChanged.connect(lambda *_: self._touch("fillet"))
+        self.spin_edge_distance.valueChanged.connect(lambda *_: self._touch("chamfer"))
+        self._can_place = False
+        self._update_rows()
+
+    def _length_spin(self) -> QDoubleSpinBox:
+        spin = QDoubleSpinBox(self)
+        spin.setDecimals(3)
+        spin.setKeyboardTracking(True)
+        return spin
 
     # -- loading ----------------------------------------------------------------------------------------------------
 
@@ -222,6 +372,182 @@ class SolidFeaturePanel(QWidget):
         finally:
             self._loading = False
 
+    def _begin_load(self, kind: str, units: DocumentUnits, title: str, sketch_name: str, note: str) -> None:
+        self.kind = kind
+        self._units = units
+        self.title_label.setText(f"<b>{title}</b>")
+        self.sketch_label.setText(f"Sketch: {sketch_name}" if sketch_name else "")
+        self.note_label.setText(note)
+        self.note_label.setVisible(bool(note))
+        self._exact.clear()
+        self._shown.clear()
+        u = units.display_unit
+        min_disp = 0.001 if u == Unit.INCH else units.to_display(Length.from_mm(0.01))
+        for spin in (*self.hole_spins.values(), self.spin_radius, self.spin_edge_distance):
+            spin.setSuffix(f" {u.value}")
+            spin.setRange(min_disp, units.to_display(Length.from_mm(100000.0)))
+            spin.setSingleStep(0.5 if u == Unit.MM else 0.02)
+        self.error_label.setText("")
+        self.warning_label.setText("")
+
+    def load_hole(
+        self,
+        feature: HoleFeature,
+        units: DocumentUnits,
+        *,
+        title: str,
+        sketch_name: str = "",
+        positions: str = "",
+        can_place: bool = False,
+        has_placement: bool = False,
+        custom_note: str = "",
+        note: str = "",
+    ) -> None:
+        """Show a hole's fields (no change signals while loading). ``can_place``: a new hole (Pick Face offered);
+        ``has_placement``: holes placed by clicking (Remove Last / Clear offered)."""
+        self._loading = True
+        try:
+            self._begin_load("hole", units, title, sketch_name, note)
+            self._fill_hole_fields(feature)
+            self.set_positions(positions, can_place=can_place, has_placement=has_placement)
+            self.set_custom_note(custom_note)
+            self._update_rows()
+        finally:
+            self._loading = False
+
+    def refresh_hole_fields(self, feature: HoleFeature, custom_note: str | None = None) -> None:
+        """Show the hole's current fields again (after a preset / type change), without change signals."""
+        self._loading = True
+        try:
+            self._fill_hole_fields(feature)
+            if custom_note is not None:
+                self.set_custom_note(custom_note)
+            self._update_rows()
+        finally:
+            self._loading = False
+
+    def _fill_hole_fields(self, f: HoleFeature) -> None:
+        units = self._units
+        self._touched.clear()  # the fields show the session's values again
+        self._set_combo(self.cmb_hole_type, f.hole_type.value)
+        self._set_combo(self.cmb_hole_extent, f.extent.value)
+        self._set_combo(self.cmb_hole_direction, f.direction.value)
+        self._set_preset_combo(self.cmb_size, f.size, f.size or "(custom)")
+        self._set_preset_combo(self.cmb_fit, f.fit, FITS.get(f.fit, f.fit) if f.fit else "(custom)")
+        for key, spin in self.hole_spins.items():
+            value: Length | None = getattr(f, key)
+            shown = value if value is not None else self._placeholder_length(f, key)
+            spin.setValue(units.to_display(shown))
+            self._remember(key, value.mm if value is not None else None, spin.value())
+        self.spin_csk_angle.setValue(f.csk_angle.degrees)
+        self._remember("csk_angle", f.csk_angle.degrees, self.spin_csk_angle.value())
+        self.chk_drill_point.setChecked(bool(f.drill_point))
+
+    @staticmethod
+    def _placeholder_length(f: HoleFeature, key: str) -> Length:
+        """What an unset optional dimension shows (it is only stored once the user changes it)."""
+        d = f.diameter.mm
+        mm = {"cbore_diameter": 1.8 * d, "cbore_depth": d, "csk_diameter": 2.0 * d}.get(key, d)
+        return Length.from_mm(max(mm, 0.01))
+
+    @staticmethod
+    def _set_preset_combo(cmb: QComboBox, data: str, text: str) -> None:
+        """Select ``data``; a value the list does not offer (a custom hole) gets its own first item."""
+        idx = cmb.findData(data)
+        extra = cmb.findData("__other__")
+        if idx < 0:
+            if extra < 0:
+                cmb.insertItem(0, text, "__other__")
+                extra = 0
+            else:
+                cmb.setItemText(extra, text)
+            cmb.setItemData(extra, "__other__")
+            cmb.setCurrentIndex(extra)
+            return
+        if extra >= 0:
+            cmb.removeItem(extra)
+            idx = cmb.findData(data)
+        cmb.setCurrentIndex(idx)
+
+    def set_positions(self, text: str, *, can_place: bool | None = None, has_placement: bool | None = None) -> None:
+        """The hole positions line ("Sketch 2: 4 holes" / "On Face #3: 2 holes - click to add")."""
+        if can_place is not None:
+            self._can_place = can_place
+        if has_placement is not None:
+            self._has_placement = has_placement
+        self.positions_label.setText(text)
+        self.btn_hole_pick_face.setVisible(self._can_place)
+        self.btn_remove_last.setVisible(self._has_placement)
+        self.btn_clear_positions.setVisible(self._has_placement)
+
+    def set_position_buttons(self, *, can_remove: bool) -> None:
+        self.btn_remove_last.setEnabled(can_remove)
+        self.btn_clear_positions.setEnabled(can_remove)
+
+    def set_custom_note(self, text: str) -> None:
+        """The "Custom" note (the dimensions no longer match the preset); "" hides it."""
+        self.custom_label.setText(text)
+        if self.kind == "hole":
+            self.form.setRowVisible(self.custom_label, bool(text))
+
+    def load_edges(
+        self,
+        feature: FilletFeature | ChamferFeature,
+        units: DocumentUnits,
+        *,
+        title: str,
+        labels: Sequence[str] = (),
+        note: str = "",
+    ) -> None:
+        """Show a fillet's radius / a chamfer's distance and its picked edges (no change signals while loading)."""
+        self._loading = True
+        try:
+            kind = "fillet" if isinstance(feature, FilletFeature) else "chamfer"
+            self._begin_load(kind, units, title, "", note)
+            self._touched.clear()
+            spin = self.spin_radius if kind == "fillet" else self.spin_edge_distance
+            value = feature.radius if isinstance(feature, FilletFeature) else feature.distance
+            spin.setValue(units.to_display(value))
+            self._remember(kind, value.mm, spin.value())
+            self.set_edges(labels)
+            self._update_rows()
+        finally:
+            self._loading = False
+
+    def set_edges(self, labels: Sequence[str]) -> None:
+        """Show the picked edges (list order = the session's)."""
+        row = self.edge_list.currentRow()
+        self.edge_list.clear()
+        for i, text in enumerate(labels):
+            self.edge_list.addItem(f"{i + 1}. {text}")
+        if labels:
+            self.edge_list.setCurrentRow(min(max(row, 0), len(labels) - 1) if row >= 0 else -1)
+        self._update_edge_buttons()
+
+    def edge_labels(self) -> list[str]:
+        return [self.edge_list.item(i).text() for i in range(self.edge_list.count())]
+
+    def _update_edge_buttons(self) -> None:
+        self.btn_remove_edge.setEnabled(self.edge_list.currentRow() >= 0)
+        self.btn_clear_edges.setEnabled(self.edge_list.count() > 0)
+
+    def _on_remove_edge(self) -> None:
+        row = self.edge_list.currentRow()
+        if row >= 0:
+            self.remove_edge_requested.emit(row)
+
+    def _on_hole_type(self, *_: object) -> None:
+        if self._loading:
+            return
+        self._update_rows()
+        self.hole_type_changed.emit(str(self.cmb_hole_type.currentData()))
+
+    def _on_preset(self, *_: object) -> None:
+        size, fit = self.cmb_size.currentData(), self.cmb_fit.currentData()
+        if self._loading or size == "__other__" or fit == "__other__":
+            return
+        self.preset_requested.emit(str(size), str(fit))
+
     @staticmethod
     def _set_combo(cmb: QComboBox, data: str) -> None:
         idx = cmb.findData(data)
@@ -247,7 +573,10 @@ class SolidFeaturePanel(QWidget):
             item.setToolTip("" if enabled else tip)
 
     def _update_rows(self) -> None:
+        if not hasattr(self, "positions_row"):
+            return  # still building the widgets
         extrude = self.kind == "extrude"
+        legacy = self.kind in ("extrude", "revolve")
         extent = self.cmb_extent.currentData()
         op = self.cmb_operation.currentData()
         # Through All goes through an existing body: never with New body (in either order)
@@ -264,14 +593,38 @@ class SolidFeaturePanel(QWidget):
         for w in (self.cmb_extent, self.spin_distance, self.spin_draft, self.face_row):
             self.form.setRowVisible(w, extrude)
         for w in (self.cmb_axis, self.spin_angle):
-            self.form.setRowVisible(w, not extrude)
+            self.form.setRowVisible(w, self.kind == "revolve")
         self.spin_distance.setEnabled(extent == ExtrudeExtent.BLIND.value)
         self.form.setRowVisible(self.face_row, extrude and extent == ExtrudeExtent.UP_TO_FACE.value)
+        for w in (self.cmb_direction, self.cmb_operation):
+            self.form.setRowVisible(w, legacy)
+        # hole rows: the ones the type and the extent use
+        hole = self.kind == "hole"
+        ht = self.cmb_hole_type.currentData()
+        blind = self.cmb_hole_extent.currentData() == ExtrudeExtent.BLIND.value
+        cbore = ht == HoleType.COUNTERBORE.value
+        csk = ht == HoleType.COUNTERSINK.value
+        for w in (self.cmb_hole_type, self.cmb_size, self.cmb_fit, self.cmb_hole_extent, self.cmb_hole_direction,
+                  self.hole_spins["diameter"], self.positions_row):
+            self.form.setRowVisible(w, hole)
+        self.form.setRowVisible(self.custom_label, hole and bool(self.custom_label.text()))
+        self.form.setRowVisible(self.hole_spins["depth"], hole and blind)
+        self.form.setRowVisible(self.chk_drill_point, hole and blind)
+        self.form.setRowVisible(self.hole_spins["cbore_diameter"], hole and cbore)
+        self.form.setRowVisible(self.hole_spins["cbore_depth"], hole and cbore)
+        self.form.setRowVisible(self.hole_spins["csk_diameter"], hole and csk)
+        self.form.setRowVisible(self.spin_csk_angle, hole and csk)
+        # fillet / chamfer rows
+        self.form.setRowVisible(self.spin_radius, self.kind == "fillet")
+        self.form.setRowVisible(self.spin_edge_distance, self.kind == "chamfer")
+        self.form.setRowVisible(self.edges_row, self.kind in ("fillet", "chamfer"))
 
     # -- values -----------------------------------------------------------------------------------------------------
 
     def values(self) -> dict[str, Any]:
         """The fields for ``SolidFeatureSession.update`` (mm / degrees / enum values / an AxisChoice)."""
+        if self.kind in RUN2_KINDS:
+            return self._run2_values()
         out: dict[str, Any] = {
             "direction": self.cmb_direction.currentData(),
             "operation": self.cmb_operation.currentData(),
@@ -288,6 +641,47 @@ class SolidFeaturePanel(QWidget):
             elif 0 <= idx < len(self._axis_choices):
                 out["axis"] = self._axis_choices[idx]
         return out
+
+    def _spin_mm(self, spin: QDoubleSpinBox) -> float:
+        return Length.from_value(spin.value(), self._units.display_unit).mm
+
+    def _run2_values(self) -> dict[str, Any]:
+        """Only the fields the user changed since the panel was (re)loaded (the session keeps every other value
+        exactly; display rounding never reaches it). Hole: extent / direction / drill point and the dimensions
+        (a spin box shown again at its loaded value sends the exact stored value); the type is not here: a type
+        change is sent on its own (``hole_type_changed``). Fillet: ``radius``; chamfer: ``distance`` (mm)."""
+        t = self._touched
+        if self.kind == "fillet":
+            if "fillet" not in t:
+                return {}
+            return {"radius": self._value("fillet", self.spin_radius.value(), self._spin_mm(self.spin_radius))}
+        if self.kind == "chamfer":
+            if "chamfer" not in t:
+                return {}
+            spin = self.spin_edge_distance
+            return {"distance": self._value("chamfer", spin.value(), self._spin_mm(spin))}
+        out: dict[str, Any] = {}
+        if "extent" in t:
+            out["extent"] = self.cmb_hole_extent.currentData()
+        if "direction" in t:
+            out["direction"] = self.cmb_hole_direction.currentData()
+        if "drill_point" in t:
+            out["drill_point"] = self.chk_drill_point.isChecked()
+        if "csk_angle" in t:
+            out["csk_angle"] = self._value("csk_angle", self.spin_csk_angle.value(), float(self.spin_csk_angle.value()))
+        for key, spin in self.hole_spins.items():
+            if key in t:
+                out[key] = self._value(key, spin.value(), self._spin_mm(spin))
+        return out
+
+    def _touch(self, key: str) -> None:
+        if not self._loading:
+            self._touched.add(key)
+
+    def hole_size_fit(self) -> tuple[str, str]:
+        """The size / fit shown ("" for a custom one)."""
+        size, fit = self.cmb_size.currentData(), self.cmb_fit.currentData()
+        return ("" if size == "__other__" else str(size)), ("" if fit == "__other__" else str(fit))
 
     def distance_mm(self) -> float:
         return Length.from_value(self.spin_distance.value(), self._units.display_unit).mm
@@ -306,6 +700,7 @@ class SolidFeaturePanel(QWidget):
         self._loading = True
         try:
             self._set_combo(self.cmb_direction, ExtrudeDirection(direction).value)
+            self._set_combo(self.cmb_hole_direction, ExtrudeDirection(direction).value)  # (run 2: hole)
         finally:
             self._loading = False
 
@@ -313,25 +708,39 @@ class SolidFeaturePanel(QWidget):
         self.face_label.setText(text or "(no face picked)")
 
     def set_picking_face(self, picking: bool) -> None:
-        self.btn_pick_face.setText("Picking... (Esc stops)" if picking else "Pick Face")
-        self.btn_pick_face.setEnabled(not picking)
+        for btn in (self.btn_pick_face, self.btn_hole_pick_face):
+            btn.setText("Picking... (Esc stops)" if picking else "Pick Face")
+            btn.setEnabled(not picking)
+
+    def set_hint(self, text: str) -> None:
+        """Not an error, a next step (no positions / edges yet): shown in place of the result, OK disabled."""
+        self.error_label.setText("")
+        self.warning_label.setText("")
+        self.hint_label.setText(f"{text}\nEnter = OK, Esc = Cancel" if text else "Enter = OK, Esc = Cancel")
+        self.btn_ok.setEnabled(False)
 
     def set_result(self, result: PreviewResult) -> None:
         """Show the preview's outcome: red error text (OK disabled while the feature itself fails), amber warning."""
+        self.hint_label.setText("Enter = OK, Esc = Cancel")
         self.error_label.setText(result.message)
         warnings = result.warnings
         self.warning_label.setText("Warning: " + "\n".join(warnings) if warnings else "")
         self.btn_ok.setEnabled(result.ok)
 
     def focus_value(self) -> None:
-        """Typed value: the distance (extrude) or angle (revolve) field takes the focus, its text selected."""
-        spin = self.spin_distance if self.kind == "extrude" else self.spin_angle
+        """Typed value: the distance (extrude) or angle (revolve) field takes the focus, its text selected (hole:
+        the diameter; fillet: the radius; chamfer: the distance)."""
+        spin = {
+            "extrude": self.spin_distance, "revolve": self.spin_angle, "hole": self.hole_spins["diameter"],
+            "fillet": self.spin_radius, "chamfer": self.spin_edge_distance,
+        }.get(self.kind, self.spin_distance)
         spin.setFocus(Qt.FocusReason.OtherFocusReason)
         spin.selectAll()
 
     def flush_edits(self) -> None:
         """Commit text still being typed in the spin boxes (Enter = OK reads the typed value)."""
-        for spin in (self.spin_distance, self.spin_draft, self.spin_angle):
+        for spin in (self.spin_distance, self.spin_draft, self.spin_angle, *self.hole_spins.values(),
+                     self.spin_csk_angle, self.spin_radius, self.spin_edge_distance):
             spin.interpretText()
 
     def request_preview_now(self) -> None:

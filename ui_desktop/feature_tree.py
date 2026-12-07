@@ -13,9 +13,14 @@ from cad_core.modeling.features import (
     ExtrudeFeature,
     Feature,
     FilletFeature,
+    HoleFeature,
     RevolveFeature,
     SketchFeature,
 )
+
+#: Feature kinds that open the feature panel on double-click / Edit Feature... (Phase 3B; run 2: hole / fillet /
+#: chamfer)
+EDITABLE_KINDS = ("extrude", "revolve", "hole", "fillet", "chamfer")
 
 
 class FeatureTreeWidget(QWidget):
@@ -23,7 +28,7 @@ class FeatureTreeWidget(QWidget):
 
     PLANE_ROLE = Qt.ItemDataRole.UserRole + 1
     BODY_ROLE = Qt.ItemDataRole.UserRole + 2
-    KIND_ROLE = Qt.ItemDataRole.UserRole + 3  # "sketch" | "extrude" | "revolve" | ... (top-level feature items)
+    KIND_ROLE = Qt.ItemDataRole.UserRole + 3  # "sketch" | "extrude" | "revolve" | "hole" | ... (top-level features)
 
     feature_selected = Signal(str)  # feature_id
     feature_suppressed_toggled = Signal(str, bool)  # feature_id, suppressed
@@ -114,7 +119,7 @@ class FeatureTreeWidget(QWidget):
             item = QTreeWidgetItem(root, [f"{prefix} {feat.name}" + (" (hidden)" if hidden_sk else ""), badge])
             item.setData(0, Qt.ItemDataRole.UserRole, feat.id)
             item.setData(0, self.KIND_ROLE, self.feature_kind(feat))
-            if isinstance(feat, (ExtrudeFeature, RevolveFeature)):
+            if self.feature_kind(feat) in EDITABLE_KINDS:
                 item.setToolTip(0, "Double-click to edit this feature")
 
             if feat.suppressed:
@@ -230,7 +235,7 @@ class FeatureTreeWidget(QWidget):
         is_suppressed = item.text(1) == "Suppressed"
 
         menu = QMenu(self)
-        if item.data(0, self.KIND_ROLE) in ("extrude", "revolve"):
+        if item.data(0, self.KIND_ROLE) in EDITABLE_KINDS:
             act_edit = QAction("Edit Feature...", menu)
             act_edit.triggered.connect(lambda: self.feature_edit_requested.emit(feature_id))
             menu.addAction(act_edit)
@@ -257,11 +262,12 @@ class FeatureTreeWidget(QWidget):
 
     @staticmethod
     def feature_kind(feat: Feature) -> str:
-        """"sketch" / "extrude" / "revolve" / "fillet" / "chamfer" / "boolean"."""
+        """"sketch" / "extrude" / "revolve" / "hole" / "fillet" / "chamfer" / "boolean"."""
         return {
             SketchFeature: "sketch",
             ExtrudeFeature: "extrude",
             RevolveFeature: "revolve",
+            HoleFeature: "hole",
             FilletFeature: "fillet",
             ChamferFeature: "chamfer",
             BooleanFeature: "boolean",
@@ -275,6 +281,8 @@ class FeatureTreeWidget(QWidget):
             return "[Cut]" if feat.operation.value == "cut" else "[Extrude]"
         if isinstance(feat, RevolveFeature):
             return "[Revolve]"
+        if isinstance(feat, HoleFeature):
+            return "[Hole]"
         if isinstance(feat, FilletFeature):
             return "[Fillet]"
         if isinstance(feat, ChamferFeature):

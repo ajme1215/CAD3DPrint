@@ -12,7 +12,7 @@ vtkmodules.qt.PyQtImpl = "PySide6"
 
 import vtkmodules.vtkInteractionStyle  # noqa: F401,E402
 import vtkmodules.vtkRenderingOpenGL2  # noqa: F401,E402
-from PySide6.QtCore import QEvent, Signal  # noqa: E402
+from PySide6.QtCore import QEvent, QTimer, Signal  # noqa: E402
 from PySide6.QtWidgets import QVBoxLayout, QWidget  # noqa: E402
 from vtkmodules.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor  # noqa: E402
 from vtkmodules.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray  # noqa: E402
@@ -119,7 +119,13 @@ PREVIEW_TINTS: dict[str, tuple[float, float, float]] = {
     "add": (0.45, 0.80, 0.58),
     "cut": (0.93, 0.56, 0.42),
     "new_body": (0.72, 0.62, 0.95),
+    "modify": (0.36, 0.78, 0.80),  # Phase 3B run 2: fillet / chamfer
 }
+#: Phase 3B run 2: edges picked for a fillet / chamfer (several at once) and the edge under the cursor
+PICKED_EDGE_COLOR = (1.0, 0.30, 0.68)
+HOVER_EDGE_COLOR = (1.0, 0.90, 0.25)
+#: Mouse moves are coalesced: the hover pick runs at most once per this many ms
+HOVER_PICK_MS = 30
 ARROW_COLOR = (1.0, 0.74, 0.15)
 ARROW_HOVER_COLOR = (1.0, 0.95, 0.45)
 ARROW_PICK_PX = 12.0
@@ -131,6 +137,10 @@ class SelectionInfo:
 
     kind: str  # "face" | "edge" | "none"
     entity_id: int  # 0-based B-Rep face_index or edge_index (-1 if none)
+    # Phase 3B run 2: where the click was (display pixels, VTK convention) and the picked world point (mm), when
+    # known (hole centres are placed at the click)
+    display_xy: tuple[float, float] | None = None
+    world_mm: tuple[float, float, float] | None = None
 
 
 class _CadInteractorStyle(vtkInteractorStyleTrackballCamera):
@@ -147,6 +157,9 @@ class _CadInteractorStyle(vtkInteractorStyleTrackballCamera):
     While a solid feature is edited (Phase 3B) the depth arrow can be grabbed: a left press on the arrow
     (``CadViewportWidget.arrow_hit_display``) is forwarded as ``arrow_pressed`` / ``arrow_dragged`` /
     ``arrow_released`` (display coordinates) instead of orbiting; a left drag anywhere else still orbits.
+
+    Phase 3B run 2: while edges are picked for a fillet / chamfer (``CadViewportWidget.edge_hover_enabled``),
+    mouse moves without a button pressed ask the viewport for a (coalesced) hover pick of the edge under the cursor.
     """
 
     DRAG_THRESHOLD_PX = 4.0
@@ -195,6 +208,9 @@ class _CadInteractorStyle(vtkInteractorStyleTrackballCamera):
         if self._vp.arrow_visible and not self._left_down:
             x, y = self.GetInteractor().GetEventPosition()
             self._vp.set_arrow_hover(self._vp.arrow_hit_display(float(x), float(y)))
+        if self._vp.edge_hover_enabled and not self._left_down and self.GetState() == 0:
+            x, y = self.GetInteractor().GetEventPosition()
+            self._vp.queue_hover(float(x), float(y))
         if self._vp.sketch_input_enabled:
             inter = self.GetInteractor()
             x, y = inter.GetEventPosition()
@@ -316,6 +332,7 @@ class CadViewportWidget(QWidget):
     arrow_pressed = Signal(float, float)  # left press on the depth arrow (feature editing): display x, y
     arrow_dragged = Signal(float, float)  # mouse move while the arrow is held
     arrow_released = Signal(float, float)  # left release ending an arrow drag
+    edge_hovered = Signal(int)  # Phase 3B run 2: edge under the cursor while picking edges (-1: none)
 
     def __init__(self, parent: QWidget | None = None, *, init_vtk: bool = True) -> None:
         super().__init__(parent)
@@ -468,6 +485,47 @@ class CadViewportWidget(QWidget):
         self.renderer.AddActor(self._pv_edge_actor)
         self.preview_active = False
         self.preview_operation = ""
+        # Phase 3B run 2: the loaded (document / pick) model stays pickable under the preview. "" = no (the
+        # Extrude / Revolve preview), "faces" = the model is hidden behind the preview but faces / edges can still
+        # be clicked (hole placement), "edges" = also its edges are drawn over the preview (fillet / chamfer edge
+        # picking: the result is shown tinted and every edge of the model you pick on stays visible on top).
+        self.pick_model_mode = ""
+
+        # Picked edges (several at once) and the edge under the cursor (fillet / chamfer)
+        self._picked_edge_poly = vtkPolyData()
+        self._picked_edge_mapper = vtkPolyDataMapper()
+        self._picked_edge_mapper.SetInputData(self._picked_edge_poly)
+        self._picked_edge_mapper.ScalarVisibilityOff()
+        self._picked_edge_mapper.SetResolveCoincidentTopologyToPolygonOffset()
+        self._picked_edge_mapper.SetRelativeCoincidentTopologyLineOffsetParameters(-4, -4)
+        self._picked_edge_actor = vtkActor()
+        self._picked_edge_actor.SetMapper(self._picked_edge_mapper)
+        self._picked_edge_actor.GetProperty().SetColor(*PICKED_EDGE_COLOR)
+        self._picked_edge_actor.GetProperty().SetLineWidth(4.5)
+        self._picked_edge_actor.PickableOff()
+        self._picked_edge_actor.VisibilityOff()
+        self._hover_edge_poly = vtkPolyData()
+        self._hover_edge_mapper = vtkPolyDataMapper()
+        self._hover_edge_mapper.SetInputData(self._hover_edge_poly)
+        self._hover_edge_mapper.ScalarVisibilityOff()
+        self._hover_edge_mapper.SetResolveCoincidentTopologyToPolygonOffset()
+        self._hover_edge_mapper.SetRelativeCoincidentTopologyLineOffsetParameters(-5, -5)
+        self._hover_edge_actor = vtkActor()
+        self._hover_edge_actor.SetMapper(self._hover_edge_mapper)
+        self._hover_edge_actor.GetProperty().SetColor(*HOVER_EDGE_COLOR)
+        self._hover_edge_actor.GetProperty().SetLineWidth(3.5)
+        self._hover_edge_actor.PickableOff()
+        self._hover_edge_actor.VisibilityOff()
+        self.renderer.AddActor(self._picked_edge_actor)
+        self.renderer.AddActor(self._hover_edge_actor)
+        self.picked_edges: tuple[int, ...] = ()
+        self.hover_edge: int | None = None
+        self.edge_hover_enabled = False
+        self._hover_pos: tuple[float, float] | None = None
+        self._hover_timer = QTimer(self)
+        self._hover_timer.setSingleShot(True)
+        self._hover_timer.setInterval(HOVER_PICK_MS)
+        self._hover_timer.timeout.connect(self._flush_hover)
 
         # Depth arrow (extrude distance handle), drawn on the overlay layer so the solid never hides it
         self._arrow_line = vtkLineSource()
@@ -639,6 +697,9 @@ class CadViewportWidget(QWidget):
         if not visible:
             self.clear_selection()
         self._apply_body_display()
+        if self._display_mesh is not None:  # picked / hovered edges follow the body
+            self._picked_edge_actor.SetVisibility(1 if visible and self.picked_edges else 0)
+            self._hover_edge_actor.SetVisibility(1 if visible and self.hover_edge is not None else 0)
         self._render()
 
     @property
@@ -657,7 +718,9 @@ class CadViewportWidget(QWidget):
         self._pv_face_actor.SetVisibility(1 if preview and self._display_mode != "wireframe" else 0)
         self._pv_edge_actor.SetVisibility(1 if preview and self._display_mode != "shaded" else 0)
         if self.preview_active:  # the candidate's model replaces the document's on screen
-            faces_on = edges_on = False
+            faces_on = False
+            # fillet / chamfer edge picking: the pick model's edges stay on top of the tinted result
+            edges_on = edges_on and self.pick_model_mode == "edges"
         self._face_actor.SetVisibility(1 if faces_on else 0)
         self._edge_actor.SetVisibility(1 if edges_on else 0)
         self._face_actor.GetProperty().SetOpacity(self.sketch_body_opacity if sketching else 1.0)
@@ -808,6 +871,10 @@ class CadViewportWidget(QWidget):
     def clear_model(self) -> None:
         """Remove the displayed body (empty part): faces, edges and pick highlights."""
         self._display_mesh = None
+        self.picked_edges = ()
+        self.hover_edge = None
+        self._picked_edge_actor.VisibilityOff()
+        self._hover_edge_actor.VisibilityOff()
         for poly in (self._face_poly, self._edge_poly):
             poly.SetPoints(vtkPoints())
             poly.SetPolys(vtkCellArray())
@@ -820,6 +887,10 @@ class CadViewportWidget(QWidget):
         """Upload a DisplayMesh (vertices, triangles, face_ids, B-Rep edges) to OpenGL."""
         self._display_mesh = mesh
         self.clear_selection()
+        self.picked_edges = ()
+        self.hover_edge = None
+        self._picked_edge_actor.VisibilityOff()
+        self._hover_edge_actor.VisibilityOff()
 
         fill_mesh_polydata(self._face_poly, self._edge_poly, mesh)
 
@@ -828,45 +899,153 @@ class CadViewportWidget(QWidget):
         else:
             self._render()
 
+    def _pick_target_visible(self, actor: vtkActor) -> bool:
+        """Can ``actor`` (the model's faces / edges) be picked? Drawn, or hidden only behind a preview that keeps the
+        model pickable (``pick_model_mode``) while the model is shown and its display mode draws that part."""
+        if actor.GetVisibility():
+            return True
+        if not (self.preview_active and self.pick_model_mode and self.model_visible):
+            return False
+        if actor is self._edge_actor:
+            return self._display_mode in ("shaded_edges", "wireframe")
+        return True
+
+    def pick_entity(
+        self, x: float, y: float, *, edges: bool | None = None, faces: bool | None = None
+    ) -> SelectionInfo:
+        """The B-Rep edge (first) or face of the loaded model under display pixel (x, y), honouring the selection
+        mode unless ``edges`` / ``faces`` say otherwise. No highlight, no signal. A model hidden behind a preview
+        is still picked when ``pick_model_mode`` is set (the actor is shown only for the pick; nothing renders)."""
+        mesh = self._display_mesh
+        none = SelectionInfo(kind="none", entity_id=-1, display_xy=(float(x), float(y)))
+        if mesh is None:
+            return none
+        want_edges = self._selection_mode in {"auto", "edge"} if edges is None else edges
+        want_faces = self._selection_mode in {"auto", "face"} if faces is None else faces
+
+        def pick_on(actor: vtkActor, tol: float) -> tuple[int, tuple[float, float, float]] | None:
+            if not self._pick_target_visible(actor):
+                return None
+            was = actor.GetVisibility()
+            actor.SetVisibility(1)
+            try:
+                self._picker.InitializePickList()
+                self._picker.AddPickList(actor)
+                self._picker.PickFromListOn()
+                self._picker.SetTolerance(tol)
+                if self._picker.Pick(float(x), float(y), 0, self.renderer):
+                    pos = tuple(float(c) for c in self._picker.GetPickPosition())
+                    return int(self._picker.GetCellId()), pos  # type: ignore[return-value]
+                return None
+            finally:
+                self._picker.PickFromListOff()
+                actor.SetVisibility(was)
+
+        if want_edges:
+            hit = pick_on(self._edge_actor, 0.012)
+            if hit is not None and 0 <= hit[0] < len(mesh.edge_ids):
+                return SelectionInfo("edge", int(mesh.edge_ids[hit[0]]), (float(x), float(y)), hit[1])
+        if want_faces:
+            hit = pick_on(self._face_actor, 0.005)
+            if hit is not None and 0 <= hit[0] < len(mesh.face_ids):
+                return SelectionInfo("face", int(mesh.face_ids[hit[0]]), (float(x), float(y)), hit[1])
+        return none
+
     def _handle_pick(self, x: int, y: int) -> None:
         if self._display_mesh is None:
-            self.entity_selected.emit(SelectionInfo(kind="none", entity_id=-1))
+            self.entity_selected.emit(SelectionInfo(kind="none", entity_id=-1, display_xy=(float(x), float(y))))
             return
-
-        picked_edge_id: int | None = None
-        picked_face_id: int | None = None
-
-        if self._selection_mode in {"auto", "edge"} and self._edge_actor.GetVisibility():
-            self._picker.InitializePickList()
-            self._picker.AddPickList(self._edge_actor)
-            self._picker.PickFromListOn()
-            self._picker.SetTolerance(0.012)
-            if self._picker.Pick(x, y, 0, self.renderer):
-                cell_id = self._picker.GetCellId()
-                if 0 <= cell_id < len(self._display_mesh.edge_ids):
-                    picked_edge_id = int(self._display_mesh.edge_ids[cell_id])
-
-        if picked_edge_id is None and self._selection_mode in {"auto", "face"} and self._face_actor.GetVisibility():
-            self._picker.InitializePickList()
-            self._picker.AddPickList(self._face_actor)
-            self._picker.PickFromListOn()
-            self._picker.SetTolerance(0.005)
-            if self._picker.Pick(x, y, 0, self.renderer):
-                cell_id = self._picker.GetCellId()
-                if 0 <= cell_id < len(self._display_mesh.face_ids):
-                    picked_face_id = int(self._display_mesh.face_ids[cell_id])
-
-        self._picker.PickFromListOff()
-
-        if picked_edge_id is not None:
-            self._highlight_edge(picked_edge_id)
-            self.entity_selected.emit(SelectionInfo(kind="edge", entity_id=picked_edge_id))
-        elif picked_face_id is not None:
-            self._highlight_face(picked_face_id)
-            self.entity_selected.emit(SelectionInfo(kind="face", entity_id=picked_face_id))
+        sel = self.pick_entity(x, y)
+        if sel.kind == "edge":
+            self._highlight_edge(sel.entity_id)
+        elif sel.kind == "face":
+            self._highlight_face(sel.entity_id)
         else:
             self.clear_selection()
-            self.entity_selected.emit(SelectionInfo(kind="none", entity_id=-1))
+        self.entity_selected.emit(sel)
+
+    # -- Phase 3B run 2: picked edges, hover pick ----------------------------------------------------------------
+
+    @property
+    def display_mesh(self) -> DisplayMesh | None:
+        """The loaded model's mesh (the document's, or the pick model while a hole / fillet / chamfer is edited)."""
+        return self._display_mesh
+
+    def _edge_lines_polydata(self, poly: vtkPolyData, edge_ids: list[int] | tuple[int, ...]) -> bool:
+        """Fill ``poly`` with the display lines of the given B-Rep edges of the loaded mesh; False when none."""
+        mesh = self._display_mesh
+        lines = np.zeros((0, 2), dtype=np.int64)
+        if mesh is not None and len(edge_ids) and len(mesh.edge_lines):
+            mask = np.isin(np.asarray(mesh.edge_ids), np.asarray(list(edge_ids), dtype=np.int64))
+            lines = mesh.edge_lines[mask]
+        if mesh is None or lines.size == 0:
+            poly.SetPoints(vtkPoints())
+            poly.SetLines(vtkCellArray())
+            poly.Modified()
+            return False
+        pts = vtkPoints()
+        pts.SetData(numpy_to_vtk(np.ascontiguousarray(mesh.edge_points, dtype=np.float64), deep=True))
+        poly.SetPoints(pts)
+        lcells = np.empty((len(lines), 3), dtype=np.int64)
+        lcells[:, 0] = 2
+        lcells[:, 1:] = lines
+        cells = vtkCellArray()
+        cells.ImportLegacyFormat(numpy_to_vtkIdTypeArray(np.ascontiguousarray(lcells.ravel()), deep=True))
+        poly.SetLines(cells)
+        poly.Modified()
+        return True
+
+    def set_picked_edges(self, edge_ids: list[int] | tuple[int, ...]) -> None:
+        """Highlight several B-Rep edges of the loaded model at once (the fillet / chamfer edge list)."""
+        self.picked_edges = tuple(int(e) for e in edge_ids)
+        filled = self._edge_lines_polydata(self._picked_edge_poly, self.picked_edges)
+        self._picked_edge_actor.SetVisibility(1 if filled and self.model_visible else 0)
+        self._render()
+
+    def set_hover_edge(self, edge_id: int | None) -> None:
+        """Pre-highlight the edge under the cursor (None: no hover)."""
+        edge_id = None if edge_id is None or edge_id < 0 else int(edge_id)
+        if edge_id == self.hover_edge:
+            return
+        filled = edge_id is not None and self._edge_lines_polydata(self._hover_edge_poly, [edge_id])
+        self.hover_edge = edge_id if filled else None
+        self._hover_edge_actor.SetVisibility(1 if filled and self.model_visible else 0)
+        self._render()
+
+    def set_edge_hover_enabled(self, enabled: bool) -> None:
+        """Hover pre-highlight of edges on mouse move (only while edges are picked: picking on every move costs)."""
+        self.edge_hover_enabled = bool(enabled)
+        if not enabled:
+            self._hover_timer.stop()
+            self._hover_pos = None
+            self.set_hover_edge(None)
+
+    def queue_hover(self, x: float, y: float) -> None:
+        """Remember the pointer and pick once the moves pause (coalesced: one pick per ``HOVER_PICK_MS``)."""
+        self._hover_pos = (float(x), float(y))
+        if not self._hover_timer.isActive():
+            self._hover_timer.start()
+
+    def _flush_hover(self) -> None:
+        pos, self._hover_pos = self._hover_pos, None
+        if pos is None or not self.edge_hover_enabled:
+            return
+        self.hover_at(*pos)
+
+    def hover_at(self, x: float, y: float) -> int:
+        """Pick the edge under display pixel (x, y) and pre-highlight it; returns its index (-1: none)."""
+        sel = self.pick_entity(x, y, edges=True, faces=False)
+        edge = sel.entity_id if sel.kind == "edge" else -1
+        changed = (None if edge < 0 else edge) != self.hover_edge
+        self.set_hover_edge(edge)
+        if changed:
+            self.edge_hovered.emit(edge)
+        return edge
+
+    def clear_edge_highlights(self) -> None:
+        """No picked-edge or hover highlight."""
+        self.set_hover_edge(None)
+        self.set_picked_edges(())
 
     def _highlight_face(self, face_id: int) -> None:
         assert self._display_mesh is not None
@@ -939,6 +1118,7 @@ class CadViewportWidget(QWidget):
             self.vtk_widget.GetRenderWindow().Render()
 
     def shutdown(self) -> None:
+        self._hover_timer.stop()
         if self._axes_widget is not None:
             self._axes_widget.EnabledOff()
             self._axes_widget = None

@@ -184,6 +184,31 @@ def command_icon(key: str, size: int = 24) -> QIcon:
         p.drawRect(QRectF(pt(14, 7), pt(19, 17)))
         p.drawArc(QRectF(pt(4, 14), pt(20, 22)), 180 * 16, 180 * 16)
         p.drawPolyline([pt(4, 16), pt(4, 19), pt(7, 18)])
+    elif key == "hole":  # Phase 3B run 2: a plate with a drilled (counterbored) hole, in section
+        p.drawLine(pt(2, 7), pt(7, 7))
+        p.drawLine(pt(17, 7), pt(22, 7))
+        p.drawLine(pt(2, 20), pt(22, 20))
+        p.drawLine(pt(2, 7), pt(2, 20))
+        p.drawLine(pt(22, 7), pt(22, 20))
+        p.setPen(QPen(_ACCENT, 1.7 * s))
+        p.drawPolyline([pt(7, 7), pt(7, 11), pt(9.5, 11), pt(9.5, 20)])
+        p.drawPolyline([pt(17, 7), pt(17, 11), pt(14.5, 11), pt(14.5, 20)])
+        p.setPen(QPen(_ACCENT, 1.1 * s, Qt.PenStyle.DashLine))
+        p.drawLine(pt(12, 3), pt(12, 22))
+    elif key in ("solid_fillet", "solid_chamfer"):  # Phase 3B run 2: a block with a rounded / cut edge
+        p.drawPolyline([pt(3, 21), pt(3, 9), pt(9, 3), pt(21, 3), pt(21, 15), pt(15, 21), pt(3, 21)])
+        p.drawLine(pt(15, 21), pt(15, 9))
+        p.drawLine(pt(3, 9), pt(11, 9))
+        p.drawLine(pt(21, 3), pt(18, 6))
+        p.setPen(QPen(_ACCENT, 2.0 * s))
+        if key == "solid_fillet":
+            path = QPainterPath(pt(11, 9))
+            path.quadTo(pt(15, 9), pt(15, 13))
+            p.drawPath(path)
+        else:
+            p.drawLine(pt(11, 9), pt(15, 13))
+        p.drawLine(pt(15, 13), pt(15, 21))
+        p.drawLine(pt(11, 9), pt(17, 3))
     else:
         p.drawRect(QRectF(pt(5, 5), pt(19, 19)))
     p.end()
