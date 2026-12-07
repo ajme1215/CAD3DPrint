@@ -6,33 +6,65 @@ with ``drill_point``, a 118 deg cone. The rebuild (``PartDocument.rebuild``) cut
 ``FeatureError`` messages for bad dimensions (a counterbore not wider than the hole, a counterbore deeper than a
 blind hole, ...), no centres, or holes that miss the body (a warning when only some miss).
 
-Step 0 (interface skeleton): ``hole_centers`` works; ``build_hole`` makes simple straight holes only (blind or
-through all) and ``validate_hole`` checks positive sizes only (slice S1 implements the rest).
+Geometry notes:
+
+- Each tool is one ``BRepPrimAPI_MakeRevol`` of a closed (radius, depth) polygon whose first edge lies on the hole
+  axis, so a hole has exactly one cylindrical wall (plus one counterbore wall, one countersink cone, one drill-point
+  cone or a flat floor).
+- The tool starts exactly on the sketch plane, with no margin behind it: the fuzzy booleans handle the coplanar
+  start face cleanly (one circular edge on the face, no sliver faces), and a tool that started behind the plane
+  would cut into material on the far side of a datum-plane sketch that lies inside a body.
+- Through All ends ``THROUGH_ALL_MARGIN_MM`` beyond the body's far extent along the hole direction (and beyond the
+  counterbore / countersink): there is no material past the far extent, so the margin cannot cut anything extra
+  and the far end never ends coplanar with a face of the body.
+- The tools of holes that cannot overlap (centres more than two tool radii apart) are put in one compound;
+  otherwise they are fused.
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
-from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeWire
-from OCP.TopoDS import TopoDS_Shape
-from OCP.gp import gp_Ax2, gp_Circ, gp_Dir, gp_Pnt
+from OCP.Bnd import Bnd_Box
+from OCP.BRep import BRep_Builder
+from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
+from OCP.BRepBndLib import BRepBndLib
+from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakePolygon
+from OCP.BRepGProp import BRepGProp
+from OCP.BRepPrimAPI import BRepPrimAPI_MakeRevol
+from OCP.GProp import GProp_GProps
+from OCP.IntCurvesFace import IntCurvesFace_ShapeIntersector
+from OCP.TopoDS import TopoDS_Compound, TopoDS_Shape
+from OCP.gp import gp_Ax1, gp_Dir, gp_Lin, gp_Pnt
 
 from cad_core.modeling.errors import FeatureError
-from cad_core.modeling.features import ExtrudeDirection, ExtrudeExtent, HoleFeature, SketchFeature
-from cad_core.modeling.solid_ops import extrude_profile
+from cad_core.modeling.features import ExtrudeDirection, ExtrudeExtent, HoleFeature, HoleType, SketchFeature
+from cad_core.modeling.operations import boolean_fuse
+from cad_core.modeling.solid_ops import _linear_range
 
 #: Included angle (deg) of a drill point
 DRILL_POINT_DEG = 118.0
 #: Two hole centres closer than this (mm) are the same hole
 CENTER_MERGE_TOL_MM = 1e-6
+#: Through All: how far (mm) the tool goes past the body's far extent (nothing to cut there)
+THROUGH_ALL_MARGIN_MM = 1.0
+#: A hole whose tool shares less volume than this (mm^3) with the body misses it (touching only)
+MISS_VOLUME_MM3 = 1e-6
+#: Lengths (mm) closer than this are equal (validation, side tests)
+_TOL_MM = 1e-6
+#: Fuzzy value (mm) of the hit / miss booleans, as in ``operations._run_boolean``
+_FUZZY_MM = 1e-5
 
 
 @dataclass(slots=True)
 class HoleBuild:
     """``build_hole``'s result: the tool to cut, the hole centres used (sketch coordinates) and a warning (e.g.
-    "2 of 4 holes miss the body") or ""."""
+    "2 of 4 holes miss the body") or "".
+
+    ``centers_2d`` lists the centres of the holes that touch the body (the ones the tool cuts), in
+    ``hole_centers`` order; missed holes are left out of the tool and only counted in the warning."""
 
     tool: TopoDS_Shape
     centers_2d: list[tuple[float, float]] = field(default_factory=list)
@@ -73,35 +105,244 @@ def hole_centers(sketch_feature: SketchFeature) -> list[tuple[float, float]]:
     return out
 
 
+# ----------------------------------------------------------------------------------------------------------------
+# Direction
+# ----------------------------------------------------------------------------------------------------------------
+
+
+def _hole_dir(sketch_feature: SketchFeature, direction: ExtrudeDirection) -> tuple[float, float, float]:
+    """Unit hole direction: along the sketch normal for NORMAL, against it otherwise."""
+    n = sketch_feature.plane.normal
+    if direction == ExtrudeDirection.NORMAL:
+        return (n[0], n[1], n[2])
+    return (-n[0], -n[1], -n[2])
+
+
+def _body_sides(
+    sketch_feature: SketchFeature, target: TopoDS_Shape, centers: list[tuple[float, float]]
+) -> tuple[bool, bool]:
+    """(body on the + side, body on the - side) of the sketch plane along the normal lines through ``centers``.
+
+    The body's faces are intersected with each line; a crossing at (about) the plane itself counts for neither
+    side. No crossing at all: falls back to the body's extent along the normal."""
+    plane = sketch_feature.plane
+    n = plane.normal
+    s_min, s_max = _linear_range(target, plane.origin_mm, n)
+    span = max(abs(s_min), abs(s_max)) + 1.0
+    inter = IntCurvesFace_ShapeIntersector()
+    inter.Load(target, 1e-7)
+    plus = minus = hit = False
+    for u, v in centers:
+        c = plane.to_3d_tuple(u, v)
+        inter.Perform(gp_Lin(gp_Pnt(*c), gp_Dir(*n)), -span, span)
+        if not inter.IsDone():
+            continue
+        for i in range(1, inter.NbPnt() + 1):
+            w = inter.WParameter(i)
+            hit = True
+            if w > 1e-6:
+                plus = True
+            elif w < -1e-6:
+                minus = True
+    if not hit:
+        plus = s_max > 1e-6
+        minus = s_min < -1e-6
+    return plus, minus
+
+
 def default_direction(sketch_feature: SketchFeature, target: TopoDS_Shape | None) -> ExtrudeDirection:
     """The side a new hole goes: into the body. A sketch on a face (outward normal) -> REVERSE; a datum-plane sketch:
     the side of the plane the body lies on (REVERSE when it is on both sides or there is no body).
 
-    Step 0: always REVERSE.
+    "The side the body lies on" is looked up along the sketch normal through each hole centre (the body's extent
+    along the normal when no such line meets the body, or the sketch has no centres): body only on the + side ->
+    NORMAL; only on the - side, on both sides (a datum plane inside the body), or no body -> REVERSE. A face sketch
+    gets REVERSE from the same rule (its body is behind the face's outward normal).
     """
-    return ExtrudeDirection.REVERSE
+    if target is None or target.IsNull():
+        return ExtrudeDirection.REVERSE
+    try:
+        plus, minus = _body_sides(sketch_feature, target, hole_centers(sketch_feature))
+    except FeatureError:  # empty body
+        return ExtrudeDirection.REVERSE
+    return ExtrudeDirection.NORMAL if plus and not minus else ExtrudeDirection.REVERSE
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# Validation
+# ----------------------------------------------------------------------------------------------------------------
+
+
+def countersink_depth_mm(feature: HoleFeature) -> float:
+    """Depth (mm) of the countersink cone, from ``csk_diameter`` at the sketch plane down to ``diameter``
+    (0 when the hole has no usable countersink)."""
+    if feature.csk_diameter is None:
+        return 0.0
+    half = 0.5 * feature.csk_angle.degrees
+    if not 0.0 < half < 90.0:
+        return 0.0
+    return max(0.5 * (feature.csk_diameter.mm - feature.diameter.mm), 0.0) / math.tan(math.radians(half))
+
+
+def drill_point_depth_mm(diameter_mm: float) -> float:
+    """Height (mm) of the ``DRILL_POINT_DEG`` cone at the bottom of a blind hole of ``diameter_mm``."""
+    return 0.5 * diameter_mm / math.tan(math.radians(0.5 * DRILL_POINT_DEG))
 
 
 def validate_hole(feature: HoleFeature) -> None:
     """``FeatureError`` (plain words) when the hole's dimensions cannot make a hole.
 
-    Step 0: positive diameter / depth only.
+    Checks: diameter > 0; Blind or Through All only, with a depth > 0 for Blind; Normal or Reverse (not
+    Symmetric); a counterbore hole needs its diameter (larger than the hole) and depth (> 0 and, for a blind hole,
+    less than the hole depth); a countersink hole needs its diameter (larger than the hole), an angle strictly
+    between 0 and 180 deg, and, for a blind hole, a cone less deep than the hole. ``drill_point`` with Through All
+    is not an error: it is ignored (a through hole has no bottom). Counterbore / countersink values on a hole of
+    another type are ignored too.
     """
-    if not feature.diameter.mm > 0.0:
-        raise FeatureError(f"the hole diameter must be greater than zero (got {feature.diameter.mm:g} mm)")
-    if feature.extent == ExtrudeExtent.BLIND and not feature.depth.mm > 0.0:
-        raise FeatureError(f"the hole depth must be greater than zero (got {feature.depth.mm:g} mm)")
+    d = feature.diameter.mm
+    if not d > 0.0:
+        raise FeatureError(f"the hole diameter must be greater than zero (got {d:g} mm)")
     if feature.extent not in (ExtrudeExtent.BLIND, ExtrudeExtent.THROUGH_ALL):
         raise FeatureError("a hole is either Blind (a depth) or Through All")
+    blind = feature.extent == ExtrudeExtent.BLIND
+    depth = feature.depth.mm
+    if blind and not depth > 0.0:
+        raise FeatureError(f"the hole depth must be greater than zero (got {depth:g} mm)")
     if feature.direction == ExtrudeDirection.SYMMETRIC:
         raise FeatureError("a hole goes one way: choose Normal or Reverse")
+    if feature.hole_type == HoleType.COUNTERBORE:
+        if feature.cbore_diameter is None or feature.cbore_depth is None:
+            raise FeatureError("a counterbore hole needs the counterbore diameter and depth")
+        cd, ch = feature.cbore_diameter.mm, feature.cbore_depth.mm
+        if not cd > d + _TOL_MM:
+            raise FeatureError(
+                f"the counterbore diameter ({cd:g} mm) must be larger than the hole diameter ({d:g} mm)"
+            )
+        if not ch > 0.0:
+            raise FeatureError(f"the counterbore depth must be greater than zero (got {ch:g} mm)")
+        if blind and not ch < depth - _TOL_MM:
+            raise FeatureError(f"the counterbore depth ({ch:g} mm) must be less than the hole depth ({depth:g} mm)")
+    elif feature.hole_type == HoleType.COUNTERSINK:
+        if feature.csk_diameter is None:
+            raise FeatureError("a countersink hole needs the countersink diameter")
+        kd, ang = feature.csk_diameter.mm, feature.csk_angle.degrees
+        if not kd > d + _TOL_MM:
+            raise FeatureError(
+                f"the countersink diameter ({kd:g} mm) must be larger than the hole diameter ({d:g} mm)"
+            )
+        if not 0.0 < ang < 180.0:
+            raise FeatureError(f"the countersink angle must be between 0 and 180 degrees (got {ang:g} deg)")
+        kh = countersink_depth_mm(feature)
+        if blind and not kh < depth - _TOL_MM:
+            raise FeatureError(
+                f"the countersink is {kh:.3g} mm deep, deeper than the hole ({depth:g} mm): "
+                "make the hole deeper, the countersink smaller or its angle wider"
+            )
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# Tool
+# ----------------------------------------------------------------------------------------------------------------
+
+
+def _profile(feature: HoleFeature, end_mm: float) -> list[tuple[float, float]]:
+    """The half-section (radius, depth along the hole direction) of one hole, starting at the axis on the sketch
+    plane; the closing edge runs back up the axis. ``end_mm``: where the full-diameter shaft ends."""
+    r = 0.5 * feature.diameter.mm
+    pts: list[tuple[float, float]] = [(0.0, 0.0)]
+    cbore = feature.cbore_diameter is not None and feature.cbore_depth is not None
+    if feature.hole_type == HoleType.COUNTERBORE and cbore:
+        assert feature.cbore_diameter is not None and feature.cbore_depth is not None
+        rc, hc = 0.5 * feature.cbore_diameter.mm, feature.cbore_depth.mm
+        pts += [(rc, 0.0), (rc, hc), (r, hc)]
+    elif feature.hole_type == HoleType.COUNTERSINK and feature.csk_diameter is not None:
+        pts += [(0.5 * feature.csk_diameter.mm, 0.0), (r, countersink_depth_mm(feature))]
+    else:
+        pts.append((r, 0.0))
+    pts.append((r, end_mm))
+    if feature.drill_point and feature.extent == ExtrudeExtent.BLIND:
+        pts.append((0.0, end_mm + drill_point_depth_mm(feature.diameter.mm)))
+    else:
+        pts.append((0.0, end_mm))
+    return pts
+
+
+def _tool_radius(feature: HoleFeature) -> float:
+    r = 0.5 * feature.diameter.mm
+    if feature.hole_type == HoleType.COUNTERBORE and feature.cbore_diameter is not None:
+        r = max(r, 0.5 * feature.cbore_diameter.mm)
+    elif feature.hole_type == HoleType.COUNTERSINK and feature.csk_diameter is not None:
+        r = max(r, 0.5 * feature.csk_diameter.mm)
+    return r
+
+
+def _revolve(
+    profile: list[tuple[float, float]],
+    center: tuple[float, float, float],
+    axis: tuple[float, float, float],
+    radial: tuple[float, float, float],
+) -> TopoDS_Shape:
+    poly = BRepBuilderAPI_MakePolygon()
+    for r, s in profile:
+        poly.Add(gp_Pnt(*(center[i] + s * axis[i] + r * radial[i] for i in range(3))))
+    poly.Close()
+    face = BRepBuilderAPI_MakeFace(poly.Wire(), True).Face()
+    revol = BRepPrimAPI_MakeRevol(face, gp_Ax1(gp_Pnt(*center), gp_Dir(*axis)), 2.0 * math.pi, True)
+    revol.Build()
+    if not revol.IsDone():
+        raise FeatureError("the hole shape could not be made: check the hole dimensions")
+    return revol.Shape()
+
+
+def _volume(shape: TopoDS_Shape) -> float:
+    props = GProp_GProps()
+    BRepGProp.VolumeProperties_s(shape, props)
+    return abs(float(props.Mass()))
+
+
+def _touches(target: TopoDS_Shape, target_box: Bnd_Box, tool: TopoDS_Shape) -> bool:
+    """Does ``tool`` share material (more than ``MISS_VOLUME_MM3``) with ``target``? Touching only is a miss."""
+    box = Bnd_Box()
+    BRepBndLib.Add_s(tool, box)
+    if target_box.IsOut(box):
+        return False
+    common = BRepAlgoAPI_Common(target, tool)
+    common.SetFuzzyValue(_FUZZY_MM)
+    common.Build()
+    if not common.IsDone() or common.Shape().IsNull():
+        return False
+    return _volume(common.Shape()) > MISS_VOLUME_MM3
+
+
+def _combine(tools: list[TopoDS_Shape], centers_3d: list[tuple[float, float, float]], radius: float) -> TopoDS_Shape:
+    """One shape of all tools: a compound when no two can overlap, else their fusion."""
+    if len(tools) == 1:
+        return tools[0]
+    reach = 2.0 * radius + 1e-3
+    disjoint = all(
+        math.dist(centers_3d[i], centers_3d[j]) > reach
+        for i in range(len(centers_3d))
+        for j in range(i + 1, len(centers_3d))
+    )
+    if disjoint:
+        comp = TopoDS_Compound()
+        builder = BRep_Builder()
+        builder.MakeCompound(comp)
+        for t in tools:
+            builder.Add(comp, t)
+        return comp
+    out = tools[0]
+    for t in tools[1:]:
+        out = boolean_fuse(out, t)
+    return out
 
 
 def build_hole(sketch_feature: SketchFeature, feature: HoleFeature, target: TopoDS_Shape | None) -> HoleBuild:
     """The tool solid of ``feature`` on ``sketch_feature`` (solved, plane already resolved) for body ``target``.
 
-    Raises ``FeatureError`` when the sketch has no hole centres, the dimensions are invalid, Through All has no body,
-    or every hole misses the body. Step 0: simple straight holes only.
+    Raises ``FeatureError`` when the dimensions are invalid (``validate_hole``), the sketch has no hole centres,
+    there is no body, or every hole misses the body. When only some miss, they are left out and ``warning`` says
+    how many ("2 of 4 holes miss the body").
     """
     validate_hole(feature)
     centers = hole_centers(sketch_feature)
@@ -109,32 +350,82 @@ def build_hole(sketch_feature: SketchFeature, feature: HoleFeature, target: Topo
         raise FeatureError(
             f"Sketch '{sketch_feature.name}' has no hole positions: draw a circle (or a point) where each hole goes"
         )
+    if target is None or target.IsNull():
+        raise FeatureError("A hole needs a body to cut into: extrude or revolve a solid first")
     plane = sketch_feature.plane
-    n = plane.normal
-    faces = []
-    r = 0.5 * feature.diameter.mm
+    axis = _hole_dir(sketch_feature, feature.direction)
+    if feature.extent == ExtrudeExtent.THROUGH_ALL:
+        _, s_far = _linear_range(target, plane.origin_mm, axis)
+        extra = 0.0
+        if feature.hole_type == HoleType.COUNTERBORE and feature.cbore_depth is not None:
+            extra = feature.cbore_depth.mm
+        elif feature.hole_type == HoleType.COUNTERSINK:
+            extra = countersink_depth_mm(feature)
+        end = max(s_far, extra, 0.0) + THROUGH_ALL_MARGIN_MM
+    else:
+        end = feature.depth.mm
+    profile = _profile(feature, end)
+
+    target_box = Bnd_Box()
+    BRepBndLib.Add_s(target, target_box)
+    target_box.Enlarge(_FUZZY_MM)
+    tools: list[TopoDS_Shape] = []
+    used: list[tuple[float, float]] = []
+    used_3d: list[tuple[float, float, float]] = []
     for u, v in centers:
         c = plane.to_3d_tuple(u, v)
-        circ = gp_Circ(gp_Ax2(gp_Pnt(*c), gp_Dir(*n)), r)
-        wire = BRepBuilderAPI_MakeWire(BRepBuilderAPI_MakeEdge(circ).Edge()).Wire()
-        faces.append(BRepBuilderAPI_MakeFace(wire, True).Face())
-    tool = extrude_profile(
-        faces,
-        plane,
-        distance_mm=feature.depth.mm,
-        direction=feature.direction,
-        extent=feature.extent,
-        target=target,
-    )
-    return HoleBuild(tool=tool, centers_2d=centers)
+        tool = _revolve(profile, c, axis, plane.x_dir)
+        if _touches(target, target_box, tool):
+            tools.append(tool)
+            used.append((u, v))
+            used_3d.append(c)
+    if not tools:
+        raise FeatureError("None of the holes touch the body: check the sketch's position and the hole direction")
+    missed = len(centers) - len(tools)
+    warning = f"{missed} of {len(centers)} holes miss the body" if missed else ""
+    return HoleBuild(tool=_combine(tools, used_3d, _tool_radius(feature)), centers_2d=used, warning=warning)
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# Text
+# ----------------------------------------------------------------------------------------------------------------
+
+
+def _fmt_len(mm: float, units: Any) -> str:
+    """A length for text: display units when ``units`` (a ``DocumentUnits``) is given, trailing zeros dropped."""
+    if units is None:
+        value, suffix, decimals = mm, "mm", 3
+    else:
+        value = units.to_display(mm)
+        suffix = units.display_unit.suffix
+        decimals = 3 if suffix == "mm" else 4
+    text = f"{round(value, decimals):.{decimals}f}".rstrip("0").rstrip(".")
+    return f"{'0' if text in ('', '-0') else text} {suffix}"
 
 
 def describe_hole(feature: HoleFeature, count: int | None = None, units: Any = None) -> str:
-    """Short text for the tree / status bar, e.g. "4 x M3 clearance (normal), 3.4 mm through all".
-
-    Step 0: minimal.
+    """Short text for the tree / status bar, e.g. "4 x M3 clearance (normal), 3.4 mm, counterbore 6.5 mm x 3.3 mm,
+    through all" or "custom, 5 mm, 8 mm deep, drill point". The preset name is shown while the dimensions still
+    match it (``preset_matches``), else "custom". Lengths in ``units`` (a ``DocumentUnits``) when given, else mm.
     """
-    what = f"{feature.size} {feature.fit}".strip() or "custom"
-    n = f"{count} x " if count is not None else ""
-    depth = "through all" if feature.extent == ExtrudeExtent.THROUGH_ALL else f"{feature.depth.mm:.3g} mm deep"
-    return f"{n}{what}, {feature.diameter.mm:.3g} mm {feature.hole_type.value}, {depth}"
+    from cad_core.modeling.hole_standards import preset_matches, size_label
+
+    what = "custom"
+    if preset_matches(feature):
+        try:
+            what = size_label(feature.size, feature.fit)
+        except KeyError:
+            pass
+    parts = [f"{count} x {what}" if count is not None else what, _fmt_len(feature.diameter.mm, units)]
+    if feature.hole_type == HoleType.COUNTERBORE and feature.cbore_diameter is not None:
+        depth = _fmt_len(feature.cbore_depth.mm, units) if feature.cbore_depth is not None else "?"
+        parts.append(f"counterbore {_fmt_len(feature.cbore_diameter.mm, units)} x {depth}")
+    elif feature.hole_type == HoleType.COUNTERSINK and feature.csk_diameter is not None:
+        parts.append(f"countersink {_fmt_len(feature.csk_diameter.mm, units)} x {feature.csk_angle.degrees:g} deg")
+    if feature.extent == ExtrudeExtent.THROUGH_ALL:
+        parts.append("through all")
+    else:
+        parts.append(f"{_fmt_len(feature.depth.mm, units)} deep")
+        if feature.drill_point:
+            parts.append("drill point")
+    return ", ".join(parts)
