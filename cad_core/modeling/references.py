@@ -319,7 +319,8 @@ def extrude_face_matchers(
 
     - Caps: ``BLIND`` NORMAL = start on the sketch plane, end at +distance; REVERSE = end at -distance; SYMMETRIC =
       start at -distance/2, end at +distance/2. ``UP_TO_FACE``: start on the sketch plane, end = ``up_to_plane``
-      (on whichever side of the sketch it lies). ``THROUGH_ALL`` has no usable caps (they lie outside the body).
+      (on whichever side of the sketch it lies). ``THROUGH_ALL`` NORMAL / REVERSE: only the start cap on the sketch
+      plane (the far end depends on the body's extent); SYMMETRIC: no caps (both ends are past the body).
     - Sides: one per non-construction sketch line that bounds the profile (one side of it inside, the other outside;
       stray / internal lines are skipped), normal pointing out of the profile. They are limited to the span between
       the caps when it is known (BLIND, UP_TO_FACE with a parallel target). With a non-zero draft the side walls are
@@ -364,6 +365,11 @@ def extrude_face_matchers(
             cap("start_cap", _offset_plane(plane, -0.5 * d, -1.0))
             cap("end_cap", _offset_plane(plane, 0.5 * d, 1.0))
             axial_range = (-0.5 * d, 0.5 * d)
+    elif extent == ExtrudeExtent.THROUGH_ALL:
+        if direction == ExtrudeDirection.NORMAL:
+            cap("start_cap", _offset_plane(plane, 0.0, -1.0))
+        elif direction == ExtrudeDirection.REVERSE:
+            cap("start_cap", _offset_plane(plane, 0.0, 1.0))
     elif extent == ExtrudeExtent.UP_TO_FACE and up_to_plane is not None:
         # The side of the sketch the target plane lies on (seen from the profile centroid) sets the direction.
         nt, ns = _v(up_to_plane.normal), _v(plane.normal)

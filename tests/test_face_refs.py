@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 
+import numpy as np
 import pytest
 
 from cad_core.modeling import (
@@ -543,3 +544,38 @@ def test_side_descriptors_only_for_profile_boundary_lines_with_outward_normals()
         extent=ExtrudeExtent.UP_TO_FACE, up_to_plane=tilted,
     )
     assert {m.axial_range for m in up if m.kind == "side"} == {None}
+
+
+@pytest.mark.parametrize(
+    "direction, expected_normal",
+    [(ExtrudeDirection.NORMAL, (0.0, 0.0, -1.0)), (ExtrudeDirection.REVERSE, (0.0, 0.0, 1.0)), (ExtrudeDirection.SYMMETRIC, None)],
+)
+def test_through_all_has_only_a_start_cap(direction, expected_normal):
+    """Through All NORMAL / REVERSE: a start cap on the sketch plane (outward = away from the extrusion), no end cap
+    (it depends on the body); SYMMETRIC: no caps. (Unit test of the matchers: slice S1 builds Through All.)"""
+    from cad_core.modeling import ExtrudeExtent, extrude_face_matchers
+    from cad_core.sketch.wire_builder import sketch_to_faces
+
+    sk = Sketch(id="sk", name="Square")
+    sk.add_rectangle(0.0, 0.0, 10.0, 10.0)
+    plane = SketchPlane.XY(3.0)
+    ms = extrude_face_matchers(
+        "ex", sk, plane, sketch_to_faces(sk, plane), distance_mm=5.0, direction=direction,
+        extent=ExtrudeExtent.THROUGH_ALL,
+    )
+    caps = [m for m in ms if m.kind == "cap"]
+    assert {m.descriptor.role for m in ms} <= {"start_cap", "side"}
+    assert sum(m.descriptor.role == "side" for m in ms) == 4
+    assert all(m.axial_range is None for m in ms if m.kind == "side")
+    if expected_normal is None:
+        assert caps == []
+        return
+    (cap,) = caps
+    assert cap.descriptor.role == "start_cap"
+    assert cap.descriptor.plane.origin_mm[2] == pytest.approx(3.0)
+    assert _close(cap.descriptor.plane.normal, expected_normal, 1e-12)
+    # a face on the sketch plane inside the profile matches; one outside it, or off the plane, does not
+    pts = np.array([[5.0, 5.0, 3.0], [2.0, 8.0, 3.0]])
+    assert cap.matches((0.0, 0.0, 1.0), pts)
+    assert not cap.matches((0.0, 0.0, 1.0), pts + np.array([20.0, 0.0, 0.0]))
+    assert not cap.matches((0.0, 0.0, 1.0), pts + np.array([0.0, 0.0, 1.0]))
