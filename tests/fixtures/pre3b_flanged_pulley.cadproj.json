@@ -1,0 +1,378 @@
+{
+  "schema": "cad3dprint.project.v1",
+  "name": "Flanged Pulley",
+  "units": {
+    "display_unit": "mm"
+  },
+  "features": [
+    {
+      "type": "sketch",
+      "id": "sk_profile",
+      "name": "Pulley Section",
+      "plane": {
+        "origin_mm": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "normal": [
+          0.0,
+          -1.0,
+          0.0
+        ],
+        "x_dir": [
+          1.0,
+          0.0,
+          0.0
+        ],
+        "name": "XZ"
+      },
+      "sketch": {
+        "id": "sk_profile",
+        "name": "Pulley Section (Spline)",
+        "points": [
+          {
+            "type": "point",
+            "id": "pt_1",
+            "x": 8.0,
+            "y": 0.0,
+            "fixed": true
+          },
+          {
+            "type": "point",
+            "id": "pt_2",
+            "x": 28.0,
+            "y": 0.0,
+            "fixed": false
+          },
+          {
+            "type": "point",
+            "id": "pt_3",
+            "x": 28.0,
+            "y": 4.0,
+            "fixed": false
+          },
+          {
+            "type": "point",
+            "id": "pt_4",
+            "x": 22.0,
+            "y": 6.0,
+            "fixed": false
+          },
+          {
+            "type": "point",
+            "id": "pt_5",
+            "x": 21.0,
+            "y": 12.0,
+            "fixed": false
+          },
+          {
+            "type": "point",
+            "id": "pt_6",
+            "x": 22.0,
+            "y": 18.0,
+            "fixed": false
+          },
+          {
+            "type": "point",
+            "id": "pt_7",
+            "x": 28.0,
+            "y": 20.0,
+            "fixed": false
+          },
+          {
+            "type": "point",
+            "id": "pt_8",
+            "x": 28.0,
+            "y": 24.0,
+            "fixed": false
+          },
+          {
+            "type": "point",
+            "id": "pt_9",
+            "x": 8.0,
+            "y": 24.0,
+            "fixed": false
+          }
+        ],
+        "entities": [
+          {
+            "type": "line",
+            "id": "line_10",
+            "start_id": "pt_1",
+            "end_id": "pt_2",
+            "construction": false
+          },
+          {
+            "type": "line",
+            "id": "line_11",
+            "start_id": "pt_2",
+            "end_id": "pt_3",
+            "construction": false
+          },
+          {
+            "type": "spline",
+            "id": "spline_12",
+            "control_point_ids": [
+              "pt_3",
+              "pt_4",
+              "pt_5",
+              "pt_6",
+              "pt_7"
+            ],
+            "degree": 3,
+            "closed": false,
+            "construction": false
+          },
+          {
+            "type": "line",
+            "id": "line_13",
+            "start_id": "pt_7",
+            "end_id": "pt_8",
+            "construction": false
+          },
+          {
+            "type": "line",
+            "id": "line_14",
+            "start_id": "pt_8",
+            "end_id": "pt_9",
+            "construction": false
+          },
+          {
+            "type": "line",
+            "id": "line_15",
+            "start_id": "pt_9",
+            "end_id": "pt_1",
+            "construction": false
+          }
+        ],
+        "constraints": [
+          {
+            "type": "horizontal",
+            "id": "p_h0",
+            "line_id": "line_10"
+          },
+          {
+            "type": "vertical",
+            "id": "p_v1",
+            "line_id": "line_11"
+          },
+          {
+            "type": "vertical",
+            "id": "p_v2",
+            "line_id": "line_13"
+          },
+          {
+            "type": "horizontal",
+            "id": "p_h3",
+            "line_id": "line_14"
+          },
+          {
+            "type": "vertical",
+            "id": "p_v4",
+            "line_id": "line_15"
+          },
+          {
+            "type": "horizontal_distance",
+            "id": "p_od",
+            "point_a_id": "pt_1",
+            "point_b_id": "pt_2",
+            "distance": {
+              "mm": 20.0
+            },
+            "name": "radial_span"
+          },
+          {
+            "type": "vertical_distance",
+            "id": "p_ht",
+            "point_a_id": "pt_1",
+            "point_b_id": "pt_9",
+            "distance": {
+              "mm": 24.0
+            },
+            "name": "pulley_height"
+          }
+        ],
+        "_id_counter": 15
+      },
+      "suppressed": false
+    },
+    {
+      "type": "revolve",
+      "id": "rev_pulley",
+      "name": "Pulley Revolve",
+      "sketch_id": "sk_profile",
+      "axis_origin_2d": [
+        0.0,
+        0.0
+      ],
+      "axis_dir_2d": [
+        0.0,
+        1.0
+      ],
+      "angle": {
+        "degrees": 360.0
+      },
+      "operation": "new_body",
+      "body_name": "Main",
+      "suppressed": false
+    },
+    {
+      "type": "sketch",
+      "id": "sk_keyway",
+      "name": "Keyway Sketch",
+      "plane": {
+        "origin_mm": [
+          0.0,
+          0.0,
+          0.0
+        ],
+        "normal": [
+          0.0,
+          0.0,
+          1.0
+        ],
+        "x_dir": [
+          1.0,
+          0.0,
+          0.0
+        ],
+        "name": "XY"
+      },
+      "sketch": {
+        "id": "sk_keyway",
+        "name": "Keyway Slot",
+        "points": [
+          {
+            "type": "point",
+            "id": "pt_1",
+            "x": -2.5,
+            "y": 6.0,
+            "fixed": true
+          },
+          {
+            "type": "point",
+            "id": "pt_2",
+            "x": 2.5,
+            "y": 6.0,
+            "fixed": false
+          },
+          {
+            "type": "point",
+            "id": "pt_3",
+            "x": 2.5,
+            "y": 11.0,
+            "fixed": false
+          },
+          {
+            "type": "point",
+            "id": "pt_4",
+            "x": -2.5,
+            "y": 11.0,
+            "fixed": false
+          }
+        ],
+        "entities": [
+          {
+            "type": "line",
+            "id": "line_5",
+            "start_id": "pt_1",
+            "end_id": "pt_2",
+            "construction": false
+          },
+          {
+            "type": "line",
+            "id": "line_6",
+            "start_id": "pt_2",
+            "end_id": "pt_3",
+            "construction": false
+          },
+          {
+            "type": "line",
+            "id": "line_7",
+            "start_id": "pt_3",
+            "end_id": "pt_4",
+            "construction": false
+          },
+          {
+            "type": "line",
+            "id": "line_8",
+            "start_id": "pt_4",
+            "end_id": "pt_1",
+            "construction": false
+          }
+        ],
+        "constraints": [
+          {
+            "type": "horizontal",
+            "id": "c_h_9",
+            "line_id": "line_5"
+          },
+          {
+            "type": "horizontal",
+            "id": "c_h_10",
+            "line_id": "line_7"
+          },
+          {
+            "type": "vertical",
+            "id": "c_v_11",
+            "line_id": "line_6"
+          },
+          {
+            "type": "vertical",
+            "id": "c_v_12",
+            "line_id": "line_8"
+          },
+          {
+            "type": "horizontal_distance",
+            "id": "c_w_13",
+            "point_a_id": "pt_1",
+            "point_b_id": "pt_2",
+            "distance": {
+              "mm": 5.0
+            },
+            "name": "key_width"
+          },
+          {
+            "type": "vertical_distance",
+            "id": "c_ht_14",
+            "point_a_id": "pt_1",
+            "point_b_id": "pt_4",
+            "distance": {
+              "mm": 5.0
+            },
+            "name": "key_depth"
+          }
+        ],
+        "_id_counter": 14
+      },
+      "suppressed": false
+    },
+    {
+      "type": "extrude",
+      "id": "cut_keyway",
+      "name": "Keyway Cut",
+      "sketch_id": "sk_keyway",
+      "distance": {
+        "mm": 24.0
+      },
+      "operation": "cut",
+      "direction": "normal",
+      "body_name": "Main",
+      "suppressed": false
+    },
+    {
+      "type": "chamfer",
+      "id": "chamfer_pulley",
+      "name": "Top/Bottom Chamfer",
+      "distance": {
+        "mm": 0.8
+      },
+      "edge_selector": "top_edges",
+      "edge_indices": [],
+      "z_plane": null,
+      "body_name": "Main",
+      "suppressed": false
+    }
+  ]
+}

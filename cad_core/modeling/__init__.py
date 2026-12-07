@@ -7,6 +7,7 @@ from cad_core.modeling.features import (
     ChamferFeature,
     EdgeSelector,
     ExtrudeDirection,
+    ExtrudeExtent,
     ExtrudeFeature,
     Feature,
     FilletFeature,
@@ -32,7 +33,10 @@ from cad_core.modeling.operations import (
     revolve_faces,
     select_edges,
 )
+from cad_core.modeling.errors import FeatureError
 from cad_core.modeling.planes import SketchPlane
+from cad_core.modeling.references import FACE_ROLES, FaceRef
+from cad_core.modeling.solid_ops import extrude_profile, revolve_profile
 
 __all__ = [
     "BooleanFeature",
@@ -42,7 +46,11 @@ __all__ = [
     "EdgeInfo",
     "EdgeSelector",
     "ExtrudeDirection",
+    "ExtrudeExtent",
     "ExtrudeFeature",
+    "FACE_ROLES",
+    "FaceRef",
+    "FeatureError",
     "FaceInfo",
     "Feature",
     "FeatureBuildStatus",
@@ -60,10 +68,12 @@ __all__ = [
     "boolean_cut",
     "boolean_fuse",
     "extrude_faces",
+    "extrude_profile",
     "get_indexed_edges",
     "get_indexed_faces",
     "inspect_edge",
     "inspect_face",
     "revolve_faces",
+    "revolve_profile",
     "select_edges",
 ]

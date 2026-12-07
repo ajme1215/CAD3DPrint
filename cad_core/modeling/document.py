@@ -14,6 +14,7 @@ from cad_core.modeling.features import (
     BooleanFeature,
     BooleanOp,
     ChamferFeature,
+    ExtrudeExtent,
     ExtrudeFeature,
     Feature,
     FilletFeature,
@@ -30,10 +31,10 @@ from cad_core.modeling.operations import (
     boolean_common,
     boolean_cut,
     boolean_fuse,
-    extrude_faces,
-    revolve_faces,
     select_edges,
 )
+from cad_core.modeling.references import FaceRef
+from cad_core.modeling.solid_ops import extrude_profile, revolve_profile
 from cad_core.sketch.wire_builder import sketch_to_faces
 from cad_core.units import Angle, DocumentUnits, Length
 
@@ -54,6 +55,13 @@ class BuildResult:
     metrics: ShapeMetrics | None
     feature_statuses: list[FeatureBuildStatus]
     total_elapsed_ms: float
+    # Phase 3B: face index in ``shape`` -> the linked reference of the face (only faces whose producing feature
+    # could be identified; see cad_core/modeling/references.py)
+    face_refs: dict[int, FaceRef] = field(default_factory=dict)
+
+    def face_ref(self, face_index: int) -> FaceRef | None:
+        """The linked reference of face ``face_index`` of ``shape``, or None when it is not identified."""
+        return self.face_refs.get(face_index)
 
     @property
     def success(self) -> bool:
@@ -134,7 +142,19 @@ class PartDocument:
                     if sk_feat is None:
                         raise KeyError(f"Sketch '{feat.sketch_id}' not found or suppressed")
                     faces = sketch_to_faces(sk_feat.sketch, sk_feat.plane)
-                    tool_shape = extrude_faces(faces, sk_feat.plane, feat.distance.mm, feat.direction)
+                    up_to_plane = None
+                    if feat.extent == ExtrudeExtent.UP_TO_FACE and feat.up_to_face is not None:
+                        up_to_plane = feat.up_to_face.fallback_plane  # interface skeleton; S2 resolves links
+                    tool_shape = extrude_profile(
+                        faces,
+                        sk_feat.plane,
+                        distance_mm=feat.distance.mm,
+                        direction=feat.direction,
+                        extent=feat.extent,
+                        draft_deg=feat.draft.degrees,
+                        target=bodies.get(feat.body_name),
+                        up_to_plane=up_to_plane,
+                    )
                     active_body_name = self._apply_body_op(
                         bodies, feat.body_name, feat.operation, tool_shape
                     )
@@ -145,12 +165,13 @@ class PartDocument:
                     if sk_feat is None:
                         raise KeyError(f"Sketch '{feat.sketch_id}' not found or suppressed")
                     faces = sketch_to_faces(sk_feat.sketch, sk_feat.plane)
-                    tool_shape = revolve_faces(
+                    tool_shape = revolve_profile(
                         faces,
                         sk_feat.plane,
                         feat.axis_origin_2d,
                         feat.axis_dir_2d,
                         feat.angle.degrees,
+                        feat.direction,
                     )
                     active_body_name = self._apply_body_op(
                         bodies, feat.body_name, feat.operation, tool_shape

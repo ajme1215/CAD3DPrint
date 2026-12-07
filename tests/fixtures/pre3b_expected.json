@@ -1,0 +1,51 @@
+{
+  "pre3b_mounting_bracket": {
+    "volume_mm3": 57796.950363509925,
+    "surface_area_mm2": 15793.239518391578,
+    "bbox_min_mm": [
+      -0.0001000000000004441,
+      -0.0001000000000004441,
+      -0.00010000000000410783
+    ],
+    "bbox_max_mm": [
+      80.0001,
+      50.0001,
+      50.0001
+    ],
+    "face_count": 31,
+    "edge_count": 76,
+    "feature_types": [
+      "sketch",
+      "extrude",
+      "sketch",
+      "extrude",
+      "sketch",
+      "extrude",
+      "fillet",
+      "chamfer"
+    ]
+  },
+  "pre3b_flanged_pulley": {
+    "volume_mm3": 37963.11473705237,
+    "surface_area_mm2": 10917.513405941709,
+    "bbox_min_mm": [
+      -28.0000001,
+      -28.0000001,
+      -1e-07
+    ],
+    "bbox_max_mm": [
+      28.0000001,
+      28.0000001,
+      24.000000100000005
+    ],
+    "face_count": 14,
+    "edge_count": 29,
+    "feature_types": [
+      "sketch",
+      "revolve",
+      "sketch",
+      "extrude",
+      "chamfer"
+    ]
+  }
+}

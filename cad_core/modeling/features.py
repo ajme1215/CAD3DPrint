@@ -7,6 +7,7 @@ from enum import Enum
 from typing import Any
 
 from cad_core.modeling.planes import SketchPlane
+from cad_core.modeling.references import FaceRef
 from cad_core.sketch.solver import Sketch
 from cad_core.units import Angle, Length
 
@@ -21,6 +22,14 @@ class ExtrudeDirection(str, Enum):
     NORMAL = "normal"
     REVERSE = "reverse"
     SYMMETRIC = "symmetric"
+
+
+class ExtrudeExtent(str, Enum):
+    """How far an extrude goes (Phase 3B): a distance, through the whole body, or up to a face's plane."""
+
+    BLIND = "blind"
+    THROUGH_ALL = "through_all"
+    UP_TO_FACE = "up_to_face"
 
 
 class BooleanOp(str, Enum):
@@ -45,9 +54,12 @@ class SketchFeature:
     plane: SketchPlane
     sketch: Sketch
     suppressed: bool = False
+    # Phase 3B: the face this sketch sits on (None = a datum / fixed plane). When linked, the rebuild re-derives
+    # ``plane`` from the producing feature so the sketch follows its face.
+    face_ref: FaceRef | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "type": "sketch",
             "id": self.id,
             "name": self.name,
@@ -55,6 +67,9 @@ class SketchFeature:
             "sketch": self.sketch.to_dict(),
             "suppressed": self.suppressed,
         }
+        if self.face_ref is not None:
+            data["face_ref"] = self.face_ref.to_dict()
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> SketchFeature:
@@ -64,6 +79,7 @@ class SketchFeature:
             plane=SketchPlane.from_dict(data["plane"]),
             sketch=Sketch.from_dict(data["sketch"]),
             suppressed=bool(data.get("suppressed", False)),
+            face_ref=FaceRef.from_dict(data["face_ref"]) if data.get("face_ref") else None,
         )
 
 
@@ -77,6 +93,10 @@ class ExtrudeFeature:
     direction: ExtrudeDirection = ExtrudeDirection.NORMAL
     body_name: str = "Main"
     suppressed: bool = False
+    # Phase 3B (all optional in JSON; pre-3B files load as blind / no draft)
+    extent: ExtrudeExtent = ExtrudeExtent.BLIND
+    up_to_face: FaceRef | None = None  # required when extent == UP_TO_FACE
+    draft: Angle = field(default_factory=lambda: Angle.from_degrees(0.0))  # + narrows away from the sketch
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -89,6 +109,9 @@ class ExtrudeFeature:
             "direction": self.direction.value,
             "body_name": self.body_name,
             "suppressed": self.suppressed,
+            "extent": self.extent.value,
+            "up_to_face": self.up_to_face.to_dict() if self.up_to_face is not None else None,
+            "draft": self.draft.to_dict(),
         }
 
     @classmethod
@@ -102,6 +125,9 @@ class ExtrudeFeature:
             direction=ExtrudeDirection(data.get("direction", "normal")),
             body_name=data.get("body_name", "Main"),
             suppressed=bool(data.get("suppressed", False)),
+            extent=ExtrudeExtent(data.get("extent", "blind")),
+            up_to_face=FaceRef.from_dict(data["up_to_face"]) if data.get("up_to_face") else None,
+            draft=Angle.from_dict(data.get("draft", 0.0)),
         )
 
 
@@ -116,6 +142,10 @@ class RevolveFeature:
     operation: OperationType = OperationType.ADD
     body_name: str = "Main"
     suppressed: bool = False
+    # Phase 3B (optional in JSON): a sketch line id used as the axis (overrides axis_*_2d and follows the line
+    # at every rebuild), and the side of a partial revolve (normal / reverse / symmetric).
+    axis_ref: str | None = None
+    direction: ExtrudeDirection = ExtrudeDirection.NORMAL
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -129,6 +159,8 @@ class RevolveFeature:
             "operation": self.operation.value,
             "body_name": self.body_name,
             "suppressed": self.suppressed,
+            "axis_ref": self.axis_ref,
+            "direction": self.direction.value,
         }
 
     @classmethod
@@ -143,6 +175,8 @@ class RevolveFeature:
             operation=OperationType(data.get("operation", "add")),
             body_name=data.get("body_name", "Main"),
             suppressed=bool(data.get("suppressed", False)),
+            axis_ref=str(data["axis_ref"]) if data.get("axis_ref") else None,
+            direction=ExtrudeDirection(data.get("direction", "normal")),
         )
 
 
