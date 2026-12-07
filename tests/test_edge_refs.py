@@ -441,18 +441,18 @@ def test_fillet_radius_too_large_names_the_edges():
     add_fillet(doc, "fil", [corner, front, back], 6.0)
     st = status(doc.rebuild(), "fil")
     assert not st.success
-    assert st.message.startswith("The radius 6 mm is too large for 2 of the 3 edges"), st.message
+    assert st.message.startswith("Could not round 2 of the 3 edges at radius 6 mm"), st.message
     assert "try a smaller radius or fewer edges" in st.message and "OpenCascade" not in st.message
 
     res = build(plate_doc(5.0))
     names = ["corner", "front rim", "back rim"]
     edges = [get_indexed_edges(res.shape)[find_edge(res.shape, "line", mid=m)] for m in
              ((0.0, 0.0, 2.5), (20.0, 0.0, 5.0), (20.0, 30.0, 5.0))]
-    with pytest.raises(FeatureError, match=r"too large for 2 of the 3 edges: front rim; back rim \(try a smaller"):
+    with pytest.raises(FeatureError, match=r"^Could not round 2 of the 3 edges at radius 6 mm: front rim; back rim \(try a smaller radius or fewer"):
         apply_fillet(res.shape, edges, 6.0, edge_labels=names)
-    with pytest.raises(FeatureError, match=r"^The radius 10 mm is too large for this edge \(try a smaller radius\)$"):
+    with pytest.raises(FeatureError, match=r"^Could not round this edge at radius 10 mm \(try a smaller radius\)$"):
         apply_fillet(res.shape, edges[1:2], 10.0)
-    with pytest.raises(FeatureError, match=r"too large for all 2 edges"):
+    with pytest.raises(FeatureError, match=r"^Could not round any of the 2 edges at radius 10 mm \(try a smaller radius\)$"):
         apply_fillet(res.shape, edges[1:], 10.0)
     # existing messages for bad input are kept (and are user-facing errors)
     with pytest.raises(FeatureError, match="Fillet radius must be positive"):
@@ -477,11 +477,11 @@ def test_chamfer_on_picked_edges_and_distance_too_large():
     doc.get_feature("ch").distance = Length.from_mm(9.0)
     st = status(doc.rebuild(), "ch")
     assert not st.success
-    assert st.message.startswith("The distance 9 mm is too large for 1 of the 2 edges"), st.message
+    assert st.message.startswith("Could not chamfer 1 of the 2 edges at distance 9 mm"), st.message
 
     res = build(plate_doc(5.0))
     edge = get_indexed_edges(res.shape)[find_edge(res.shape, "line", mid=(20.0, 0.0, 5.0))]
-    with pytest.raises(FeatureError, match=r"^The distance 6 mm is too large for this edge"):
+    with pytest.raises(FeatureError, match=r"^Could not chamfer this edge at distance 6 mm"):
         apply_chamfer(res.shape, [edge], 6.0)
     with pytest.raises(FeatureError, match="Chamfer distance must be positive"):
         apply_chamfer(res.shape, [edge], -1.0)
@@ -504,8 +504,11 @@ def test_face_edge_indices_and_pickable_edges_exclude_seams():
     assert len(seams) == 1 and edge_geom(shape, seams[0])[0] == "line"  # the cylinder's seam
     assert len(pickable) == 12 + 2
 
-    # a reference to the seam is never found again
-    seam_ref = edge_ref_from_pick(shape, seams[0], res.face_refs)
+    # the seam cannot be picked; a reference to it (e.g. hand-made) is never found
+    with pytest.raises(ValueError, match="cannot be rounded or chamfered"):
+        edge_ref_from_pick(shape, seams[0], res.face_refs)
+    kind, pts, _r = edge_geom(shape, seams[0])
+    seam_ref = EdgeRef((None, None), kind, tuple(pts[0]), tuple(pts[1]), tuple(pts[2]))
     found = resolve_edge_refs(shape, [seam_ref], res.face_refs, res.face_matchers)
     assert found.missing == [0] and not found.edges
 
@@ -576,3 +579,200 @@ def test_full_circle_matches_whatever_its_start_point():
     wrong_radius = EdgeRef((None, None), "circle", (20.0, 20.0, 9.0), (20.0, 10.0, 9.0), (20.0, 20.0, 9.0), 4.0)
     wrong_plane = EdgeRef((None, None), "circle", (20.0, 20.0, 9.0), (20.0, 10.0, 10.0), (20.0, 20.0, 9.0), 5.0)
     assert resolve_edge_refs(res.shape, [wrong_radius, wrong_plane], {}, {}).missing == [0, 1]
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Faces that turn over (extrude Normal -> Reverse, revolve direction): never a different edge
+# ----------------------------------------------------------------------------------------------------------------------
+
+
+def cylinders_at(shape, radius: float) -> list[list[float]]:
+    return sorted([round(v, 3) for v in c.centroid_mm] for c in faces_of(shape, "Cylinder", radius))
+
+
+def test_fillet_on_a_chamfer_face_edge_is_not_moved_to_the_mirror_corner_after_reverse():
+    """The top edge of the (0, 0) corner chamfer: moved like a face sketch it would land on the (0, 30) chamfer, moved
+    like the extrude's outline it stays at (0, 0): ambiguous -> skipped with a warning, never the other corner."""
+    doc = plate_doc(5.0)
+    add_chamfer(doc, "ch", [pick(doc, "line", mid=(x, y, 2.5)) for x, y in ((0, 0), (40, 0), (40, 30), (0, 30))], 3.0)
+    edge = pick(doc, "line", mid=(1.5, 1.5, 5.0))
+    assert [(f.feature_id, f.role) for f in edge.linked_faces] == [("ex_plate", "end_cap")]
+    corner = pick(doc, "line", mid=(20.0, 0.0, 5.0))  # front top rim: end cap / side, rule 1
+    add_fillet(doc, "fil", [edge, corner], 1.0)
+    res = build(doc)
+    assert "Filleted 2 edge(s)" in status(res, "fil").message
+
+    set_plate(doc, direction=ExtrudeDirection.REVERSE)
+    res = doc.rebuild()
+    st = status(res, "fil")
+    assert st.success and st.warning == "1 of 2 picked edges not found - skipped"
+    (cyl,) = faces_of(res.shape, "Cylinder", 1.0)  # only the front rim, at the bottom now
+    assert cyl.centroid_mm[0] == pytest.approx(20.0) and cyl.centroid_mm[1] < 1.0 and cyl.centroid_mm[2] < -4.0
+
+
+def two_boss_doc(centers) -> PartDocument:
+    """One extrude (5 mm, NEW_BODY) of R3 circles on XY."""
+    sk = Sketch(id="sk_pins", name="Pins")
+    for x, y in centers:
+        sk.add_circle(sk.add_point(x, y, fixed=True), 3.0)
+    doc = PartDocument(name="Pins")
+    doc.add_feature(SketchFeature("sk_pins", "Pins", SketchPlane.XY(), sk))
+    doc.add_feature(ExtrudeFeature("ex_plate", "Pins", "sk_pins", Length.from_mm(5.0), operation=OperationType.NEW_BODY))
+    return doc
+
+
+def test_extrude_outline_rims_follow_reverse():
+    doc = two_boss_doc([(10.0, 10.0), (30.0, 20.0)])
+    res = build(doc)
+    rims = [i for i in range(len(get_indexed_edges(res.shape))) if edge_geom(res.shape, i)[0] == "circle"
+            and np.allclose(edge_geom(res.shape, i)[1][:, 2], 5.0)]
+    assert len(rims) == 2
+    refs = [edge_ref_from_pick(res.shape, i, res.face_refs) for i in rims]
+    add_fillet(doc, "fil", refs[:1], 1.0)
+    first = faces_of(build(doc).shape, "Torus")[0].centroid_mm
+    doc.get_feature("fil").edge_refs = refs
+    v_up = build(doc).metrics.volume_mm3
+
+    set_plate(doc, direction=ExtrudeDirection.REVERSE)
+    res = build(doc)  # both rims found again (no warning), now at the bottom
+    assert "Filleted 2 edge(s)" in status(res, "fil").message
+    assert res.metrics.volume_mm3 == pytest.approx(v_up, rel=1e-6)
+    tori = sorted(tuple(round(v, 3) for v in t.centroid_mm[:2]) for t in faces_of(res.shape, "Torus"))
+    assert tori == [(10.0, 10.0), (30.0, 20.0)]
+    assert all(t.centroid_mm[2] < -4.0 for t in faces_of(res.shape, "Torus"))
+
+    doc.get_feature("fil").edge_refs = refs[:1]
+    (torus,) = faces_of(build(doc).shape, "Torus")
+    assert torus.centroid_mm[:2] == pytest.approx(first[:2])
+
+
+def test_extrude_outline_rim_that_would_mirror_onto_the_other_circle_is_reported_missing():
+    # turned over like a face sketch (half a turn about the sketch X axis through the profile's middle, y=20), the
+    # y=10 rim lands on the y=30 one
+    doc = two_boss_doc([(10.0, 10.0), (10.0, 30.0), (10.0, 20.0)])
+    res = build(doc)
+    (rim,) = [i for i in range(len(get_indexed_edges(res.shape)))
+              if edge_geom(res.shape, i)[0] == "circle" and np.allclose(edge_geom(res.shape, i)[1][:, 2], 5.0)
+              and edge_geom(res.shape, i)[1][:, 1].max() <= 13.0 + 1e-6]
+    add_fillet(doc, "fil", [edge_ref_from_pick(res.shape, rim, res.face_refs)], 1.0)
+    build(doc)
+    set_plate(doc, direction=ExtrudeDirection.REVERSE)
+    st = status(doc.rebuild(), "fil")
+    assert not st.success and st.message.startswith("The picked edge no longer exists")
+
+
+def test_one_piece_of_a_split_rim_keeps_its_piece_after_reverse():
+    for piece_y in (23.0, 7.0):
+        doc = plate_doc(5.0)
+        sk = Sketch(id="sk_notch", name="Notch")
+        sk.add_rectangle(-1.0, 14.0, 5.0, 2.0)
+        doc.add_feature(SketchFeature("sk_notch", "Notch", SketchPlane.XY(), sk))
+        doc.add_feature(
+            ExtrudeFeature("ex_notch", "Notch", "sk_notch", Length.from_mm(30.0), operation=OperationType.CUT,
+                           direction=ExtrudeDirection.SYMMETRIC)
+        )
+        ref = pick(doc, "line", mid=(0.0, piece_y, 5.0))
+        assert len(ref.linked_faces) == 2
+        add_fillet(doc, "fil", [ref], 1.0)
+        res = build(doc)
+        (cyl,) = faces_of(res.shape, "Cylinder", 1.0)
+        assert cyl.centroid_mm[1] == pytest.approx(piece_y)
+
+        set_plate(doc, direction=ExtrudeDirection.REVERSE)
+        res = build(doc)
+        (cyl,) = faces_of(res.shape, "Cylinder", 1.0)
+        assert cyl.centroid_mm[1] == pytest.approx(piece_y) and cyl.centroid_mm[0] < 1.0
+        assert -5.0 < cyl.centroid_mm[2] < -4.0
+
+
+def test_hole_rim_chamfer_follows_the_mirrored_hole_after_reverse():
+    doc = plate_doc(5.0)
+    add_circle_sketch(doc, "sk_hole", top_face_ref(doc), (10.0, 10.0, 5.0), 3.0)
+    doc.add_feature(HoleFeature("hole_1", "Hole 1", "sk_hole", Length.from_mm(6.0), depth=Length.from_mm(3.0)))
+    add_chamfer(doc, "ch", [pick(doc, "circle", radius=3.0, z=5.0)], 0.5)
+    build(doc)
+    set_plate(doc, direction=ExtrudeDirection.REVERSE)
+    res = build(doc)
+    (hole,) = faces_of(res.shape, "Cylinder", 3.0)
+    (cone,) = faces_of(res.shape, "Cone")
+    assert cone.centroid_mm[:2] == pytest.approx(hole.centroid_mm[:2], abs=1e-6)
+    assert -5.0 < cone.centroid_mm[2] < -4.5
+
+
+def revolve_doc(angle: float) -> PartDocument:
+    """A 10 x 10 section (x 10..20, z 0..10 on XZ) revolved ``angle`` deg about the Z axis."""
+    from cad_core.modeling.features import RevolveFeature
+    from cad_core.units import Angle
+
+    sk = Sketch(id="sk_rev", name="Section")
+    sk.add_rectangle(10.0, 0.0, 10.0, 10.0)
+    doc = PartDocument(name="Sector")
+    doc.add_feature(SketchFeature("sk_rev", "Section", SketchPlane.XZ(), sk))
+    doc.add_feature(
+        RevolveFeature("ex_plate", "Sector", "sk_rev", (0.0, 0.0), (0.0, 1.0), Angle.from_degrees(angle),
+                       operation=OperationType.NEW_BODY)
+    )
+    return doc
+
+
+def _end_face_top_edge(shape) -> int:
+    """The straight edge at z = 10 of the revolve's end face (the face not on the XZ plane)."""
+    hits = [i for i in range(len(get_indexed_edges(shape)))
+            if edge_geom(shape, i)[0] == "line" and np.allclose(edge_geom(shape, i)[1][:, 2], 10.0)
+            and abs(edge_geom(shape, i)[1][1, 1]) > 1e-3]
+    assert len(hits) == 1, hits
+    return hits[0]
+
+
+def test_fillet_on_a_revolve_end_face_edge_follows_the_angle():
+    from cad_core.units import Angle
+
+    doc = revolve_doc(90.0)
+    res = build(doc)
+    i = _end_face_top_edge(res.shape)
+    ref = edge_ref_from_pick(res.shape, i, res.face_refs)
+    assert [f.role for f in ref.linked_faces] == ["revolve_end"]
+    add_fillet(doc, "fil", [ref], 1.0)
+    for angle in (90.0, 120.0):
+        doc.get_feature("ex_plate").angle = Angle.from_degrees(angle)
+        res = build(doc)
+        full = math.radians(angle) / 2.0 * (20.0**2 - 10.0**2) * 10.0
+        assert res.metrics.volume_mm3 == pytest.approx(full - FILLET_AREA * 10.0, rel=1e-6)
+        (cyl,) = faces_of(res.shape, "Cylinder", 1.0)
+        assert math.degrees(math.atan2(cyl.centroid_mm[1], cyl.centroid_mm[0])) % 360.0 == pytest.approx(
+            angle if SketchPlane.XZ().normal[1] < 0 else 360.0 - angle, abs=5.0
+        )
+
+    # the other direction: the end face is now on the other side; the edge is found there or reported missing,
+    # never another edge
+    doc.get_feature("ex_plate").direction = ExtrudeDirection.REVERSE
+    res = doc.rebuild()
+    st = status(res, "fil")
+    if st.success and not st.warning:
+        (cyl,) = faces_of(res.shape, "Cylinder", 1.0)
+        assert cyl.centroid_mm[2] > 8.0
+        ang = math.degrees(math.atan2(cyl.centroid_mm[1], cyl.centroid_mm[0])) % 360.0
+        assert ang == pytest.approx(360.0 - 120.0 if SketchPlane.XZ().normal[1] < 0 else 120.0, abs=5.0)
+    else:
+        assert "no longer exists" in st.message
+
+
+def test_degenerated_edge_cannot_be_picked():
+    from cad_core.modeling.features import RevolveFeature
+
+    sk = Sketch(id="sk_cone", name="Cone")
+    a, b, c = sk.add_point(0.0, 0.0, fixed=True), sk.add_point(10.0, 0.0, fixed=True), sk.add_point(0.0, 10.0, fixed=True)
+    sk.add_line(a, b)
+    sk.add_line(b, c)
+    sk.add_line(c, a)
+    doc = PartDocument(name="Cone")
+    doc.add_feature(SketchFeature("sk_cone", "Cone", SketchPlane.XZ(), sk))
+    doc.add_feature(RevolveFeature("rv", "Cone", "sk_cone", (0.0, 0.0), (0.0, 1.0), operation=OperationType.NEW_BODY))
+    res = build(doc)
+    from OCP.BRep import BRep_Tool
+
+    degenerated = [i for i, e in enumerate(get_indexed_edges(res.shape)) if BRep_Tool.Degenerated_s(e)]
+    assert degenerated, "a full revolve to a point has a degenerated edge at the apex"
+    assert degenerated[0] not in pickable_edge_indices(res.shape)
+    with pytest.raises(ValueError, match="cannot be rounded or chamfered"):
+        edge_ref_from_pick(res.shape, degenerated[0], res.face_refs)

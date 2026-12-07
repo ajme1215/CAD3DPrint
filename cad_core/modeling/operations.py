@@ -270,9 +270,10 @@ def select_edges(
     return selected
 
 
-#: When a fillet / chamfer fails, each edge is tried alone to name the ones that cannot take the size (up to this many
-#: edges; past it the message stays general)
-BLEND_DIAGNOSE_MAX_EDGES = 64
+#: When a fillet / chamfer on several edges fails, each edge is tried alone to say which ones cannot be done (only up
+#: to this many edges: every try is a full fillet / chamfer, and a failing preview pays for them; past it, and for a
+#: single edge, the message stays general)
+BLEND_DIAGNOSE_MAX_EDGES = 12
 
 
 def _try_blend(
@@ -305,32 +306,33 @@ def _blend_failure(
     size_mm: float,
     edge_labels: Sequence[str] | None,
 ) -> FeatureError:
-    """A plain-words error for a fillet / chamfer that failed: each edge is tried alone to find the ones the size is
-    too large for (named with ``edge_labels`` when given, parallel to ``edges``)."""
+    """A plain-words error for a fillet / chamfer that failed. With 2 .. ``BLEND_DIAGNOSE_MAX_EDGES`` edges each edge
+    is tried alone to say which ones cannot be done (named with ``edge_labels`` when given, parallel to ``edges``).
+    The size is the usual cause but not the only one (e.g. an edge between two smoothly joined faces), so the
+    message says the edge could not be done at that size and suggests a smaller one."""
     fillet = make is BRepFilletAPI_MakeFillet
     what = "radius" if fillet else "distance"
-    verb = "rounded" if fillet else "chamfered"
+    verb = "round" if fillet else "chamfer"
     size = f"{what} {size_mm:g} mm"
     n = len(edges)
+    if n == 1:
+        name = f" ({edge_labels[0]})" if edge_labels is not None and len(edge_labels) == 1 else ""
+        return FeatureError(f"Could not {verb} this edge{name} at {size} (try a smaller {what})")
     if n > BLEND_DIAGNOSE_MAX_EDGES:
-        return FeatureError(
-            f"The {n} edges could not be {verb} at {size} (try a smaller {what} or fewer edges)"
-        )
+        return FeatureError(f"Could not {verb} the {n} edges at {size} (try a smaller {what} or fewer edges)")
     bad = [i for i, edge in enumerate(edges) if _try_blend(make, shape, [edge], size_mm) is None]
     names = ""
     if bad and edge_labels is not None and len(edge_labels) == n:
         names = ": " + "; ".join(str(edge_labels[i]) for i in bad)
-    if n == 1:
-        return FeatureError(f"The {size} is too large for this edge{names} (try a smaller {what})")
     if len(bad) == n:
-        return FeatureError(f"The {size} is too large for all {n} edges{names} (try a smaller {what})")
+        return FeatureError(f"Could not {verb} any of the {n} edges at {size}{names} (try a smaller {what})")
     if bad:
         return FeatureError(
-            f"The {size} is too large for {len(bad)} of the {n} edges{names} (try a smaller {what} or fewer edges)"
+            f"Could not {verb} {len(bad)} of the {n} edges at {size}{names} (try a smaller {what} or fewer edges)"
         )
     return FeatureError(
-        f"The {n} edges could not be {verb} together at {size}, although each works alone (where they meet the "
-        f"shape is too tight: try a smaller {what} or fewer edges)"
+        f"Could not {verb} the {n} edges together at {size}, although each works alone (where they meet the shape "
+        f"is too tight: try a smaller {what} or fewer edges)"
     )
 
 
@@ -343,8 +345,8 @@ def apply_fillet(
     """Round ``edges`` of ``shape`` with one ``BRepFilletAPI_MakeFillet`` (tangent chains propagate).
 
     Raises ``FeatureError`` (plain words) for a radius <= 0, no edges, or when OpenCascade cannot make a valid
-    result; then each edge is tried alone to say for how many edges the radius is too large (named with
-    ``edge_labels``, parallel to ``edges``, when given).
+    result; then (2 .. ``BLEND_DIAGNOSE_MAX_EDGES`` edges) each edge is tried alone to say which ones cannot be
+    rounded (named with ``edge_labels``, parallel to ``edges``, when given).
     """
     if radius_mm <= 0:
         raise FeatureError(f"Fillet radius must be positive, got {radius_mm}")

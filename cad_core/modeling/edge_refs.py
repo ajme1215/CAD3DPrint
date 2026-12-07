@@ -8,8 +8,8 @@ rebuild (``resolve_edge_refs``), so a fillet / chamfer keeps its edges when earl
 2. One face is linked: the edges of that face with the same curve kind whose position *on the face* (the pick-time
    points in the face's pick-time plane, moved with the face by its ``FaceMatcher.resolve``) matches.
 3. No face is linked: the edge with the same curve kind / radius at the same place (pick-time world points).
-4. Not found: the reference is reported missing (the feature skips it with a warning; if none is found the feature
-   fails with a plain message).
+4. Not found (or ambiguous, see below): the reference is reported missing (the feature skips it with a warning; if
+   none is found the feature fails with a plain message).
 
 Faces are compared by (feature id, role, entity id) only (``same_face``); a ``FaceRef``'s ``fallback_plane`` is
 where the face was when the edge was picked.
@@ -18,16 +18,23 @@ Details of the rules:
 
 - A "face" of a reference may be several faces of the body (e.g. an end cap split in two by a slot): every body face
   identified with the same (feature id, role, entity id) counts.
+- Moving pick-time points with a linked face (rules 1 and 2, ``_mappings``): ``FaceMatcher.resolve`` moves them
+  as the content of a sketch on that face moves. A face that turned over can also have carried them another way (a
+  cap that now faces the other way: straight along the sketch normal, as the extrude's own outline and earlier
+  fillets / chamfers move; a revolve that changed direction: half a turn further about its axis). When the ways
+  find different edges the reference is ambiguous and reported missing: filleting a different edge silently is
+  worse than asking the user to pick again.
 - Rule 1 only keeps shared edges of the reference's curve kind. When the two faces share several such edges (a cut
-  split the rim), the pick-time points are moved with the first linked face whose matcher is known (as in rule 2)
-  and: an edge matching them exactly wins; else, for a straight edge, every shared piece lying on the moved
-  pick-time segment (the rim that was picked, now in pieces); else the shared edge nearest to the moved pick-time
-  midpoint. When the faces share no edge of that kind, rule 2 is tried.
+  split the rim), the pick-time points are moved with a linked face whose matcher is known, a side face first (it
+  moves rigidly, never mirrored); for each way of moving them: an edge matching them exactly wins; else, for a
+  straight edge, every shared piece lying on the moved pick-time segment (the rim that was picked, now in pieces);
+  else the shared edge nearest to the moved pick-time midpoint. Ways that disagree: ambiguous. When the faces share
+  no edge of that kind, rule 2 is tried.
 - Rule 2 tries each linked face identified on the body in turn (a missing ``FaceMatcher`` skips it); the edge must
   have the same curve kind, radius (circles, within ``EDGE_MATCH_TOL_MM``) and points (within ``EDGE_MATCH_TOL_MM``,
   either orientation) as the moved pick-time edge.
-- Rule 3 for a reference with no linked face skips edges touching an identified face: such an edge is not the
-  picked one (e.g. the base circle of a boss that moved to where a chamfer's edge was).
+- Rule 3 skips edges touching an identified face the reference does not name: such an edge is not the picked one
+  (e.g. the base circle of a boss that moved to where a chamfer's edge was).
 - Points are compared at the start / middle / end parameter of the edge; a full circle is compared by its centre,
   radius and plane instead (its start point depends on how the kernel parameterised it).
 - Seam edges (an edge bounding a single face, e.g. the seam line of a cylinder) and degenerated edges are never
@@ -49,7 +56,8 @@ from OCP.TopoDS import TopoDS, TopoDS_Edge, TopoDS_Shape
 from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape, TopTools_IndexedMapOfShape
 
 from cad_core.modeling.planes import SketchPlane
-from cad_core.modeling.references import FaceMatcher, FaceRef, find_matcher
+from cad_core.modeling.errors import FeatureError
+from cad_core.modeling.references import FaceMatcher, FaceRef, _rotate, _signed_angle, find_matcher
 
 Vec3 = tuple[float, float, float]
 
@@ -264,11 +272,16 @@ def edge_ref_from_pick(shape: TopoDS_Shape, edge_index: int, face_refs: Mapping[
     """The reference of edge ``edge_index`` of ``shape`` (``get_indexed_edges`` order, as the viewport picks it).
 
     ``face_refs``: face index -> linked reference of the same shape (``BuildResult.face_refs``). Raises
-    ``IndexError`` for an index out of range.
+    ``IndexError`` for an index out of range and ``FeatureError`` (a ``ValueError``, plain words) for an edge a
+    fillet / chamfer cannot use (not in ``pickable_edge_indices``: a seam or a degenerated edge).
     """
     topo = _Topology(shape)
     if not 0 <= edge_index < len(topo.edges):
         raise IndexError(f"Edge index {edge_index} out of range (shape has {len(topo.edges)} edges)")
+    if not topo.usable[edge_index]:
+        raise FeatureError(
+            "That edge cannot be rounded or chamfered (the seam of a curved face, or a point): pick another edge"
+        )
     g = topo.geom(edge_index)
     refs: list[FaceRef | None] = [face_refs.get(fi) for fi in topo.adjacent[edge_index]][:2]
     while len(refs) < 2:
@@ -340,19 +353,54 @@ def _move_points(points: np.ndarray, before: SketchPlane, after: SketchPlane) ->
     return after.to_world(uv) + w[:, None] * np.asarray(after.normal)[None, :]
 
 
-def _moved_with(
+def _mappings(
     face: FaceRef, points: np.ndarray, matchers: Mapping[str, Sequence[FaceMatcher]]
-) -> np.ndarray | None:
-    """The pick-time ``points`` moved with linked ``face`` (its matcher resolves the pick-time plane to where the
-    face is now), or None when the face's matcher is not known."""
+) -> list[np.ndarray] | None:
+    """The pick-time ``points`` moved with linked ``face``: one array per way the face may have carried them (no
+    duplicates), or None when the face's matcher is not known.
+
+    The first way is ``FaceMatcher.resolve`` (the pick-time plane moved rigidly to where the face is now: right for
+    the content of a sketch on that face, e.g. a hole). When the face turned over it is not the only candidate:
+
+    - a cap that now faces the other way (e.g. the extrude went Normal -> Reverse): ``resolve`` turns it half a
+      turn about the sketch X axis (a face-linked sketch is mirrored), while the extrude's own outline and edges made
+      from it (earlier fillets / chamfers) only moved along the sketch normal: the straight projection onto the new
+      cap plane is the second way (the same as the first when the cap did not turn over);
+    - a revolve start / end face: ``resolve`` turns it about the axis until it faces the way the face faces now; when
+      the revolve changed direction its content turned half a turn further: the second way.
+
+    The callers treat two ways finding two different edges as ambiguous: the reference is reported missing rather
+    than a guess made.
+    """
     m = find_matcher(matchers.get(face.feature_id, []), face.role, face.entity_id)
     if m is None:
         return None
+    before = face.fallback_plane
     try:
-        now = m.resolve(face.fallback_plane)
+        now = m.resolve(before)
     except Exception:  # a degenerate plane: no move, the caller falls back to the next rule
         return None
-    return _move_points(points, face.fallback_plane, now)
+    out = [_move_points(points, before, now)]
+    want = m.face_sign * np.asarray(m.descriptor.plane.normal, dtype=np.float64)
+    if m.kind == "cap":
+        sn = np.asarray(m.sketch_plane.normal, dtype=np.float64)
+        origin = np.asarray(m.descriptor.plane.origin_mm, dtype=np.float64)
+        out.append(points - np.outer((points - origin[None, :]) @ sn, sn))
+    elif m.kind == "revolve" and m.axis_origin is not None and m.axis_dir is not None:
+        axis = np.asarray(m.axis_dir, dtype=np.float64)
+        ang = _signed_angle(np.asarray(before.normal, dtype=np.float64), -want, axis)
+        if ang is not None:
+            out.append(_rotate(points, np.asarray(m.axis_origin, dtype=np.float64), axis, ang))
+    unique: list[np.ndarray] = []
+    for arr in out:
+        if not any(np.allclose(arr, u, atol=1e-9, rtol=0.0) for u in unique):
+            unique.append(arr)
+    return unique
+
+
+def _matcher_kind(face: FaceRef, matchers: Mapping[str, Sequence[FaceMatcher]]) -> str | None:
+    m = find_matcher(matchers.get(face.feature_id, []), face.role, face.entity_id)
+    return m.kind if m is not None else None
 
 
 def _point_segment_distance(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
@@ -362,38 +410,8 @@ def _point_segment_distance(p: np.ndarray, a: np.ndarray, b: np.ndarray) -> floa
     return float(np.linalg.norm(p - (a + t * ab)))
 
 
-def _rule_shared(
-    topo: _Topology,
-    ref: EdgeRef,
-    want: np.ndarray,
-    groups: Mapping[tuple[str, str, str | None], list[int]],
-    matchers: Mapping[str, Sequence[FaceMatcher]],
-) -> list[int]:
-    """Rule 1: the edge(s) both linked faces share (see the module docstring for several shared edges)."""
-    linked = ref.linked_faces
-    if len(linked) != 2:
-        return []
-    fa = groups.get(_face_key(linked[0]), [])
-    fb = set(groups.get(_face_key(linked[1]), []))
-    if not fa or not fb:
-        return []
-    cands: list[int] = []
-    for fi in fa:
-        for ei in topo.face_edges.get(fi, []):
-            if ei in cands or not topo.usable[ei] or topo.geom(ei).kind != ref.curve:
-                continue
-            if any(other in fb for other in topo.adjacent[ei] if other != fi):
-                cands.append(ei)
-    cands.sort()
-    if len(cands) <= 1:
-        return cands
-    moved = None
-    for face in linked:
-        moved = _moved_with(face, want, matchers)
-        if moved is not None:
-            break
-    if moved is None:
-        moved = want
+def _select_shared(topo: _Topology, ref: EdgeRef, cands: list[int], moved: np.ndarray) -> list[int]:
+    """Rule 1 tie-break among several shared edges for one way of moving the pick-time points."""
     exact = [ei for ei in cands if _matches(topo.geom(ei), ref, moved)]
     if exact:
         return exact[:1]
@@ -408,34 +426,84 @@ def _rule_shared(
     return [min(cands, key=lambda ei: float(np.linalg.norm(topo.geom(ei).points[1] - moved[1])))]
 
 
+def _rule_shared(
+    topo: _Topology,
+    ref: EdgeRef,
+    want: np.ndarray,
+    groups: Mapping[tuple[str, str, str | None], list[int]],
+    matchers: Mapping[str, Sequence[FaceMatcher]],
+) -> tuple[list[int], bool]:
+    """Rule 1: (the edge(s) both linked faces share, ambiguous?); see the module docstring for several shared
+    edges."""
+    linked = ref.linked_faces
+    if len(linked) != 2:
+        return [], False
+    fa = groups.get(_face_key(linked[0]), [])
+    fb = set(groups.get(_face_key(linked[1]), []))
+    if not fa or not fb:
+        return [], False
+    cands: list[int] = []
+    for fi in fa:
+        for ei in topo.face_edges.get(fi, []):
+            if ei in cands or not topo.usable[ei] or topo.geom(ei).kind != ref.curve:
+                continue
+            if any(other in fb for other in topo.adjacent[ei] if other != fi):
+                cands.append(ei)
+    cands.sort()
+    if len(cands) <= 1:
+        return cands, False
+    # A side face moves rigidly (never mirrored): prefer it to carry the pick-time points.
+    ordered = sorted(linked, key=lambda f: 0 if _matcher_kind(f, matchers) == "side" else 1)
+    maps: list[np.ndarray] = [want]
+    for face in ordered:
+        got = _mappings(face, want, matchers)
+        if got:
+            maps = got
+            break
+    picks = {tuple(_select_shared(topo, ref, cands, moved)) for moved in maps}
+    if len(picks) > 1:
+        return [], True
+    return list(next(iter(picks))), False
+
+
 def _rule_one_face(
     topo: _Topology,
     ref: EdgeRef,
     want: np.ndarray,
     groups: Mapping[tuple[str, str, str | None], list[int]],
     matchers: Mapping[str, Sequence[FaceMatcher]],
-) -> list[int]:
-    """Rule 2: an edge of a linked face at the pick-time position moved with that face."""
+) -> tuple[list[int], bool]:
+    """Rule 2: (an edge of a linked face at the pick-time position moved with that face, ambiguous?)."""
     for face in ref.linked_faces:
         faces = groups.get(_face_key(face), [])
         if not faces:
             continue
-        moved = _moved_with(face, want, matchers)
-        if moved is None:
+        maps = _mappings(face, want, matchers)
+        if not maps:
             continue
-        for fi in faces:
-            for ei in topo.face_edges.get(fi, []):
-                if topo.usable[ei] and _matches(topo.geom(ei), ref, moved):
-                    return [ei]
-    return []
+        hits: set[int] = set()
+        for moved in maps:
+            for fi in faces:
+                for ei in topo.face_edges.get(fi, []):
+                    if topo.usable[ei] and _matches(topo.geom(ei), ref, moved):
+                        hits.add(ei)
+        if len(hits) > 1:
+            return [], True
+        if hits:
+            return [hits.pop()], False
+    return [], False
 
 
-def _rule_geometry(topo: _Topology, ref: EdgeRef, want: np.ndarray, identified: set[int]) -> list[int]:
-    """Rule 3: an edge at the pick-time place (same curve kind / radius). For a reference with no linked face, an
-    edge touching an identified face (``identified``) is a different edge that moved there, not the picked one."""
-    strict = not ref.linked_faces
+def _rule_geometry(
+    topo: _Topology, ref: EdgeRef, want: np.ndarray, face_keys: Mapping[int, tuple[str, str, str | None]]
+) -> list[int]:
+    """Rule 3: an edge at the pick-time place (same curve kind / radius). An edge touching an identified face the
+    reference does not name (``face_keys``: face index -> identity) is a different edge that moved there."""
+    allowed = {_face_key(f) for f in ref.linked_faces}
     for ei in range(len(topo.edges)):
-        if not topo.usable[ei] or (strict and any(fi in identified for fi in topo.adjacent[ei])):
+        if not topo.usable[ei]:
+            continue
+        if any(fi in face_keys and face_keys[fi] not in allowed for fi in topo.adjacent[ei]):
             continue
         if _matches(topo.geom(ei), ref, want):
             return [ei]
@@ -451,26 +519,28 @@ def resolve_edge_refs(
     """Find each reference's edge(s) on ``shape`` (see the module docstring for the rules).
 
     ``face_refs``: face index -> linked reference on ``shape`` (``identify_faces``); ``matchers``: feature id -> the
-    face matchers of that feature as built for ``shape`` (to move pick-time positions with a linked face).
+    face matchers of that feature as built for ``shape`` (to move pick-time positions with a linked face). A
+    reference whose edge is ambiguous (two candidate edges, see ``_mappings``) is reported missing.
     """
     res = EdgeResolution()
     if not refs:
         return res
     topo = _Topology(shape)
     groups: dict[tuple[str, str, str | None], list[int]] = {}
+    face_keys: dict[int, tuple[str, str, str | None]] = {}
     for fi in sorted(face_refs):
         fr = face_refs[fi]
         if fr is not None and fr.is_linked and 0 <= fi < topo.face_count:
             groups.setdefault(_face_key(fr), []).append(fi)
-    identified = {fi for faces in groups.values() for fi in faces}
+            face_keys[fi] = _face_key(fr)
     used: set[int] = set()
     for ri, ref in enumerate(refs):
         want = np.array([ref.start_mm, ref.mid_mm, ref.end_mm], dtype=np.float64)
-        hits = _rule_shared(topo, ref, want, groups, matchers)
-        if not hits:
-            hits = _rule_one_face(topo, ref, want, groups, matchers)
-        if not hits:
-            hits = _rule_geometry(topo, ref, want, identified)
+        hits, ambiguous = _rule_shared(topo, ref, want, groups, matchers)
+        if not hits and not ambiguous:
+            hits, ambiguous = _rule_one_face(topo, ref, want, groups, matchers)
+        if not hits and not ambiguous:
+            hits = _rule_geometry(topo, ref, want, face_keys)
         if not hits:
             res.missing.append(ri)
             continue
