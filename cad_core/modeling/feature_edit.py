@@ -38,8 +38,13 @@ from typing import Any, Sequence
 import numpy as np
 from OCP.BRepGProp import BRepGProp
 from OCP.GProp import GProp_GProps
-from OCP.TopoDS import TopoDS_Shape
+from OCP.BRep import BRep_Tool
+from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
+from OCP.TopExp import TopExp
+from OCP.TopoDS import TopoDS, TopoDS_Shape
+from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape
 
+import cad_core.modeling.edge_refs as _edge_refs_mod
 from cad_core.modeling.document import BuildResult, FeatureBuildStatus, PartDocument
 from cad_core.modeling.edge_refs import (
     EdgeRef,
@@ -64,11 +69,11 @@ from cad_core.modeling.features import (
     SketchFeature,
     feature_from_dict,
 )
-from cad_core.modeling.hole_ops import default_direction, hole_centers
+from cad_core.modeling.hole_ops import CENTER_MERGE_TOL_MM, default_direction, hole_centers
 from cad_core.modeling.hole_standards import CSK_ANGLE_DEG, preset_fields, preset_matches
 from cad_core.modeling.operations import select_edges
 from cad_core.modeling.planes import SketchPlane
-from cad_core.modeling.references import FaceRef
+from cad_core.modeling.references import FaceRef, identify_faces
 from cad_core.sketch.commands import pretty_id
 from cad_core.sketch.editor import entity_polyline
 from cad_core.sketch.entities import SketchLine
@@ -417,6 +422,26 @@ def kind_of(feat: Feature | None) -> str | None:
     return None
 
 
+def _usable_edge_indices(shape: TopoDS_Shape) -> list[int]:
+    """Edges (``get_indexed_edges`` order) bounding two different faces and not degenerated: no seam edge (one
+    face on both sides) or collapsed edge. Fallback when ``edge_refs.pickable_edge_indices`` is not there."""
+    from cad_core.modeling.operations import get_indexed_edges
+
+    ef_map = TopTools_IndexedDataMapOfShapeListOfShape()
+    TopExp.MapShapesAndAncestors_s(shape, TopAbs_EDGE, TopAbs_FACE, ef_map)
+    out: list[int] = []
+    for i, edge in enumerate(get_indexed_edges(shape)):
+        if BRep_Tool.Degenerated_s(edge) or not ef_map.Contains(edge):
+            continue
+        faces: list[Any] = []
+        for f in ef_map.FindFromKey(edge):
+            if not any(f.IsSame(g) for g in faces):
+                faces.append(f)
+        if len(faces) >= 2 and not BRep_Tool.IsClosed_s(edge, TopoDS.Face_s(faces[0])):
+            out.append(i)
+    return out
+
+
 def _next_sketch_id(doc: PartDocument, taken: Sequence[str] = ()) -> str:
     ids = {f.id for f in doc.features} | set(taken)
     n = sum(1 for f in doc.features if isinstance(f, SketchFeature)) + 1
@@ -479,6 +504,8 @@ class SolidFeatureSession:
         self._legacy_refs: list[EdgeRef] | None = None
         self._legacy_idx: list[int] | None = None
         self._pre_call: Any = None  # the run-2 feature as it was before the current set_fields call
+        self._pick_model_cache: tuple[TopoDS_Shape | None, dict[int, FaceRef]] | None = None
+        self._pickable: list[int] | None = None
         base_doc = PartDocument.from_dict(self._base)
         self._main_body = "Main"
         if kind in ("hole", *EDGE_KINDS):
@@ -646,8 +673,9 @@ class SolidFeatureSession:
 
         A new feature reuses the document's ``last_build`` (as it was when the session started) when it is current
         (its feature ids are the document's, like ``_baseline_statuses`` checks); otherwise, and for an edited
-        feature, ``features[:index]`` of the session's copy is rebuilt. Its ``shape`` is what the viewport shows
-        while the panel is open: edge / face indices of viewport picks refer to it.
+        feature, ``features[:index]`` of the session's copy is rebuilt. Its ``shape`` is the active body; the
+        viewport shows and picks on ``pick_shape()`` (the feature's own body, which an edited feature may have on
+        another body than the active one).
         """
         if self._pick_build is None:
             ids = [str(fd.get("id")) for fd in self._base.get("features", [])]
@@ -664,6 +692,50 @@ class SolidFeatureSession:
                 self._pick_build = work.rebuild()
         return self._pick_build
 
+    def _pick_model(self) -> tuple[TopoDS_Shape | None, dict[int, FaceRef]]:
+        """(pick shape, its face references), computed once: the body the feature works on in ``pick_build`` (its
+        ``body_name``; a new feature's is the shown one), else the build's shape."""
+        if self._pick_model_cache is None:
+            build = self.pick_build()
+            shape, refs = build.shape, None
+            body = build.bodies.get(getattr(self.feature, "body_name", "") or "")
+            if body is not None and (shape is None or not body.IsSame(shape)):
+                shape = body
+                # the body's own face provenance, as the rebuild finds it (PartDocument._feature_edges)
+                matchers = [m for ms in build.face_matchers.values() for m in ms]
+                try:
+                    refs = identify_faces(body, matchers) if matchers else {}
+                except Exception:  # provenance must never break the panel: edges are still found by position
+                    _log.warning("Feature panel: face provenance of body %r failed", self.feature.body_name, exc_info=True)
+                    refs = {}
+            if refs is None:
+                refs = dict(build.face_refs) if shape is not None else {}
+            self._pick_model_cache = (shape, refs)
+        return self._pick_model_cache
+
+    def pick_shape(self) -> TopoDS_Shape | None:
+        """The shape the viewport shows and picks on while the panel is open (None when there is no model): the body
+        the feature works on, as it is just before the feature (``pick_build``). Every edge / face index the session
+        takes or returns (``toggle_edge``, ``add_face_edges``, ``picked_edge_indices``, ``set_placement_face``, the
+        ``edge_index`` argument) is a ``get_indexed_edges`` / ``get_indexed_faces`` index of this shape."""
+        return self._pick_model()[0]
+
+    def pick_face_refs(self) -> dict[int, FaceRef]:
+        """Face index of ``pick_shape()`` -> its linked reference (faces whose producer is identified)."""
+        return dict(self._pick_model()[1])
+
+    def pickable_edge_indices(self) -> list[int]:
+        """Edges of ``pick_shape()`` a fillet / chamfer can use (no seam / degenerated edges: a reference to one is
+        never found again); a click on another edge is ignored."""
+        if self._pickable is None:
+            shape = self.pick_shape()
+            if shape is None:
+                self._pickable = []
+            else:
+                fn = getattr(_edge_refs_mod, "pickable_edge_indices", None)
+                self._pickable = list(fn(shape)) if fn is not None else _usable_edge_indices(shape)
+        return list(self._pickable)
+
     def _active_body_name(self) -> str:
         """The body the pick model shows (a new fillet / chamfer / hole works on it); "Main" when there is none."""
         build = self.pick_build()
@@ -679,13 +751,20 @@ class SolidFeatureSession:
     # -- run 2: picked edges (fillet / chamfer) ----------------------------------------------------------------
     #
     # The panel's edge list is the feature's ``edge_refs`` (an older index / selector feature: its current edges as
-    # references, ``_list_refs``). Indices are always edges of ``pick_build().shape``. A reference may name no edge
-    # of the pick model (lost by an earlier change: listed "(not found)") or, by its face rule, more than one.
+    # references, ``_list_refs``). Indices are always edges of ``pick_shape()``. A reference may name no edge of the
+    # pick model (lost by an earlier change: listed "(not found)") or, by its face rule, more than one.
 
     def _edge_kind_feature(self) -> FilletFeature | ChamferFeature:
         if not isinstance(self.feature, (FilletFeature, ChamferFeature)):
             raise TypeError("edges apply to a fillet / chamfer")
         return self.feature
+
+    def _ref_from_index(self, edge_index: int) -> EdgeRef:
+        """The reference of pick-model edge ``edge_index`` (``IndexError`` for a bad index)."""
+        shape, refs = self._pick_model()
+        if shape is None:
+            raise IndexError("There is no model to pick edges on")
+        return edge_ref_from_pick(shape, edge_index, refs)
 
     def _ref_edge_indices(self, ref: EdgeRef) -> list[int]:
         """The pick-model edge indices one reference names (``resolve_edge_refs`` with the pick model's face
@@ -693,12 +772,12 @@ class SolidFeatureSession:
         hit = self._ref_cache.get(ref)
         if hit is None:
             hit = []
-            build = self.pick_build()
-            if build.shape is not None:
+            shape, refs = self._pick_model()
+            if shape is not None:
                 try:
-                    res = resolve_edge_refs(build.shape, [ref], build.face_refs, build.face_matchers)
+                    res = resolve_edge_refs(shape, [ref], refs, self.pick_build().face_matchers)
                     for edge in res.edges:
-                        i = edge_index_of(build.shape, edge)
+                        i = edge_index_of(shape, edge)
                         if i >= 0 and i not in hit:
                             hit.append(i)
                 except Exception:  # a lookup problem only makes the edge "not found" in the panel
@@ -713,9 +792,9 @@ class SolidFeatureSession:
         if self._legacy_idx is None:
             self._legacy_idx = []
             orig = feature_from_dict(self._original) if self._original is not None else None
-            build = self.pick_build()
-            if isinstance(orig, (FilletFeature, ChamferFeature)) and build.shape is not None:
-                body = build.bodies.get(orig.body_name)
+            shape = self.pick_shape()
+            if isinstance(orig, (FilletFeature, ChamferFeature)) and shape is not None:
+                body = self.pick_build().bodies.get(orig.body_name)
                 if body is not None:
                     try:
                         edges = select_edges(
@@ -728,7 +807,7 @@ class SolidFeatureSession:
                         _log.warning("Feature panel: could not select the edges of %s", orig.id, exc_info=True)
                         edges = []
                     for edge in edges:
-                        i = edge_index_of(build.shape, edge)
+                        i = edge_index_of(shape, edge)
                         if i >= 0 and i not in self._legacy_idx:
                             self._legacy_idx.append(i)
         return list(self._legacy_idx)
@@ -741,11 +820,7 @@ class SolidFeatureSession:
         if f.edge_selector == EdgeSelector.PICKED:
             return list(f.edge_refs)
         if self._legacy_refs is None:
-            build = self.pick_build()
-            shape = build.shape
-            self._legacy_refs = (
-                [edge_ref_from_pick(shape, i, build.face_refs) for i in self._legacy_indices()] if shape is not None else []
-            )
+            self._legacy_refs = [self._ref_from_index(i) for i in self._legacy_indices()]
         return list(self._legacy_refs)
 
     def _edge_feature(self) -> FilletFeature | ChamferFeature:
@@ -788,25 +863,24 @@ class SolidFeatureSession:
         """Unpick the pick-model edges ``drop``; a reference that also names other edges is replaced by references
         to those other edges."""
         f = self._edge_feature()
-        build = self.pick_build()
         out: list[EdgeRef] = []
         for ref in f.edge_refs:
             hits = self._ref_edge_indices(ref)
             if not drop.intersection(hits):
                 out.append(ref)
                 continue
-            if build.shape is not None:
-                out.extend(edge_ref_from_pick(build.shape, i, build.face_refs) for i in hits if i not in drop)
+            out.extend(self._ref_from_index(i) for i in hits if i not in drop)
         f.edge_refs = out
 
     def picked_edge_indices(self) -> list[int]:
-        """Indices (``get_indexed_edges`` order of ``pick_build().shape``) of the picked edges, for the highlight
-        (list order, each edge once).
+        """Indices (``get_indexed_edges`` order of ``pick_shape()``) of the picked edges, for the highlight (list
+        order, each edge once).
 
-        ``resolve_edge_refs`` on the pick model with its face provenance (``BuildResult.face_refs`` /
-        ``face_matchers``); an older index / selector based feature shows the edges it currently works on."""
+        ``resolve_edge_refs`` on the pick model with its face provenance (``pick_face_refs`` /
+        ``BuildResult.face_matchers``); an older index / selector based feature shows the edges it currently works
+        on."""
         f = self.feature
-        if not isinstance(f, (FilletFeature, ChamferFeature)) or self.pick_build().shape is None:
+        if not isinstance(f, (FilletFeature, ChamferFeature)) or self.pick_shape() is None:
             return []
         if f.edge_selector != EdgeSelector.PICKED:
             return self._legacy_indices()
@@ -822,13 +896,13 @@ class SolidFeatureSession:
         return len(self.picked_edge_indices())
 
     def toggle_edge(self, edge_index: int) -> bool:
-        """Click on edge ``edge_index`` of ``pick_build().shape``: add it (True) or, when already picked, remove it
-        (False). Raises ``IndexError`` for a bad index."""
+        """Click on edge ``edge_index`` of ``pick_shape()``: add it (True) or, when already picked, remove it
+        (False). Raises ``IndexError`` for a bad index. A seam / degenerated edge (not in
+        ``pickable_edge_indices``) is ignored: False, nothing changes."""
         self._edge_kind_feature()
-        build = self.pick_build()
-        if build.shape is None:
-            raise IndexError("There is no model to pick edges on")
-        ref = edge_ref_from_pick(build.shape, edge_index, build.face_refs)  # IndexError before anything changes
+        ref = self._ref_from_index(edge_index)  # IndexError before anything changes
+        if edge_index not in self.pickable_edge_indices():
+            return False
         added = edge_index not in self.picked_edge_indices()
         if added:
             self._edge_feature().edge_refs.append(ref)
@@ -841,17 +915,18 @@ class SolidFeatureSession:
         """Click on face ``face_index`` of the pick model: add all its edges not picked yet; returns how many.
 
         A face whose edges are all picked already is a toggle: its edges are all unpicked and the result is minus
-        their number (so a second click on a face undoes the first). Seam edges are never added. Raises
-        ``IndexError`` for a bad index."""
+        their number (so a second click on a face undoes the first). Seam / degenerated edges are never added.
+        Raises ``IndexError`` for a bad index."""
         self._edge_kind_feature()
-        build = self.pick_build()
-        if build.shape is None:
+        shape = self.pick_shape()
+        if shape is None:
             return 0
-        face_edges = face_edge_indices(build.shape, face_index)
+        usable = set(self.pickable_edge_indices())
+        face_edges = [ei for ei in face_edge_indices(shape, face_index) if ei in usable]
         have = set(self.picked_edge_indices())
         missing = [ei for ei in face_edges if ei not in have]
         if missing:
-            self._edge_feature().edge_refs.extend(edge_ref_from_pick(build.shape, ei, build.face_refs) for ei in missing)
+            self._edge_feature().edge_refs.extend(self._ref_from_index(ei) for ei in missing)
             self._edges_changed()
             return len(missing)
         if face_edges:
@@ -898,11 +973,11 @@ class SolidFeatureSession:
         hole goes Reverse (face sketches have outward normals: into the body)."""
         if self.kind != "hole" or not self.is_new:
             raise TypeError("click placement applies to a new hole")
-        build = self.pick_build()
-        if build.shape is None:
+        shape, face_refs = self._pick_model()
+        if shape is None:
             raise IndexError("There is no model to place holes on")
-        plane = SketchPlane.from_shape_face(build.shape, face_index)
-        ref = build.face_ref(face_index)
+        plane = SketchPlane.from_shape_face(shape, face_index)
+        ref = face_refs.get(face_index)
         ref = dataclasses.replace(ref, fallback_plane=plane) if ref is not None else FaceRef.fixed(plane)
         sid = _next_sketch_id(self.base_document(), [self.feature.id])
         self.placement = HolePlacement(face_index, ref, plane, sid, self._placement_name())
@@ -926,9 +1001,13 @@ class SolidFeatureSession:
         return name
 
     def add_center_uv(self, u: float, v: float) -> int:
-        """Add a hole centre at (u, v) of the placement plane; returns its index."""
+        """Add a hole centre at (u, v) of the placement plane; returns its index. A centre within
+        ``hole_ops.CENTER_MERGE_TOL_MM`` of one already placed is that hole (its index; nothing is added)."""
         if self.placement is None:
             raise RuntimeError("Pick the face to place the holes on first")
+        for i, (cu, cv) in enumerate(self.placement.centers_uv):
+            if abs(cu - float(u)) <= CENTER_MERGE_TOL_MM and abs(cv - float(v)) <= CENTER_MERGE_TOL_MM:
+                return i
         self.placement.centers_uv.append((float(u), float(v)))
         return len(self.placement.centers_uv) - 1
 
@@ -1207,6 +1286,13 @@ class SolidFeatureSession:
             elif key == "drill_point":
                 value = bool(value)
             explicit[key] = value
+            if key == "body_name" and value != f.body_name:
+                # another body: another pick shape (edge indices / references are looked up again)
+                self._pick_model_cache = None
+                self._pickable = None
+                self._ref_cache.clear()
+                self._legacy_refs = None
+                self._legacy_idx = None
             setattr(f, key, value)
         if isinstance(f, HoleFeature) and old_type is not None:
             self._hole_type_changed(old_type, explicit)
@@ -1333,9 +1419,13 @@ class SolidFeatureSession:
     def commit(self, doc: PartDocument) -> tuple[str, str]:
         """Write the candidate into ``doc`` (appended when new, replaced in place when edited) and return
         (feature id, undo label): "Add Extrude 2" / "Edit Extrude 2". The caller rebuilds and records undo.
-        A hole placed by clicking also adds its position sketch (before the hole; the same undo step)."""
+        A hole placed by clicking also adds its position sketch (before the hole; the same undo step).
+        ``ValueError`` with the ``missing_input`` text (nothing written) while edges / a face / centres are missing."""
         if self.closed:
             raise RuntimeError("The feature session is closed")
+        missing = self.missing_input()
+        if missing:
+            raise ValueError(missing)  # nothing to commit yet (no edges / no face / no centres)
         cand = _copy_feature(self.feature)
         if isinstance(cand, ExtrudeFeature) and cand.extent != ExtrudeExtent.UP_TO_FACE:
             cand.up_to_face = None  # no stale hidden reference

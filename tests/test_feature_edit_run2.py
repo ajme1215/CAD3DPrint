@@ -627,3 +627,169 @@ def test_an_edited_fillet_lists_a_lost_edge_as_not_found():
     assert res.ok and "1 of 2" in res.warning
     s.remove_edge(next(i for i, lab in enumerate(labels) if lab.endswith("(not found)")))
     assert s.dirty and s.update().ok and s.update().warning == ""
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# Fix round: several bodies, refused commits, duplicate centres, seam edges, a reference on several edges
+# ----------------------------------------------------------------------------------------------------------------
+
+
+def _plate_and_second_body() -> PartDocument:
+    """The plate (body "Main"), then a separate block as a new body "Body 2" (the active body afterwards)."""
+    doc = _plate()
+    sk = Sketch(id="sk_2", name="Block")
+    sk.add_rectangle(100.0, 0.0, 10.0, 10.0)
+    doc.add_feature(SketchFeature("sk_2", "Block", SketchPlane.XY(), sk))
+    doc.add_feature(
+        ExtrudeFeature(
+            "ext_2", "Extrude 2", "sk_2", Length.from_mm(5.0), operation=OperationType.NEW_BODY, body_name="Body 2"
+        )
+    )
+    return doc
+
+
+@pytest.mark.parametrize("picked", [False, True])
+def test_edited_fillet_on_a_body_that_is_not_the_active_one_picks_on_its_body(picked):
+    plate_shape = _plate().last_build.shape
+    i1 = _top_edge_front(plate_shape)
+    i2 = _line_edge(plate_shape, (0, 20, 10), (40, 20, 10))
+    doc = _plate_and_second_body()
+    if picked:
+        from cad_core.modeling.edge_refs import edge_ref_from_pick
+
+        plate = _plate().last_build
+        ref = edge_ref_from_pick(plate.shape, i1, plate.face_refs)
+        fil = FilletFeature("fil_1", "Fillet 1", Length.from_mm(1.0), EdgeSelector.PICKED, edge_refs=[ref])
+    else:
+        fil = FilletFeature("fil_1", "Fillet 1", Length.from_mm(1.0), EdgeSelector.EXPLICIT, [i1])
+    doc.add_feature(fil)
+    build = doc.rebuild()
+    assert build.success and not any(st.warning for st in build.feature_statuses)
+    before = doc.to_dict()
+
+    s = SolidFeatureSession(doc, "fillet", feature_id="fil_1")
+    assert not s.pick_build().shape.IsSame(s.pick_build().bodies["Main"])  # the active body is Body 2 ...
+    assert s.pick_shape().IsSame(s.pick_build().bodies["Main"])  # ... the fillet's own body is the plate
+    assert len(get_indexed_edges(s.pick_shape())) == 12
+    assert s.picked_edge_indices() == [i1] and s.edge_count() == 1
+    assert not any(lab.endswith("(not found)") for lab in s.edge_labels())
+    res = s.update()
+    assert res.ok, res.message
+    assert not s.dirty
+    s.commit(doc)
+    assert doc.to_dict() == before
+
+    s = SolidFeatureSession(doc, "fillet", feature_id="fil_1")
+    assert s.toggle_edge(i2) is True and sorted(s.picked_edge_indices()) == sorted([i1, i2])
+    res = s.update()
+    assert res.ok, res.message
+    rounded = (1.0 - math.pi / 4.0) * 40.0
+    assert res.build.bodies["Main"] is not None
+    from cad_core.modeling.operations import analyze_shape
+
+    assert analyze_shape(res.build.bodies["Main"]).volume_mm3 == pytest.approx(PLATE_MM3 - 2 * rounded, rel=1e-5)
+
+
+def test_commit_refuses_missing_input_and_the_session_stays_open():
+    doc = _plate()
+    before = doc.to_dict()
+    s = SolidFeatureSession(doc, "hole")
+    with pytest.raises(ValueError, match=MSG_PICK_HOLE_FACE):
+        s.commit(doc)
+    s.set_placement_face(_planar_face(s.pick_build().shape, (0, 0, 1), 10.0))
+    with pytest.raises(ValueError, match=MSG_PLACE_HOLES):
+        s.commit(doc)
+    assert doc.to_dict() == before and not s.closed
+    s.add_center_world((10.0, 10.0, 10.0))
+    assert s.commit(doc)[0] == "hole_1"
+
+    doc = _plate()
+    before = doc.to_dict()
+    f = SolidFeatureSession(doc, "fillet")
+    with pytest.raises(ValueError, match="Pick the edges to round"):
+        f.commit(doc)
+    assert doc.to_dict() == before
+    f.toggle_edge(_top_edge_front(f.pick_shape()))
+    f.commit(doc)
+    e = SolidFeatureSession(doc, "fillet", feature_id="fil_1")
+    e.clear_edges()
+    with pytest.raises(ValueError, match="Pick the edges to round"):
+        e.commit(doc)
+
+
+def test_a_second_click_on_a_placed_centre_is_the_same_hole():
+    doc = _plate()
+    s = SolidFeatureSession(doc, "hole")
+    s.set_placement_face(_planar_face(s.pick_build().shape, (0, 0, 1), 10.0))
+    assert s.add_center_world((10.0, 10.0, 10.0)) == 0
+    assert s.add_center_world((30.0, 10.0, 10.0)) == 1
+    assert s.add_center_world((10.0, 10.0, 10.0)) == 0
+    assert s.hole_count() == 2 and len(s.centers_uv()) == 2
+
+
+def test_seam_edges_are_never_picked():
+    from OCP.BRepAdaptor import BRepAdaptor_Surface
+    from OCP.GeomAbs import GeomAbs_Cylinder
+
+    doc = _plate()
+    h = SolidFeatureSession(doc, "hole")
+    h.set_placement_face(_planar_face(h.pick_build().shape, (0, 0, 1), 10.0))
+    h.add_center_world((20.0, 10.0, 10.0))
+    h.update(extent="through_all", diameter=6.0)
+    h.commit(doc)
+    doc.rebuild()
+
+    s = SolidFeatureSession(doc, "fillet")
+    shape = s.pick_shape()
+    usable = s.pickable_edge_indices()
+    seams = [i for i in range(len(get_indexed_edges(shape))) if i not in usable]
+    assert seams  # the hole's cylinder has a seam edge
+    assert s.toggle_edge(seams[0]) is False
+    assert s.feature.edge_refs == [] and s.picked_edge_indices() == []
+    cyl = next(i for i, f in enumerate(get_indexed_faces(shape)) if BRepAdaptor_Surface(f).GetType() == GeomAbs_Cylinder)
+    assert s.add_face_edges(cyl) == 2  # the two circles, not the seam
+    assert not set(s.picked_edge_indices()) & set(seams)
+    with pytest.raises(IndexError):
+        s.toggle_edge(len(get_indexed_edges(shape)))
+
+
+def test_edge_list_stays_consistent_when_an_edge_is_split_before_the_fillet():
+    """The front edge is cut in two by a slot added before the fillet. With the full resolver its reference names
+    both pieces; with a position-only resolver it is not found. Either way the list, the highlight and OK without a
+    change stay consistent."""
+    doc = _plate()
+    s = SolidFeatureSession(doc, "fillet")
+    shape = s.pick_shape()
+    e_back = _line_edge(shape, (0, 20, 10), (40, 20, 10))
+    s.toggle_edge(_top_edge_front(shape))
+    s.toggle_edge(e_back)
+    s.update(radius=1.0)
+    s.commit(doc)
+    slot = Sketch(id="sk_s", name="Slot")
+    slot.add_rectangle(15.0, -5.0, 10.0, 10.0)
+    doc.features.insert(2, SketchFeature("sk_s", "Slot", SketchPlane.XY(), slot))
+    doc.features.insert(
+        3,
+        ExtrudeFeature(
+            "ext_s", "Slot cut", "sk_s", Length.from_mm(5.0), operation=OperationType.CUT,
+            extent=ExtrudeExtent.THROUGH_ALL,
+        ),
+    )
+    doc.rebuild()
+    before = doc.to_dict()
+
+    e = SolidFeatureSession(doc, "fillet", feature_id="fil_1")
+    labels = e.edge_labels()
+    picked = e.picked_edge_indices()
+    shape = e.pick_shape()
+    back = _line_edge(shape, (0, 20, 10), (40, 20, 10))
+    assert len(labels) == 2 and back in picked
+    assert len(picked) in (1, 3)  # front reference not found / found as its two pieces
+    assert labels[0].endswith("(not found)") == (len(picked) == 1)
+    assert e.edge_count() == len(picked) and not e.dirty
+    e.commit(doc)
+    assert doc.to_dict() == before
+
+    e = SolidFeatureSession(doc, "fillet", feature_id="fil_1")
+    e.remove_edge(0)  # the front reference: every piece of it goes
+    assert e.picked_edge_indices() == [back] and e.dirty
