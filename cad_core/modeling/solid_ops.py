@@ -12,11 +12,17 @@ Semantics (all deterministic, no randomness):
   plane), a negative angle widens it; holes in the profile go the opposite way (they widen with a positive
   draft), because the whole profile region is offset in its plane. So a positive-draft cut from a top face is a
   pocket that is wider at the top, like a moulded pocket.
-* Through All sizes the span from the target's bounding box plus a small margin; with a draft it is allowed as
-  long as the profile does not collapse at that depth (else ``FeatureError``).
+* Through All ends exactly at the target's extreme extent along the normal (no margin, so an added Through All
+  is flush with the body); with a draft it is allowed as long as the profile does not collapse before the
+  body's far side (else ``FeatureError``).
 * Up To Face ignores NORMAL / REVERSE: the side is the one the plane lies on. The tool is extruded past the
   plane and trimmed by it, so it reaches the plane beyond the face's edges, and an inclined plane gives a
   wedge-shaped end.
+
+Known limitations of drafted walls: they are ruled lofts between each loop and its in-plane offset, so their
+surfaces may be B-splines rather than planes / cones (volumes are exact). When an offset makes an edge vanish
+(a short edge between two convex corners), the loft pairs mismatched edges and the walls twist slightly (about
+0.07 % volume error in the reviewer's probe). A concave profile whose offset splits in two is refused.
 """
 
 from __future__ import annotations
@@ -26,17 +32,24 @@ import math
 from OCP.Bnd import Bnd_Box
 from OCP.BRep import BRep_Builder, BRep_Tool
 from OCP.BRepBndLib import BRepBndLib
-from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy, BRepBuilderAPI_MakeFace, BRepBuilderAPI_Transform
+from OCP.BRepAdaptor import BRepAdaptor_Curve
+from OCP.BRepBuilderAPI import (
+    BRepBuilderAPI_Copy,
+    BRepBuilderAPI_MakeEdge,
+    BRepBuilderAPI_MakeFace,
+    BRepBuilderAPI_MakeWire,
+    BRepBuilderAPI_Transform,
+)
 from OCP.BRepGProp import BRepGProp, BRepGProp_Face
 from OCP.BRepOffsetAPI import BRepOffsetAPI_MakeOffset, BRepOffsetAPI_ThruSections
 from OCP.BRepPrimAPI import BRepPrimAPI_MakeHalfSpace, BRepPrimAPI_MakePrism
 from OCP.BRepTools import BRepTools
-from OCP.GeomAbs import GeomAbs_Intersection
+from OCP.GeomAbs import GeomAbs_Arc, GeomAbs_Circle, GeomAbs_Intersection
 from OCP.GProp import GProp_GProps
-from OCP.TopAbs import TopAbs_SOLID, TopAbs_VERTEX, TopAbs_WIRE
+from OCP.TopAbs import TopAbs_EDGE, TopAbs_SOLID, TopAbs_VERTEX, TopAbs_WIRE
 from OCP.TopExp import TopExp_Explorer
-from OCP.TopoDS import TopoDS, TopoDS_Compound, TopoDS_Face, TopoDS_Shape, TopoDS_Wire
-from OCP.gp import gp_Ax1, gp_Ax3, gp_Dir, gp_Pln, gp_Pnt, gp_Trsf, gp_Vec
+from OCP.TopoDS import TopoDS, TopoDS_Compound, TopoDS_Edge, TopoDS_Face, TopoDS_Shape, TopoDS_Wire
+from OCP.gp import gp_Ax1, gp_Ax3, gp_Circ, gp_Dir, gp_Pln, gp_Pnt, gp_Trsf, gp_Vec
 
 from cad_core.modeling.errors import FeatureError
 from cad_core.modeling.features import ExtrudeDirection, ExtrudeExtent
@@ -45,6 +58,7 @@ from cad_core.modeling.operations import (
     analyze_shape,
     boolean_common,
     boolean_cut,
+    boolean_fuse,
     extrude_faces,
     revolve_faces,
 )
@@ -54,6 +68,9 @@ from cad_core.modeling.planes import SketchPlane
 MAX_DRAFT_DEG = 89.0
 #: Geometric tolerance (mm) for "on the plane" / "on the axis" tests.
 _TOL_MM = 1e-5
+#: A profile reaching past the revolve axis by more than this (mm) crosses it (``BRepPrimAPI_MakeRevol`` fails
+#: on far smaller crossings than ``_TOL_MM``).
+_AXIS_TOL_MM = 1e-7
 #: Below this |cos| between two directions they are treated as perpendicular.
 _PARALLEL_TOL = 1e-6
 
@@ -177,24 +194,72 @@ def _loop_region(wire: TopoDS_Wire, normal: tuple[float, float, float]) -> TopoD
     raise RuntimeError("OpenCascade could not orient a profile loop")
 
 
+def _full_circle(wire: TopoDS_Wire) -> tuple[gp_Circ, float, float] | None:
+    """(circle, first parameter, last parameter) of a loop made of one closed circular edge, else None."""
+    edges: list[TopoDS_Edge] = []
+    exp = TopExp_Explorer(wire, TopAbs_EDGE)
+    while exp.More():
+        edges.append(TopoDS.Edge_s(exp.Current()))
+        exp.Next()
+    if len(edges) != 1:
+        return None
+    curve = BRepAdaptor_Curve(edges[0])
+    if curve.GetType() != GeomAbs_Circle:
+        return None
+    if abs(curve.LastParameter() - curve.FirstParameter() - 2.0 * math.pi) > 1e-9:
+        return None
+    return curve.Circle(), curve.FirstParameter(), curve.LastParameter()
+
+
+def _offset_shape(region_face: TopoDS_Face, delta: float) -> TopoDS_Shape | None:
+    """``BRepOffsetAPI_MakeOffset`` of a planar region, sharp joins first, round joins as a fallback.
+
+    Sharp (intersection) joins keep polygon corners sharp; they fail on smooth closed curves whose seam has a
+    tiny kink (closed splines), where round (arc) joins work. None when neither gives a wire.
+    """
+    for join in (GeomAbs_Intersection, GeomAbs_Arc):
+        try:
+            maker = BRepOffsetAPI_MakeOffset(region_face, join)
+            maker.Perform(delta)
+            if not maker.IsDone():
+                continue
+            result = maker.Shape()
+        except Exception:  # noqa: BLE001 - a kernel failure here means "try the next join / give up"
+            continue
+        if not result.IsNull() and _wires_of(result):
+            return result
+    return None
+
+
 def _offset_loop(wire: TopoDS_Wire, normal: tuple[float, float, float], delta: float, what: str) -> TopoDS_Wire:
     """Offset a closed planar loop in its plane by ``delta`` (> 0 grows the region it bounds, < 0 shrinks it).
 
     Sharp corners stay sharp (intersection joins), so a drafted polygon is a frustum with straight edges.
     Raises ``FeatureError`` when the loop collapses or splits.
+
+    A full circle is offset analytically (same axis, radius + ``delta``): in cadquery-ocp 7.9.3,
+    ``BRepOffsetAPI_MakeOffset`` on a single full circle of radius <= 1 mm with an inward offset crashes the
+    process (access violation), so it is never called for full circles.
     """
     too_large = FeatureError(f"draft angle too large for this depth (the {what} collapses)")
+    full = _full_circle(wire)
+    if full is not None:
+        circle, first, last = full
+        radius = circle.Radius() + delta
+        if radius <= 1e-6 * max(circle.Radius(), 1.0):
+            raise too_large
+        # Same frame and parameter range, so the seams line up and the ruled wall is a true cone, not twisted.
+        edge = BRepBuilderAPI_MakeEdge(gp_Circ(circle.Position(), radius), first, last).Edge()
+        return BRepBuilderAPI_MakeWire(edge).Wire()
+
     region_face = _loop_region(wire, normal)
     area0 = _face_area(region_face)
-    try:
-        maker = BRepOffsetAPI_MakeOffset(region_face, GeomAbs_Intersection)
-        maker.Perform(delta)
-        ok = maker.IsDone()
-        result = maker.Shape() if ok else None
-    except Exception as exc:  # noqa: BLE001 - kernel failure while offsetting = collapsed profile
-        raise too_large from exc
-    if result is None or result.IsNull():
-        raise too_large
+    result = _offset_shape(region_face, delta)
+    if result is None:
+        if delta < 0.0:
+            raise too_large
+        # Growing a loop cannot collapse it: this is a kernel limitation, not the user's angle.
+        raise FeatureError(f"could not taper the side walls of this {what} (the outline could not be offset)")
     wires = _wires_of(result)
     if len(wires) != 1:
         raise too_large
@@ -222,36 +287,67 @@ def _ruled_loft(bottom: TopoDS_Wire, top: TopoDS_Wire) -> TopoDS_Shape:
     return loft.Shape()
 
 
-def _drafted_half(
-    face: TopoDS_Face, normal: tuple[float, float, float], sign: float, height: float, draft_deg: float
+def _straight_cap(
+    wire: TopoDS_Wire, normal: tuple[float, float, float], vec: tuple[float, float, float]
 ) -> TopoDS_Shape:
-    """One face extruded ``height`` towards ``sign * normal`` with tapered walls (narrowing for draft > 0)."""
+    """Straight prism of the region bounded by ``wire`` along ``vec`` (the undrafted margin past a drafted end)."""
+    prism = BRepPrimAPI_MakePrism(_loop_region(wire, normal), gp_Vec(*vec), False, True)
+    prism.Build()
+    if not prism.IsDone():
+        raise RuntimeError("OpenCascade BRepPrimAPI_MakePrism failed")
+    return prism.Shape()
+
+
+def _drafted_half(
+    face: TopoDS_Face,
+    normal: tuple[float, float, float],
+    sign: float,
+    height: float,
+    draft_deg: float,
+    extra: float = 0.0,
+) -> TopoDS_Shape:
+    """One face extruded ``height`` towards ``sign * normal`` with tapered walls (narrowing for draft > 0).
+
+    ``extra`` > 0 continues the far end with straight (undrafted) walls for that length: the trim margin past an
+    inclined up-to plane, which must not count against the draft's depth.
+    """
     delta = -height * math.tan(math.radians(draft_deg))  # region offset at the far end
     move = (sign * height * normal[0], sign * height * normal[1], sign * height * normal[2])
+    extra_vec = (sign * extra * normal[0], sign * extra * normal[1], sign * extra * normal[2])
     # Work on a copy: the loft and the booleans share (and may update) the edges of their inputs, which must not
     # leak into the caller's sketch faces or into the other half of a symmetric extrude.
     face = TopoDS.Face_s(BRepBuilderAPI_Copy(face, True, False).Shape())
     outer = BRepTools.OuterWire_s(face)
-    outer_top = _translated(_offset_loop(outer, normal, delta, "profile"), move)
-    solid = _ruled_loft(outer, TopoDS.Wire_s(outer_top))
+    outer_top = TopoDS.Wire_s(_translated(_offset_loop(outer, normal, delta, "profile"), move))
+    solid = _ruled_loft(outer, outer_top)
+    if extra > 0.0:
+        solid = boolean_fuse(solid, _straight_cap(outer_top, normal, extra_vec))
     for wire in _wires_of(face):
         if wire.IsSame(outer):
             continue
         # The hole is the complement: it grows when the region shrinks.
-        hole_top = _translated(_offset_loop(wire, normal, -delta, "hole"), move)
-        solid = boolean_cut(solid, _ruled_loft(wire, TopoDS.Wire_s(hole_top)))
+        hole_top = TopoDS.Wire_s(_translated(_offset_loop(wire, normal, -delta, "hole"), move))
+        hole = _ruled_loft(wire, hole_top)
+        if extra > 0.0:
+            hole = boolean_fuse(hole, _straight_cap(hole_top, normal, extra_vec))
+        solid = boolean_cut(solid, hole)
     return solid
 
 
 def _drafted_span(
-    faces: list[TopoDS_Face], normal: tuple[float, float, float], d_neg: float, d_pos: float, draft_deg: float
+    faces: list[TopoDS_Face],
+    normal: tuple[float, float, float],
+    d_neg: float,
+    d_pos: float,
+    draft_deg: float,
+    extra_neg: float = 0.0,
+    extra_pos: float = 0.0,
 ) -> TopoDS_Shape:
     parts: list[TopoDS_Shape] = []
     for face in faces:
-        if d_pos > 0.0:
-            parts.append(_drafted_half(face, normal, 1.0, d_pos, draft_deg))
-        if d_neg > 0.0:
-            parts.append(_drafted_half(face, normal, -1.0, d_neg, draft_deg))
+        for sign, height, extra in ((1.0, d_pos, extra_pos), (-1.0, d_neg, extra_neg)):
+            if height > 0.0:
+                parts.append(_drafted_half(face, normal, sign, height, draft_deg, extra))
     shape = _combine_shapes(parts)
     metrics = analyze_shape(shape)
     if not metrics.is_valid or metrics.volume_mm3 <= 0.0:
@@ -262,33 +358,42 @@ def _drafted_span(
 
 
 def _span(
-    faces: list[TopoDS_Face], plane: SketchPlane, d_neg: float, d_pos: float, draft_deg: float
+    faces: list[TopoDS_Face],
+    plane: SketchPlane,
+    d_neg: float,
+    d_pos: float,
+    draft_deg: float,
+    extra_neg: float = 0.0,
+    extra_pos: float = 0.0,
 ) -> TopoDS_Shape:
+    """Tool from ``-d_neg`` to ``+d_pos`` (drafted), continued straight by ``extra_neg`` / ``extra_pos``."""
     if abs(draft_deg) <= 1e-9:
-        return _straight_span(faces, plane.normal, d_neg, d_pos)
-    return _drafted_span(faces, plane.normal, d_neg, d_pos, draft_deg)
+        return _straight_span(faces, plane.normal, d_neg + extra_neg, d_pos + extra_pos)
+    return _drafted_span(faces, plane.normal, d_neg, d_pos, draft_deg, extra_neg, extra_pos)
 
 
 def _through_all_span(
     plane: SketchPlane, direction: ExtrudeDirection, target: TopoDS_Shape | None
 ) -> tuple[float, float]:
+    """``(d_neg, d_pos)``: from the sketch plane to the body's far extent on the requested side(s)."""
     if target is None or target.IsNull():
         raise FeatureError("Through All needs an existing body to cut or extend into")
-    # Extent of the body along the normal, measured from the sketch plane (the profile lies at 0).
+    # Extent of the body along the normal, measured from the sketch plane (the profile lies at 0). The tool ends
+    # exactly there, with no margin: an ADD then stays flush with the body (the caller does not tell us the
+    # operation), and a CUT's far cap only touches the body's extreme face / edge / point, which the fuzzy
+    # booleans handle.
     s_min, s_max = _linear_range(target, plane.origin_mm, plane.normal)
-    # Margin past the body so the tool's end caps never coincide with the body's faces.
-    margin = max(1.0, 0.01 * (s_max - s_min))
     fwd = max(s_max, 0.0)
     back = max(-s_min, 0.0)
     if direction == ExtrudeDirection.NORMAL:
         if s_max <= _TOL_MM * 10:
             raise FeatureError("Through All: the body is not on this side of the sketch (try the other direction)")
-        return 0.0, fwd + margin
+        return 0.0, fwd
     if direction == ExtrudeDirection.REVERSE:
         if s_min >= -_TOL_MM * 10:
             raise FeatureError("Through All: the body is not on this side of the sketch (try the other direction)")
-        return back + margin, 0.0
-    return back + margin, fwd + margin
+        return back, 0.0
+    return back, fwd
 
 
 def _up_to_face(
@@ -323,9 +428,14 @@ def _up_to_face(
     slope = math.tan(math.radians(abs(draft_deg))) * (sin_nm / abs(cos_nm)) if draft_deg < 0.0 else 0.0
     if slope >= 0.95:
         raise FeatureError("with this draft the extrusion never reaches the up-to face")
+    # The drafted part stops at ``needed`` (no point of the drafted footprint sees the plane farther away: with
+    # a positive draft the footprint only shrinks); a straight margin past it keeps the trim off the end cap.
     needed = t_far / (1.0 - slope)
-    length = needed + max(0.5, 0.02 * needed)
-    tool = _span(faces, plane, 0.0, length, draft_deg) if sign > 0 else _span(faces, plane, length, 0.0, draft_deg)
+    margin = max(0.5, 0.02 * needed)
+    if sign > 0:
+        tool = _span(faces, plane, 0.0, needed, draft_deg, 0.0, margin)
+    else:
+        tool = _span(faces, plane, needed, 0.0, draft_deg, margin, 0.0)
 
     # Keep the half space on the sketch side of the up-to plane.
     probe = _profile_inner_point(faces)
@@ -368,19 +478,21 @@ def extrude_profile(
     """Extrude sketch faces into a tool solid (added to / cut from ``target`` by the caller).
 
     - ``BLIND``: ``distance_mm`` along the plane normal (``REVERSE``: against it; ``SYMMETRIC``: half each way).
-    - ``THROUGH_ALL``: long enough to pass all of ``target`` (``SYMMETRIC`` = both ways; ``distance_mm`` ignored).
+    - ``THROUGH_ALL``: through all of ``target``, ending exactly at its far extent (``SYMMETRIC`` = both ways;
+      ``distance_mm`` ignored).
       Raises ``FeatureError`` when ``target`` is None.
     - ``UP_TO_FACE``: from the sketch plane up to ``up_to_plane`` (the extrusion is trimmed by that plane, so it
       reaches the face's plane even past the face's edges); the side is the one the plane lies on.
-      ``SYMMETRIC`` is refused; a plane parallel to the sketch, on it, or not reached raises ``FeatureError``.
-      (In detail: a plane coinciding with the sketch plane, a plane parallel to the extrude direction, or one
-      passing through the profile itself raises ``FeatureError``; a plane parallel to the sketch plane at a
-      distance is an exact blind extrude to it.)
+      ``SYMMETRIC`` is refused; a plane coincident with the sketch plane, parallel to the extrude direction,
+      through the profile, or never reached raises ``FeatureError``; a parallel plane at a distance is an exact
+      blind extrude to it.
     - ``draft_deg``: taper of the side walls; positive narrows the profile away from the sketch plane, negative
       widens it (holes in the profile go the opposite way). 0 = straight walls.
       Works with every extent and direction (symmetric: each half tapers away from the sketch plane);
       |draft| must be below 89 deg, and a draft that collapses the profile within the depth raises
-      ``FeatureError`` (for Through All the depth is the body size plus a small margin).
+      ``FeatureError`` (the depth is where the tool must reach: the body's far side for Through All, the up-to
+      plane for Up To Face; the small trim margin past an inclined up-to plane has straight walls and does not
+      count).
     """
     if not faces:
         raise FeatureError("the sketch has no closed profile to extrude")
@@ -418,7 +530,9 @@ def _axis_3d(
 ) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
     ux, uy = float(axis_dir_2d[0]), float(axis_dir_2d[1])
     mag2d = math.hypot(ux, uy)
-    if not math.isfinite(mag2d) or mag2d < 1e-9:
+    if not math.isfinite(mag2d):
+        raise FeatureError("the revolve axis direction is not a valid number")
+    if mag2d < 1e-9:
         raise FeatureError("the revolve axis has no direction (its two points coincide)")
     ux, uy = ux / mag2d, uy / mag2d
     xd, yd = plane.x_dir, plane.y_dir
@@ -444,7 +558,7 @@ def revolve_profile(
     """
     if not faces:
         raise FeatureError("the sketch has no closed profile to revolve")
-    if not math.isfinite(angle_deg) or angle_deg <= 1e-9 or angle_deg > 360.0 + 1e-9:
+    if not math.isfinite(angle_deg) or angle_deg <= 1e-6 or angle_deg > 360.0 + 1e-9:
         raise FeatureError(f"the revolve angle must be greater than 0 and at most 360 degrees (got {angle_deg:g})")
     origin, axis = _axis_3d(plane, axis_origin_2d, axis_dir_2d)
     n = plane.normal
@@ -454,11 +568,31 @@ def revolve_profile(
         axis[2] * n[0] - axis[0] * n[2],
         axis[0] * n[1] - axis[1] * n[0],
     )
+    near_axis = False
     for face in faces:
         g_min, g_max = _linear_range(face, origin, perp)
-        if g_min < -_TOL_MM and g_max > _TOL_MM:
+        if g_min < -_AXIS_TOL_MM and g_max > _AXIS_TOL_MM:
             raise FeatureError("the profile crosses the revolve axis")
+        near_axis = near_axis or min(abs(g_min), abs(g_max)) <= _TOL_MM
+    try:
+        return _revolve_directed(faces, plane, axis_origin_2d, axis_dir_2d, angle_deg, direction, origin, axis)
+    except RuntimeError as exc:
+        if near_axis:
+            # The profile touches the axis within tolerance: the kernel sees a (tiny) crossing.
+            raise FeatureError("the profile crosses the revolve axis") from exc
+        raise
 
+
+def _revolve_directed(
+    faces: list[TopoDS_Face],
+    plane: SketchPlane,
+    axis_origin_2d: tuple[float, float],
+    axis_dir_2d: tuple[float, float],
+    angle_deg: float,
+    direction: ExtrudeDirection,
+    origin: tuple[float, float, float],
+    axis: tuple[float, float, float],
+) -> TopoDS_Shape:
     full = angle_deg >= 360.0 - 1e-9
     if full or direction == ExtrudeDirection.NORMAL:
         return revolve_faces(faces, plane, axis_origin_2d, axis_dir_2d, 360.0 if full else angle_deg)
