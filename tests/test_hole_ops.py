@@ -589,3 +589,254 @@ def test_build_hole_direct_matches_rebuild_cut():
     out = analyze_shape(boolean_cut(target, hb.tool))
     assert plate_volume() - out.volume_mm3 == pytest.approx(cyl(3.4, 4.0), rel=1e-6)
     assert hb.centers_2d == [(20.0, 15.0)] and hb.warning == ""
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Inclined face sketches (fix round)
+# ----------------------------------------------------------------------------------------------------------------------
+
+WEDGE_N = (10.0 / math.hypot(10.0, 40.0), 0.0, 40.0 / math.hypot(10.0, 40.0))  # ~(0.243, 0, 0.970)
+
+
+def wedge_doc(width: float = 30.0) -> PartDocument:
+    """A wedge: on XZ the profile (0,0)-(40,0)-(40,5)-(0,15), extruded ``width`` along -Y (``ex_wedge``). Its sloped
+    top face has the outward normal ``WEDGE_N``."""
+    sk = Sketch(id="sk_wedge", name="Wedge Sketch")
+    pts = [sk.add_point(x, z, fixed=True) for x, z in ((0.0, 0.0), (40.0, 0.0), (40.0, 5.0), (0.0, 15.0))]
+    for i in range(4):
+        sk.add_line(pts[i], pts[(i + 1) % 4])
+    doc = PartDocument(name="Wedge")
+    doc.add_feature(SketchFeature("sk_wedge", "Wedge Sketch", SketchPlane.XZ(), sk))
+    doc.add_feature(
+        ExtrudeFeature("ex_wedge", "Wedge", "sk_wedge", Length.from_mm(width), operation=OperationType.NEW_BODY)
+    )
+    return doc
+
+
+def tilted_block_doc(height: float = 10.0) -> PartDocument:
+    """A 20 x 20 block on a plane tilted to the normal ``WEDGE_N`` through the origin, extruded ``height`` along it
+    (``ex_block``): its top end cap is an inclined face that moves when ``height`` changes."""
+    plane = SketchPlane(origin_mm=(0.0, 0.0, 0.0), normal=WEDGE_N, x_dir=(1.0, 0.0, 0.0), name="Tilted")
+    sk = Sketch(id="sk_block", name="Block")
+    sk.add_rectangle(-10.0, -10.0, 20.0, 20.0)
+    doc = PartDocument(name="Tilted Block")
+    doc.add_feature(SketchFeature("sk_block", "Block", plane, sk))
+    doc.add_feature(
+        ExtrudeFeature("ex_block", "Block", "sk_block", Length.from_mm(height), operation=OperationType.NEW_BODY)
+    )
+    return doc
+
+
+def face_ref_with_normal(doc: PartDocument, normal):
+    res = doc.rebuild()
+    for i in range(len(get_indexed_faces(res.shape))):
+        info = inspect_face(res.shape, i)
+        if info.surface_type == "Plane" and info.normal is not None and math.dist(info.normal, normal) < 1e-6:
+            ref = res.face_ref(i)
+            assert ref is not None and ref.is_linked
+            return ref
+    raise AssertionError(f"no face with normal {normal}")
+
+
+def sketch_on_face(doc: PartDocument, ref, world_points) -> SketchFeature:
+    """A face-linked hole sketch (as Sketch on Face makes it) with a construction circle at each world point."""
+    plane = ref.fallback_plane
+    centers = [tuple(map(float, plane.to_local([p])[0][:2])) for p in world_points]
+    sk_feat = centers_sketch(centers, plane, face_ref=ref)
+    doc.add_feature(sk_feat)
+    return sk_feat
+
+
+def inclined_cases():
+    r, rc, hc, rk = 1.7, 3.25, 3.3, 3.46
+    hk = rk - r
+    tip = drill_point_depth_mm(3.4)
+    return {
+        "simple": (dict(depth=4.0), lambda length: cyl(3.4, 4.0)),
+        "drill_point": (dict(depth=4.0, drill_point=True), lambda length: cyl(3.4, 4.0) + cone(r, 0.0, tip)),
+        "cbore_through": (
+            dict(extent=ExtrudeExtent.THROUGH_ALL, hole_type=HoleType.COUNTERBORE, cbore_diameter=6.5,
+                 cbore_depth=hc),
+            lambda length: cyl(2 * rc, hc) + cyl(3.4, length - hc),
+        ),
+        "csk_through": (
+            dict(extent=ExtrudeExtent.THROUGH_ALL, hole_type=HoleType.COUNTERSINK, csk_diameter=2 * rk,
+                 csk_angle=90.0),
+            lambda length: cone(rk, r, hk) + cyl(3.4, length - hk),
+        ),
+    }
+
+
+@pytest.mark.parametrize("case", ["simple", "drill_point", "cbore_through", "csk_through"])
+def test_hole_on_an_inclined_wedge_face(case):
+    """Sketch on the sloped top face of a wedge; Through All exits through the flat (oblique to the axis) bottom:
+    an obliquely cut cylinder has the volume of a straight one of its axis length."""
+    kwargs, expected = inclined_cases()[case]
+    for width in (30.0, 40.0):  # the producing extrude's distance changes: the hole stays right
+        doc = wedge_doc(30.0)
+        ref = face_ref_with_normal(doc, WEDGE_N)
+        top = (20.0, -15.0, 10.0)  # on the sloped face (z = 15 - x / 4)
+        sk_feat = sketch_on_face(doc, ref, [top])
+        assert default_direction(sk_feat, doc.rebuild().bodies["Main"]) == ExtrudeDirection.REVERSE
+        doc.add_feature(hole(**kwargs))
+        doc.get_feature("ex_wedge").distance = Length.from_mm(width)
+        res = doc.rebuild()
+        st = status(res, "hole_1")
+        assert st.success and not st.warning, st.message
+        assert res.metrics.is_valid
+        wedge_volume = 0.5 * (15.0 + 5.0) * 40.0 * width
+        axis_length = 10.0 / WEDGE_N[2]  # from the face down to z = 0 along the axis
+        assert wedge_volume - res.metrics.volume_mm3 == pytest.approx(expected(axis_length), rel=1e-6)
+        watertight(res.shape)
+
+
+@pytest.mark.parametrize("case", ["simple", "drill_point", "cbore_through", "csk_through"])
+def test_hole_on_an_inclined_end_cap_follows_the_extrude(case):
+    kwargs, expected = inclined_cases()[case]
+    doc = tilted_block_doc(10.0)
+    ref = face_ref_with_normal(doc, WEDGE_N)
+    assert ref.role == "end_cap"
+    top = tuple(10.0 * c for c in WEDGE_N)  # the cap's centre
+    sketch_on_face(doc, ref, [top])
+    doc.add_feature(hole(**kwargs))
+    for height in (10.0, 14.0):
+        doc.get_feature("ex_block").distance = Length.from_mm(height)
+        res = doc.rebuild()
+        st = status(res, "hole_1")
+        assert st.success and not st.warning, st.message
+        assert res.metrics.is_valid
+        assert 400.0 * height - res.metrics.volume_mm3 == pytest.approx(expected(height), rel=1e-6)
+        watertight(res.shape)
+        # the hole starts on the moved face: the deepest point of the hole tool is measured from it
+        sk_feat = doc.get_feature("sk_holes")
+        assert sk_feat.plane.signed_distance((0.0, 0.0, 0.0)) == pytest.approx(-height)
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Hit test, grouping, performance (fix round)
+# ----------------------------------------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def common_calls(monkeypatch):
+    """Count the boolean commons the hit test runs (the fast point test should make most unnecessary)."""
+    import cad_core.modeling.hole_ops as hole_ops
+
+    calls: list[int] = []
+    real = hole_ops.BRepAlgoAPI_Common
+
+    def counting(*args):
+        calls.append(1)
+        return real(*args)
+
+    monkeypatch.setattr(hole_ops, "BRepAlgoAPI_Common", counting)
+    return calls
+
+
+def test_holes_inside_the_body_need_no_boolean_common(common_calls):
+    centers = [(5.0 + 5.0 * i, 5.0 + 5.0 * j) for i in range(7) for j in range(5)]
+    doc = add_hole(plate_doc(), centers, hole(diameter=1.0, depth=3.0))
+    assert removed_volume(doc) == pytest.approx(35 * cyl(1.0, 3.0), rel=1e-6)
+    assert common_calls == []
+
+
+def test_hole_whose_axis_is_in_a_void_still_hits(common_calls):
+    """A big hole around an existing smaller through hole: its axis is in the void, the common decides."""
+    doc = add_hole(plate_doc(), [(20.0, 15.0)], hole(diameter=2.0, extent=ExtrudeExtent.THROUGH_ALL))
+    doc.add_feature(centers_sketch([(20.0, 15.0)], SketchPlane.XY(10.0), sid="sk_big"))
+    doc.add_feature(HoleFeature("hole_big", "Big", "sk_big", Length.from_mm(6.0), depth=Length.from_mm(4.0)))
+    res = doc.rebuild()
+    assert status(res, "hole_big").success and not status(res, "hole_big").warning
+    assert plate_volume() - res.metrics.volume_mm3 == pytest.approx(cyl(2.0, 6.0) + cyl(6.0, 4.0), rel=1e-6)
+    assert len(common_calls) == 1
+
+
+def test_a_failed_common_counts_as_a_hit(monkeypatch):
+    import cad_core.modeling.hole_ops as hole_ops
+
+    class Broken:
+        def __init__(self, *args):
+            pass
+
+        def SetFuzzyValue(self, v):
+            pass
+
+        def Build(self):
+            pass
+
+        def IsDone(self):
+            return False
+
+    monkeypatch.setattr(hole_ops, "BRepAlgoAPI_Common", Broken)
+    doc = add_hole(plate_doc(), [(20.0, 15.0)], hole(diameter=2.0, extent=ExtrudeExtent.THROUGH_ALL))
+    doc.add_feature(centers_sketch([(20.0, 15.0)], SketchPlane.XY(10.0), sid="sk_big"))
+    doc.add_feature(HoleFeature("hole_big", "Big", "sk_big", Length.from_mm(6.0), depth=Length.from_mm(4.0)))
+    res = doc.rebuild()
+    st = status(res, "hole_big")
+    assert st.success and not st.warning  # kept: the real cut decides
+    assert plate_volume() - res.metrics.volume_mm3 == pytest.approx(cyl(2.0, 6.0) + cyl(6.0, 4.0), rel=1e-6)
+
+    def raising(*args):
+        raise RuntimeError("kernel failure")
+
+    monkeypatch.setattr(hole_ops, "BRepAlgoAPI_Common", raising)
+    st = status(doc.rebuild(), "hole_big")
+    assert st.success and not st.warning
+
+
+def test_overlapping_holes_are_fused_per_group():
+    from cad_core.modeling.hole_ops import _groups
+
+    pts = [(0.0, 0.0, 0.0), (10.0, 0.0, 0.0), (1.0, 0.0, 0.0), (11.0, 0.0, 0.0), (5.5, 0.0, 0.0), (30.0, 0.0, 0.0)]
+    assert _groups(pts, 1.5) == [[0, 2], [1, 3], [4], [5]]
+    assert _groups(pts, 4.6) == [[0, 1, 2, 3, 4], [5]]  # transitive: 2 - 4 - 1
+
+    # a chain of 3 overlapping holes, an overlapping pair and a single hole
+    d, r = 2.0, 1.7
+    lens = 2 * r * r * math.acos(d / (2 * r)) - 0.5 * d * math.sqrt(4 * r * r - d * d)
+    centers = [(5.0, 5.0), (7.0, 5.0), (9.0, 5.0), (5.0, 20.0), (7.0, 20.0), (30.0, 15.0)]
+    doc = add_hole(plate_doc(), centers, hole(depth=5.0))
+    one = math.pi * r * r
+    expected = (3 * one - 2 * lens) + (2 * one - lens) + one  # the chain's end holes are 4 mm apart: no overlap
+    assert removed_volume(doc) == pytest.approx(expected * 5.0, rel=1e-6)
+    watertight(doc.rebuild().shape)
+
+
+def bossed_plate_doc() -> PartDocument:
+    """A 200 x 200 x 10 plate with 100 square bosses on top (506 faces)."""
+    sk = Sketch(id="sk_plate", name="Plate")
+    sk.add_rectangle(0.0, 0.0, 200.0, 200.0)
+    doc = PartDocument(name="Bossed")
+    doc.add_feature(SketchFeature("sk_plate", "Plate", SketchPlane.XY(), sk))
+    doc.add_feature(ExtrudeFeature("ex_plate", "Plate", "sk_plate", Length.from_mm(10.0),
+                                   operation=OperationType.NEW_BODY))
+    sk2 = Sketch(id="sk_boss", name="Bosses")
+    for i in range(10):
+        for j in range(10):
+            sk2.add_rectangle(5.0 + 20.0 * i, 5.0 + 20.0 * j, 4.0, 4.0)
+    doc.add_feature(SketchFeature("sk_boss", "Bosses", SketchPlane.XY(10.0), sk2))
+    doc.add_feature(ExtrudeFeature("ex_boss", "Bosses", "sk_boss", Length.from_mm(3.0), operation=OperationType.ADD))
+    return doc
+
+
+@pytest.mark.slow
+def test_many_holes_build_fast(common_calls):
+    import time
+
+    target = bossed_plate_doc().rebuild().bodies["Main"]
+    assert len(get_indexed_faces(target)) > 400
+
+    sk = centers_sketch([(15.0 + 20.0 * i, 15.0 + 20.0 * j) for i in range(10) for j in range(10)],
+                        SketchPlane.XY(10.0))
+    t0 = time.perf_counter()
+    hb = build_hole(sk, hole(diameter=1.0, depth=3.0), target)
+    separate = time.perf_counter() - t0
+    assert len(hb.centers_2d) == 100 and common_calls == []
+
+    row = centers_sketch([(2.0 + 1.9 * i, 1.5) for i in range(100)], SketchPlane.XY(10.0))
+    t0 = time.perf_counter()
+    hb = build_hole(row, hole(diameter=2.0, depth=3.0), target)
+    overlapping = time.perf_counter() - t0
+    assert len(hb.centers_2d) == 100 and common_calls == []
+    # measured ~0.08 s and ~0.35 s (before the fix round: ~5.7 s and ~13 s); generous bounds for slow machines
+    assert separate < 3.0 and overlapping < 5.0, (separate, overlapping)

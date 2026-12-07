@@ -17,8 +17,11 @@ Geometry notes:
 - Through All ends ``THROUGH_ALL_MARGIN_MM`` beyond the body's far extent along the hole direction (and beyond the
   counterbore / countersink): there is no material past the far extent, so the margin cannot cut anything extra
   and the far end never ends coplanar with a face of the body.
-- The tools of holes that cannot overlap (centres more than two tool radii apart) are put in one compound;
-  otherwise they are fused.
+- Hit / miss per hole: a hole whose axis passes through the body's interior (a point classifier, cheap) cuts it;
+  only the others are checked with a boolean common of the tool and the body (positive volume = a hit; a failed
+  common counts as a hit so a kernel failure never silently drops a hole: the real cut decides).
+- Tools that can overlap (centres up to two tool radii apart, transitively) are grouped; each group is fused in
+  one multi-argument boolean and the groups are put in one compound.
 """
 
 from __future__ import annotations
@@ -29,19 +32,22 @@ from typing import Any
 
 from OCP.Bnd import Bnd_Box
 from OCP.BRep import BRep_Builder
-from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
+from OCP.BRepAlgoAPI import BRepAlgoAPI_Common, BRepAlgoAPI_Fuse
 from OCP.BRepBndLib import BRepBndLib
 from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakePolygon
+from OCP.BRepClass3d import BRepClass3d_SolidClassifier
 from OCP.BRepGProp import BRepGProp
 from OCP.BRepPrimAPI import BRepPrimAPI_MakeRevol
 from OCP.GProp import GProp_GProps
 from OCP.IntCurvesFace import IntCurvesFace_ShapeIntersector
+from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
+from OCP.TopAbs import TopAbs_IN
 from OCP.TopoDS import TopoDS_Compound, TopoDS_Shape
+from OCP.TopTools import TopTools_ListOfShape
 from OCP.gp import gp_Ax1, gp_Dir, gp_Lin, gp_Pnt
 
 from cad_core.modeling.errors import FeatureError
 from cad_core.modeling.features import ExtrudeDirection, ExtrudeExtent, HoleFeature, HoleType, SketchFeature
-from cad_core.modeling.operations import boolean_fuse
 from cad_core.modeling.solid_ops import _linear_range
 
 #: Included angle (deg) of a drill point
@@ -56,6 +62,9 @@ MISS_VOLUME_MM3 = 1e-6
 _TOL_MM = 1e-6
 #: Fuzzy value (mm) of the hit / miss booleans, as in ``operations._run_boolean``
 _FUZZY_MM = 1e-5
+#: Where (fractions of the axis length from the sketch plane to the end of the shaft) the fast hit test probes the
+#: hole axis: a probe strictly inside the body proves the hole cuts it, before any boolean is tried
+_PROBE_FRACTIONS = (0.5, 0.1, 0.9)
 
 
 @dataclass(slots=True)
@@ -300,41 +309,96 @@ def _volume(shape: TopoDS_Shape) -> float:
     return abs(float(props.Mass()))
 
 
-def _touches(target: TopoDS_Shape, target_box: Bnd_Box, tool: TopoDS_Shape) -> bool:
-    """Does ``tool`` share material (more than ``MISS_VOLUME_MM3``) with ``target``? Touching only is a miss."""
+def _touches(
+    target: TopoDS_Shape,
+    target_box: Bnd_Box,
+    classifier: BRepClass3d_SolidClassifier,
+    tool: TopoDS_Shape,
+    probes: list[tuple[float, float, float]],
+) -> bool:
+    """Does ``tool`` share material (more than ``MISS_VOLUME_MM3``) with ``target``? Touching only is a miss.
+
+    ``probes``: points strictly inside the tool (on the hole axis); one of them strictly inside the body proves a
+    hit without a boolean. Otherwise a boolean common decides; a failed common counts as a hit."""
     box = Bnd_Box()
     BRepBndLib.Add_s(tool, box)
     if target_box.IsOut(box):
         return False
-    common = BRepAlgoAPI_Common(target, tool)
-    common.SetFuzzyValue(_FUZZY_MM)
-    common.Build()
-    if not common.IsDone() or common.Shape().IsNull():
-        return False
-    return _volume(common.Shape()) > MISS_VOLUME_MM3
+    for p in probes:
+        classifier.Perform(gp_Pnt(*p), _FUZZY_MM)
+        if classifier.State() == TopAbs_IN:
+            return True
+    try:
+        common = BRepAlgoAPI_Common(target, tool)
+        common.SetFuzzyValue(_FUZZY_MM)
+        common.Build()
+        if not common.IsDone() or common.Shape().IsNull():
+            return True
+        return _volume(common.Shape()) > MISS_VOLUME_MM3
+    except Exception:  # kernel failure: keep the hole, the real cut decides
+        return True
+
+
+def _compound(shapes: list[TopoDS_Shape]) -> TopoDS_Shape:
+    comp = TopoDS_Compound()
+    builder = BRep_Builder()
+    builder.MakeCompound(comp)
+    for sh in shapes:
+        builder.Add(comp, sh)
+    return comp
+
+
+def _fuse_all(shapes: list[TopoDS_Shape]) -> TopoDS_Shape:
+    """One multi-argument fuse of ``shapes`` (with the same fuzzy value and clean-up as ``operations``)."""
+    args, tools = TopTools_ListOfShape(), TopTools_ListOfShape()
+    args.Append(shapes[0])
+    for sh in shapes[1:]:
+        tools.Append(sh)
+    algo = BRepAlgoAPI_Fuse()
+    algo.SetArguments(args)
+    algo.SetTools(tools)
+    algo.SetFuzzyValue(_FUZZY_MM)
+    algo.Build()
+    if not algo.IsDone() or algo.Shape().IsNull():
+        raise FeatureError("the overlapping holes could not be combined: move them apart or change their size")
+    unifier = ShapeUpgrade_UnifySameDomain(algo.Shape(), True, True, True)
+    unifier.Build()
+    out = unifier.Shape()
+    return out if not out.IsNull() else algo.Shape()
+
+
+def _groups(centers_3d: list[tuple[float, float, float]], reach: float) -> list[list[int]]:
+    """Indices grouped so that centres closer than ``reach`` (transitively) share a group; groups and their members
+    in first-index order (deterministic)."""
+    parent = list(range(len(centers_3d)))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for i in range(len(centers_3d)):
+        for j in range(i + 1, len(centers_3d)):
+            if math.dist(centers_3d[i], centers_3d[j]) <= reach:
+                ri, rj = find(i), find(j)
+                if ri != rj:
+                    parent[max(ri, rj)] = min(ri, rj)
+    groups: dict[int, list[int]] = {}
+    for i in range(len(centers_3d)):
+        groups.setdefault(find(i), []).append(i)
+    return list(groups.values())
 
 
 def _combine(tools: list[TopoDS_Shape], centers_3d: list[tuple[float, float, float]], radius: float) -> TopoDS_Shape:
-    """One shape of all tools: a compound when no two can overlap, else their fusion."""
+    """One shape of all tools: each group of tools that can overlap fused, the groups in a compound."""
     if len(tools) == 1:
         return tools[0]
-    reach = 2.0 * radius + 1e-3
-    disjoint = all(
-        math.dist(centers_3d[i], centers_3d[j]) > reach
-        for i in range(len(centers_3d))
-        for j in range(i + 1, len(centers_3d))
-    )
-    if disjoint:
-        comp = TopoDS_Compound()
-        builder = BRep_Builder()
-        builder.MakeCompound(comp)
-        for t in tools:
-            builder.Add(comp, t)
-        return comp
-    out = tools[0]
-    for t in tools[1:]:
-        out = boolean_fuse(out, t)
-    return out
+    parts = [
+        tools[g[0]] if len(g) == 1 else _fuse_all([tools[i] for i in g])
+        for g in _groups(centers_3d, 2.0 * radius + 1e-3)
+    ]
+    return parts[0] if len(parts) == 1 else _compound(parts)
 
 
 def build_hole(sketch_feature: SketchFeature, feature: HoleFeature, target: TopoDS_Shape | None) -> HoleBuild:
@@ -369,13 +433,15 @@ def build_hole(sketch_feature: SketchFeature, feature: HoleFeature, target: Topo
     target_box = Bnd_Box()
     BRepBndLib.Add_s(target, target_box)
     target_box.Enlarge(_FUZZY_MM)
+    classifier = BRepClass3d_SolidClassifier(target)
     tools: list[TopoDS_Shape] = []
     used: list[tuple[float, float]] = []
     used_3d: list[tuple[float, float, float]] = []
     for u, v in centers:
         c = plane.to_3d_tuple(u, v)
         tool = _revolve(profile, c, axis, plane.x_dir)
-        if _touches(target, target_box, tool):
+        probes = [tuple(c[i] + f * end * axis[i] for i in range(3)) for f in _PROBE_FRACTIONS]
+        if _touches(target, target_box, classifier, tool, probes):
             tools.append(tool)
             used.append((u, v))
             used_3d.append(c)
