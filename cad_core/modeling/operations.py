@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Sequence
 
 from OCP.Bnd import Bnd_Box
 from OCP.BRep import BRep_Tool
@@ -37,6 +38,7 @@ from OCP.TopoDS import TopoDS, TopoDS_Edge, TopoDS_Face, TopoDS_Shape
 from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape, TopTools_IndexedMapOfShape
 from OCP.gp import gp_Ax1, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
 
+from cad_core.modeling.errors import FeatureError
 from cad_core.modeling.features import EdgeSelector, ExtrudeDirection
 from cad_core.modeling.planes import SketchPlane
 
@@ -268,37 +270,110 @@ def select_edges(
     return selected
 
 
-def apply_fillet(shape: TopoDS_Shape, edges: list[TopoDS_Edge], radius_mm: float) -> TopoDS_Shape:
+#: When a fillet / chamfer fails, each edge is tried alone to name the ones that cannot take the size (up to this many
+#: edges; past it the message stays general)
+BLEND_DIAGNOSE_MAX_EDGES = 64
+
+
+def _try_blend(
+    make: type[BRepFilletAPI_MakeFillet] | type[BRepFilletAPI_MakeChamfer],
+    shape: TopoDS_Shape,
+    edges: Sequence[TopoDS_Edge],
+    size_mm: float,
+) -> TopoDS_Shape | None:
+    """One ``BRepFilletAPI_Make*`` on all ``edges`` (tangent chains propagate); None when OpenCascade fails: not done,
+    an exception, a null or an invalid (``BRepCheck_Analyzer``) result."""
+    try:
+        mk = make(shape)
+        for edge in edges:
+            mk.Add(size_mm, edge)
+        mk.Build()
+        if not mk.IsDone():
+            return None
+        res = mk.Shape()
+        if res is None or res.IsNull() or not BRepCheck_Analyzer(res).IsValid():
+            return None
+        return res
+    except Exception:  # kernel failure: diagnosed by the caller
+        return None
+
+
+def _blend_failure(
+    make: type[BRepFilletAPI_MakeFillet] | type[BRepFilletAPI_MakeChamfer],
+    shape: TopoDS_Shape,
+    edges: Sequence[TopoDS_Edge],
+    size_mm: float,
+    edge_labels: Sequence[str] | None,
+) -> FeatureError:
+    """A plain-words error for a fillet / chamfer that failed: each edge is tried alone to find the ones the size is
+    too large for (named with ``edge_labels`` when given, parallel to ``edges``)."""
+    fillet = make is BRepFilletAPI_MakeFillet
+    what = "radius" if fillet else "distance"
+    verb = "rounded" if fillet else "chamfered"
+    size = f"{what} {size_mm:g} mm"
+    n = len(edges)
+    if n > BLEND_DIAGNOSE_MAX_EDGES:
+        return FeatureError(
+            f"The {n} edges could not be {verb} at {size} (try a smaller {what} or fewer edges)"
+        )
+    bad = [i for i, edge in enumerate(edges) if _try_blend(make, shape, [edge], size_mm) is None]
+    names = ""
+    if bad and edge_labels is not None and len(edge_labels) == n:
+        names = ": " + "; ".join(str(edge_labels[i]) for i in bad)
+    if n == 1:
+        return FeatureError(f"The {size} is too large for this edge{names} (try a smaller {what})")
+    if len(bad) == n:
+        return FeatureError(f"The {size} is too large for all {n} edges{names} (try a smaller {what})")
+    if bad:
+        return FeatureError(
+            f"The {size} is too large for {len(bad)} of the {n} edges{names} (try a smaller {what} or fewer edges)"
+        )
+    return FeatureError(
+        f"The {n} edges could not be {verb} together at {size}, although each works alone (where they meet the "
+        f"shape is too tight: try a smaller {what} or fewer edges)"
+    )
+
+
+def apply_fillet(
+    shape: TopoDS_Shape,
+    edges: list[TopoDS_Edge],
+    radius_mm: float,
+    edge_labels: Sequence[str] | None = None,
+) -> TopoDS_Shape:
+    """Round ``edges`` of ``shape`` with one ``BRepFilletAPI_MakeFillet`` (tangent chains propagate).
+
+    Raises ``FeatureError`` (plain words) for a radius <= 0, no edges, or when OpenCascade cannot make a valid
+    result; then each edge is tried alone to say for how many edges the radius is too large (named with
+    ``edge_labels``, parallel to ``edges``, when given).
+    """
     if radius_mm <= 0:
-        raise ValueError(f"Fillet radius must be positive, got {radius_mm}")
+        raise FeatureError(f"Fillet radius must be positive, got {radius_mm}")
     if not edges:
-        raise ValueError("No edges selected for fillet")
-    mk = BRepFilletAPI_MakeFillet(shape)
-    for edge in edges:
-        mk.Add(radius_mm, edge)
-    mk.Build()
-    if not mk.IsDone():
-        raise RuntimeError(f"OpenCascade fillet failed for radius={radius_mm} mm on {len(edges)} edge(s)")
-    res = mk.Shape()
-    if res.IsNull():
-        raise RuntimeError("OpenCascade fillet returned null shape")
+        raise FeatureError("No edges selected for fillet")
+    res = _try_blend(BRepFilletAPI_MakeFillet, shape, edges, radius_mm)
+    if res is None:
+        raise _blend_failure(BRepFilletAPI_MakeFillet, shape, edges, radius_mm, edge_labels)
     return res
 
 
-def apply_chamfer(shape: TopoDS_Shape, edges: list[TopoDS_Edge], distance_mm: float) -> TopoDS_Shape:
+def apply_chamfer(
+    shape: TopoDS_Shape,
+    edges: list[TopoDS_Edge],
+    distance_mm: float,
+    edge_labels: Sequence[str] | None = None,
+) -> TopoDS_Shape:
+    """Chamfer ``edges`` of ``shape`` (equal distance) with one ``BRepFilletAPI_MakeChamfer``.
+
+    Raises ``FeatureError`` (plain words) for a distance <= 0, no edges, or when OpenCascade cannot make a valid
+    result (see ``apply_fillet``).
+    """
     if distance_mm <= 0:
-        raise ValueError(f"Chamfer distance must be positive, got {distance_mm}")
+        raise FeatureError(f"Chamfer distance must be positive, got {distance_mm}")
     if not edges:
-        raise ValueError("No edges selected for chamfer")
-    mk = BRepFilletAPI_MakeChamfer(shape)
-    for edge in edges:
-        mk.Add(distance_mm, edge)
-    mk.Build()
-    if not mk.IsDone():
-        raise RuntimeError(f"OpenCascade chamfer failed for distance={distance_mm} mm on {len(edges)} edge(s)")
-    res = mk.Shape()
-    if res.IsNull():
-        raise RuntimeError("OpenCascade chamfer returned null shape")
+        raise FeatureError("No edges selected for chamfer")
+    res = _try_blend(BRepFilletAPI_MakeChamfer, shape, edges, distance_mm)
+    if res is None:
+        raise _blend_failure(BRepFilletAPI_MakeChamfer, shape, edges, distance_mm, edge_labels)
     return res
 
 
