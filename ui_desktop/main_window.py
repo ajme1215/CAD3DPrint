@@ -31,9 +31,20 @@ from PySide6.QtWidgets import (
 )
 
 from cad_core.modeling.document import BuildResult, PartDocument
+from cad_core.modeling.feature_edit import (
+    PreviewResult,
+    SolidFeatureSession,
+    arrow_tip_offset,
+    axis_choice_of,
+    describe_face_ref,
+    distance_from_drag,
+    drag_distance,
+    sketch_profile_anchor,
+)
 from cad_core.modeling.features import (
     ChamferFeature,
     EdgeSelector,
+    ExtrudeExtent,
     ExtrudeFeature,
     FilletFeature,
     RevolveFeature,
@@ -41,6 +52,7 @@ from cad_core.modeling.features import (
 )
 from cad_core.modeling.operations import inspect_edge, inspect_face
 from cad_core.modeling.planes import SketchPlane
+from cad_core.modeling.references import FaceRef
 from cad_core.sketch.annotations import dimension_at, entities_in_polygon, glyph_at
 from cad_core.sketch.commands import (
     DIMENSION_TITLES,
@@ -91,6 +103,7 @@ from ui_desktop.inspector import PropertyInspectorWidget
 from ui_desktop.sketch_import_dialog import SketchImportDialog
 from ui_desktop.sketch_mode import HudWidget, InlineValueEditor, ShortcutsDialog, SketchOverlay, SketchPanel
 from ui_desktop.sketch_ui import CommandLine, HoverTip, QuickTipsPanel, SketchRibbon, command_icon
+from ui_desktop.solid_panel import SolidFeaturePanel
 from ui_desktop.viewport import CadViewportWidget, SelectionInfo
 
 # Screen-pixel pick / snap tolerance in sketch mode (same as the import dialog's draw tools).
@@ -105,6 +118,8 @@ SKETCH_TOOL_KEYS: dict[str, str] = {
 _HUD_CHARS = set("0123456789.-/ ")
 # Single-key sketch commands that are not tools
 SKETCH_COMMAND_KEYS = ("X", "N")
+# Phase 3B: single-key Solid command (outside sketch mode only; sketch keys never use it)
+EXTRUDE_KEY = "E"
 
 
 def is_text_input(widget: QWidget | None) -> bool:
@@ -200,6 +215,16 @@ class CadMainWindow(QMainWindow):
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.sketch_dock)
         self.tabifyDockWidget(self.inspector_dock, self.sketch_dock)
         self.sketch_dock.hide()
+        # Phase 3B: Extrude / Revolve panel, also tabbed with the Inspector, raised while a solid feature is edited
+        self.feature_panel = SolidFeaturePanel(self)
+        self.feature_dock = QDockWidget("Feature", self)
+        self.feature_dock.setObjectName("dock_feature")
+        self.feature_dock.setWidget(self.feature_panel)
+        self.feature_dock.setMinimumWidth(315)
+        self.feature_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetMovable)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.feature_dock)
+        self.tabifyDockWidget(self.inspector_dock, self.feature_dock)
+        self.feature_dock.hide()
         self.inspector_dock.raise_()
         # View state (not part of the document / undo): hidden bodies and hidden finished sketches
         self.hidden_bodies: set[str] = set()
@@ -213,8 +238,17 @@ class CadMainWindow(QMainWindow):
         self._status_label = QLabel("Ready")
         self.statusBar().addWidget(self._status_label, 1)
 
-        # Sketch mode (Phase 3A): "idle" | "pick_face" | "editing"
+        # Sketch mode (Phase 3A): "idle" | "pick_face" | "editing"; Phase 3B adds "feature" (the Extrude /
+        # Revolve panel is open). One state for both keeps them mutually exclusive: document actions are locked
+        # whenever the state is not "idle".
         self.sketch_state: str = "idle"
+        self._sketch_face_ref: FaceRef | None = None  # face link of the sketch being drawn (Sketch on Face)
+        self.feature_session: SolidFeatureSession | None = None
+        self.feature_picking_face = False  # "Up to face: Pick Face" waits for a click on the model
+        self.last_feature_preview: PreviewResult | None = None
+        self._feature_title = ""
+        self._arrow_anchor: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None
+        self._arrow_drag: dict | None = None
         self.sketch_session: SketchEditSession | None = None
         self.sketch_tools = SketchToolState()
         self.sketch_selection: set[str] = set()
@@ -277,6 +311,15 @@ class CadMainWindow(QMainWindow):
 
         self.feature_tree.body_visibility_toggled.connect(self.set_body_visible)
         self.feature_tree.sketch_visibility_toggled.connect(self.set_sketch_visible)
+
+        # Phase 3B: feature panel and depth arrow
+        self.feature_panel.preview_requested.connect(self.update_feature_preview)
+        self.feature_panel.ok_requested.connect(self.commit_solid_feature)
+        self.feature_panel.cancel_requested.connect(self.cancel_solid_feature)
+        self.feature_panel.pick_face_requested.connect(self.start_up_to_face_pick)
+        self.viewport.arrow_pressed.connect(self.arrow_press_display)
+        self.viewport.arrow_dragged.connect(self.arrow_drag_display)
+        self.viewport.arrow_released.connect(self.arrow_release_display)
 
         self._build_menus_and_toolbar()
         self._default_layout = self.saveState()  # View > Reset Layout
@@ -407,6 +450,27 @@ class CadMainWindow(QMainWindow):
         self.act_look_at.triggered.connect(self.look_at_sketch)
         sketch_menu.addAction(self.act_look_at)
 
+        # Solid Menu (Phase 3B): act on the sketch selected in Feature History, else the most recent sketch
+        solid_menu = menubar.addMenu("S&olid")
+        self.act_extrude = QAction(command_icon("extrude"), "Extrude...", self)
+        self.act_extrude.setShortcut(QKeySequence(EXTRUDE_KEY))
+        self.act_extrude.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+        self.act_extrude.setToolTip(
+            f"<b>Extrude</b> ({EXTRUDE_KEY})<br>Pull the selected sketch (else the latest one) into a solid: "
+            "type the distance or drag the arrow."
+        )
+        self.act_extrude.triggered.connect(lambda: self.start_solid_feature("extrude"))
+        solid_menu.addAction(self.act_extrude)
+        self.act_revolve = QAction(command_icon("revolve"), "Revolve...", self)
+        self.act_revolve.setToolTip(
+            "<b>Revolve</b><br>Turn the selected sketch (else the latest one) around an axis: the sketch X / Y "
+            "axis or one of its lines."
+        )
+        self.act_revolve.triggered.connect(lambda: self.start_solid_feature("revolve"))
+        solid_menu.addAction(self.act_revolve)
+        self.addAction(self.act_extrude)
+        self._sketch_locked.extend([self.act_extrude, self.act_revolve])
+
         # Single-key sketch shortcuts (enabled only while sketching; typing into editors is unaffected)
         self.sketch_shortcut_actions: dict[str, QAction] = {}
         for key in [*SKETCH_TOOL_KEYS, *SKETCH_COMMAND_KEYS]:
@@ -453,6 +517,15 @@ class CadMainWindow(QMainWindow):
         sk_tb.addAction(tb_face)
         self._sketch_locked.append(tb_face)
         self.addToolBar(Qt.ToolBarArea.TopToolBarArea, sk_tb)
+        # Solid toolbar (Phase 3B): the menu's actions, icon + text
+        solid_tb = QToolBar("Solid", self)
+        solid_tb.setObjectName("solid_toolbar")
+        solid_tb.setMovable(False)
+        solid_tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        solid_tb.addAction(self.act_extrude)
+        solid_tb.addAction(self.act_revolve)
+        self.solid_toolbar = solid_tb
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, solid_tb)
         self.addToolBarBreak(Qt.ToolBarArea.TopToolBarArea)
 
         # Sketch tool panel (visible while sketching): labeled groups, icon + text, wraps instead of hiding
@@ -636,6 +709,9 @@ class CadMainWindow(QMainWindow):
         else:
             self.sketch_dock.hide()
             self.inspector_dock.raise_()
+        self.feature_dock.setVisible(self.sketch_state == "feature")
+        if self.sketch_state == "feature":
+            self.feature_dock.raise_()
         self.ribbon_dock.setVisible(self.sketch_state == "editing")
 
     def displayed_body_names(self) -> list[str]:
@@ -666,6 +742,8 @@ class CadMainWindow(QMainWindow):
         self.viewport.set_model_visible(visible)
 
     def load_document(self, doc: PartDocument) -> None:
+        if self.sketch_state == "feature":
+            self.cancel_solid_feature()
         if self.sketch_state != "idle":
             self._exit_sketch_mode()
         self.hidden_bodies.clear()
@@ -755,6 +833,16 @@ class CadMainWindow(QMainWindow):
     def _on_entity_selected(self, sel: SelectionInfo) -> None:
         if self.sketch_state == "pick_face":
             self._on_face_picked_for_sketch(sel)
+            return
+        if self.sketch_state == "feature":
+            # the panel is open: only an "Up to face" pick uses the click (the preview is not the document's mesh)
+            if self.feature_picking_face:
+                if sel.kind == "face":
+                    self.pick_up_to_face(sel.entity_id)
+                else:
+                    self._status_label.setText("Up to Face: click a planar face (Esc stops picking).")
+            else:
+                self.viewport.clear_selection()
             return
         if self._last_build is None or self._last_build.shape is None or sel.kind == "none":
             self.inspector.clear_geometry_selection()
@@ -981,8 +1069,8 @@ class CadMainWindow(QMainWindow):
         else:
             hist = self.doc_history
             scope = ""
-        can_undo = hist.can_undo and self.sketch_state != "pick_face"
-        can_redo = hist.can_redo and self.sketch_state != "pick_face"
+        can_undo = hist.can_undo and self.sketch_state in ("idle", "editing")
+        can_redo = hist.can_redo and self.sketch_state in ("idle", "editing")
         self.act_undo.setEnabled(can_undo)
         self.act_redo.setEnabled(can_redo)
         self.act_undo.setText(f"Undo {hist.undo_label}".strip() + (f" ({scope})" if scope and can_undo else ""))
@@ -1012,6 +1100,7 @@ class CadMainWindow(QMainWindow):
             self._status_label.setText(f"Unknown datum plane {plane_name!r}")
             return False
         _, name = self._next_sketch_id()
+        self._sketch_face_ref = None  # datum planes are not face links
         self._enter_sketch(SketchEditSession(factory(), name=name), f"{name} (new)")
         return True
 
@@ -1052,6 +1141,8 @@ class CadMainWindow(QMainWindow):
         if self.sketch_state == "pick_face":
             self.viewport.set_selection_mode(self._saved_pick_mode)
             self.sketch_state = "idle"
+        # Phase 3B: remember the face link (the producing feature + role), else a fixed copy of the plane
+        self._sketch_face_ref = self._last_build.face_ref(face_index) or FaceRef.fixed(plane)
         _, name = self._next_sketch_id()
         self._enter_sketch(SketchEditSession(plane, name=name), f"{name} (new, on face #{face_index})")
         return True
@@ -1060,6 +1151,8 @@ class CadMainWindow(QMainWindow):
         feat = self.document.get_feature(feature_id)
         if isinstance(feat, SketchFeature):
             self.edit_sketch(feature_id)
+        elif isinstance(feat, (ExtrudeFeature, RevolveFeature)):
+            self.edit_solid_feature(feature_id)
 
     def edit_sketch(self, feature_id: str) -> bool:
         """Re-enter sketch mode on an existing SketchFeature (works on a copy until Finish)."""
@@ -1069,6 +1162,7 @@ class CadMainWindow(QMainWindow):
         if not isinstance(feat, SketchFeature):
             return False
         session = SketchEditSession(feat.plane, feat.sketch, feature_id=feat.id, name=feat.name)
+        self._sketch_face_ref = feat.face_ref
         self._enter_sketch(session, f"Editing {feat.name}")
         return True
 
@@ -1150,6 +1244,7 @@ class CadMainWindow(QMainWindow):
                 return fid
             new_feat = session.build_feature(fid, old.name)
             new_feat.suppressed = old.suppressed
+            new_feat.face_ref = old.face_ref  # a re-edited face sketch stays linked to its face
             idx = self.document.features.index(old)
             self.document.features[idx] = new_feat
             label = f"Edit {old.name}"
@@ -1161,6 +1256,7 @@ class CadMainWindow(QMainWindow):
                 return None
             fid, name = self._next_sketch_id()
             new_feat = session.build_feature(fid, name)
+            new_feat.face_ref = self._sketch_face_ref
             self.document.add_feature(new_feat)
             label = f"Add {name}"
         self._exit_sketch_mode()
@@ -1174,7 +1270,7 @@ class CadMainWindow(QMainWindow):
 
     def cancel_sketch(self, confirm: bool = True) -> bool:
         """Cancel Sketch (or a pending Sketch on Face pick): the document is left untouched."""
-        if self.sketch_state == "idle":
+        if self.sketch_state not in ("pick_face", "editing"):
             return False
         if self.sketch_state == "editing" and confirm and self.sketch_session is not None and self.sketch_session.dirty:
             if self.sketch_cancel_confirm is not None:
@@ -1200,6 +1296,8 @@ class CadMainWindow(QMainWindow):
         """What the command line says right now (constraint picking, else the active tool's step)."""
         if self.sketch_state == "pick_face":
             return "Sketch on Face: click a planar face of the model (Esc cancels)."
+        if self.sketch_state == "feature":
+            return self._feature_prompt()
         if self.sketch_state != "editing":
             return "Start a sketch: Sketch > New Sketch on XY / XZ / YZ, or double-click a plane in Feature History."
         if self.constraint_pick is not None:
@@ -1232,7 +1330,7 @@ class CadMainWindow(QMainWindow):
             self._sketch_conflict_ids = ()
             self._sketch_sel_order.clear()
         self.act_finish_sketch.setEnabled(editing)
-        self.act_cancel_sketch.setEnabled(not idle)
+        self.act_cancel_sketch.setEnabled(self.sketch_state in ("pick_face", "editing"))
         self.act_sketch_escape.setEnabled(not idle)
         self.act_sketch_delete.setEnabled(editing)
         if not editing:
@@ -1281,6 +1379,9 @@ class CadMainWindow(QMainWindow):
         self.viewport.render()
 
     def sketch_escape(self) -> None:
+        if self.sketch_state == "feature":
+            self.feature_escape()
+            return
         if self.sketch_state == "pick_face":
             self._exit_sketch_mode()
             self._status_label.setText("Sketch on Face cancelled.")
@@ -1483,6 +1584,17 @@ class CadMainWindow(QMainWindow):
         """Window-wide sketch keys (installed on the QApplication): any widget of this window that has focus
         passes them to the sketch, except text fields (line edits, spin boxes, a table cell being edited)."""
         et = event.type()
+        if (
+            et == QEvent.Type.KeyPress
+            and self.sketch_state == "feature"
+            and isinstance(event, QKeyEvent)
+            and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
+            and isinstance(obj, QWidget)
+            and obj.window() is self
+        ):
+            # Feature panel: Enter = OK wherever the focus is in this window (the typed value is read first)
+            self.commit_solid_feature()
+            return True
         if (
             et in (QEvent.Type.KeyPress, QEvent.Type.ShortcutOverride)
             and self.sketch_state == "editing"
@@ -2088,6 +2200,334 @@ class CadMainWindow(QMainWindow):
             self._status_label.setText(f"{status} | DOF remaining: {dof}")
         self._update_undo_actions()
         self.viewport.render()
+
+    # ------------------------------------------------------------------
+    # Solid features (Phase 3B): Extrude / Revolve panel, preview, depth arrow
+    # ------------------------------------------------------------------
+
+    @property
+    def in_feature_mode(self) -> bool:
+        return self.sketch_state == "feature"
+
+    def target_sketch_id(self) -> str | None:
+        """The sketch Extrude / Revolve act on: the one selected in Feature History, else the most recent one."""
+        sel = self.feature_tree.selected_feature_id()
+        feat = self.document.get_feature(sel) if sel else None
+        if isinstance(feat, SketchFeature) and not feat.suppressed:
+            return feat.id
+        for f in reversed(self.document.features):
+            if isinstance(f, SketchFeature) and not f.suppressed:
+                return f.id
+        return None
+
+    def start_solid_feature(self, kind: str, sketch_id: str | None = None) -> bool:
+        """Solid > Extrude... / Revolve...: open the feature panel on a new feature (``kind`` "extrude" / "revolve")."""
+        if self.sketch_state != "idle":
+            return False
+        sid = sketch_id or self.target_sketch_id()
+        if sid is None:
+            self._status_label.setText("Select a sketch in Feature History first")
+            return False
+        try:
+            session = SolidFeatureSession(self.document, kind, sketch_id=sid)
+        except (KeyError, ValueError) as exc:
+            self._status_label.setText(f"{kind.title()}: {exc}")
+            return False
+        self._enter_feature_mode(session, f"{session.feature.name} (new)")
+        return True
+
+    def edit_solid_feature(self, feature_id: str) -> bool:
+        """Open the feature panel on an existing Extrude / Revolve (tree double-click or Edit Feature...)."""
+        if self.sketch_state != "idle":
+            return False
+        feat = self.document.get_feature(feature_id)
+        if isinstance(feat, ExtrudeFeature):
+            kind = "extrude"
+        elif isinstance(feat, RevolveFeature):
+            kind = "revolve"
+        else:
+            return False
+        self._enter_feature_mode(SolidFeatureSession(self.document, kind, feature_id=feature_id), f"Editing {feat.name}")
+        return True
+
+    def _enter_feature_mode(self, session: SolidFeatureSession, title: str) -> None:
+        self.feature_session = session
+        self.sketch_state = "feature"
+        self.feature_picking_face = False
+        self._arrow_drag = None
+        self._feature_title = title
+        f = session.feature
+        sk = self.document.get_feature(session.sketch_id)
+        choices = session.axis_choices() if isinstance(f, RevolveFeature) else []
+        self.feature_panel.load(
+            f,
+            self.document.units,
+            title=title,
+            sketch_name=sk.name if sk is not None else session.sketch_id,
+            axis_choices=choices,
+            axis_index=axis_choice_of(f, choices) if isinstance(f, RevolveFeature) else -1,
+            face_label=describe_face_ref(self.document, f.up_to_face) if isinstance(f, ExtrudeFeature) else "",
+        )
+        self._arrow_anchor = None
+        if isinstance(f, ExtrudeFeature):
+            try:
+                self._arrow_anchor = sketch_profile_anchor(self.document, session.sketch_id)
+            except Exception:
+                log_handled_exception("Extrude arrow: profile anchor failed")
+        self.feature_dock.show()
+        self.feature_dock.raise_()
+        self.viewport.clear_selection()
+        self._update_sketch_ui()
+        self.update_feature_preview()
+        self.feature_panel.focus_value()
+
+    def _exit_feature_mode(self) -> None:
+        if self.feature_picking_face:
+            self._stop_face_pick()
+        self.feature_panel.stop_pending()
+        self.sketch_state = "idle"
+        self.feature_session = None
+        self._arrow_drag = None
+        self._arrow_anchor = None
+        self.viewport.clear_preview()
+        self.viewport.clear_arrow()
+        self.feature_dock.hide()
+        self.inspector_dock.raise_()
+        self._update_sketch_ui()
+        self.viewport.render()
+
+    def _feature_prompt(self) -> str:
+        session = self.feature_session
+        if session is None:
+            return ""
+        if self.feature_picking_face:
+            return "Up to Face: click a planar face of the model (Esc stops picking)."
+        if session.kind == "extrude":
+            return "Extrude: type the distance or drag the arrow in the view. Enter = OK, Esc = Cancel."
+        return "Revolve: choose the axis and type the angle. Enter = OK, Esc = Cancel."
+
+    def update_feature_preview(self) -> PreviewResult | None:
+        """Rebuild the candidate from the panel's values and show it (the debounce timer ends here)."""
+        session = self.feature_session
+        if session is None or self.sketch_state != "feature":
+            return None
+        self.feature_panel.stop_pending()
+        res = session.update(**self.feature_panel.values())
+        self.last_feature_preview = res
+        self.feature_panel.set_result(res)
+        self._show_feature_preview(res)
+        self._update_arrow()
+        if res.ok and not res.message:
+            text = f"{session.feature.name}: preview"
+            if res.build is not None and res.build.metrics is not None:
+                u = self.document.units
+                text += f" | Volume: {res.build.metrics.volume_mm3 * u.volume_scale():,.2f} {u.volume_suffix()}"
+        else:
+            text = res.message.splitlines()[0] if res.message else f"{session.feature.name}: cannot be built"
+        if res.warning:
+            text += f" | Warning: {res.warning}"
+        self._status_label.setText(text)
+        self._refresh_prompt()
+        return res
+
+    def _show_feature_preview(self, res: PreviewResult) -> None:
+        session = self.feature_session
+        if session is None or self.feature_picking_face or not res.ok or res.shape is None:
+            self.viewport.clear_preview()
+            return
+        try:
+            mesh, _ = tessellate_shape(res.shape)
+        except Exception:
+            log_handled_exception("Feature preview tessellation failed")
+            self.viewport.clear_preview()
+            return
+        self.viewport.set_preview_mesh(mesh, session.feature.operation.value)
+
+    def _arrow_head_mm(self, length_mm: float) -> float:
+        scale = 20.0
+        if self._last_build is not None and self._last_build.metrics is not None:
+            m = self._last_build.metrics
+            scale = max(scale, float(np.linalg.norm(np.subtract(m.bbox_max_mm, m.bbox_min_mm))))
+        return max(1.0, 0.06 * max(scale, abs(length_mm)))
+
+    def _update_arrow(self) -> None:
+        """Depth arrow at the profile centroid along the extrude direction (blind extrudes only)."""
+        session = self.feature_session
+        f = session.feature if session is not None else None
+        if (
+            not isinstance(f, ExtrudeFeature)
+            or f.extent != ExtrudeExtent.BLIND
+            or self._arrow_anchor is None
+            or self.feature_picking_face
+        ):
+            self.viewport.clear_arrow()
+            return
+        anchor, normal = (np.asarray(v, dtype=np.float64) for v in self._arrow_anchor)
+        tip = arrow_tip_offset(f.direction, f.distance.mm)
+        head = self._arrow_head_mm(tip)
+        shown = tip if abs(tip) >= 1.2 * head else (1.2 * head if tip >= 0 else -1.2 * head)  # stays grabbable
+        end = anchor + shown * normal
+        self.viewport.set_arrow(tuple(anchor), tuple(end), head)
+
+    def _drag_axis_value(self, x: float, y: float) -> float | None:
+        if self._arrow_anchor is None:
+            return None
+        anchor, normal = self._arrow_anchor
+        try:
+            return drag_distance(self.viewport.camera_state(), anchor, normal, (x, y))
+        except ValueError:
+            return None
+
+    def arrow_press_display(self, x: float, y: float) -> None:
+        """Left press on the depth arrow: start dragging (the press offset keeps the value from jumping)."""
+        session = self.feature_session
+        if self.sketch_state != "feature" or session is None or not isinstance(session.feature, ExtrudeFeature):
+            return
+        t0 = self._drag_axis_value(x, y)
+        if t0 is None:
+            self._status_label.setText("The arrow points straight at you: turn the view to drag it, or type the distance.")
+            return
+        f = session.feature
+        self._arrow_drag = {"offset": arrow_tip_offset(f.direction, f.distance.mm) - t0}
+
+    def arrow_drag_display(self, x: float, y: float) -> None:
+        """Arrow drag move: the distance follows the mouse (dragging through the sketch plane flips the side)."""
+        session = self.feature_session
+        if self._arrow_drag is None or session is None or not isinstance(session.feature, ExtrudeFeature):
+            return
+        t = self._drag_axis_value(x, y)
+        if t is None:
+            return
+        f = session.feature
+        new_dir, dist = distance_from_drag(f.direction, t + self._arrow_drag["offset"])
+        step = 0.1 if self.document.units.display_unit == Unit.MM else MM_PER_INCH / 100.0
+        dist = max(round(dist / step) * step, step)
+        session.set_fields(direction=new_dir.value, distance=dist)
+        self.feature_panel.set_direction(new_dir)
+        self.feature_panel.set_distance_mm(dist)
+        self._update_arrow()
+        self.feature_panel.schedule_preview()
+        self._status_label.setText(f"{f.name}: {self.document.units.format_length(dist)} ({new_dir.value})")
+
+    def arrow_release_display(self, x: float, y: float) -> None:
+        if self._arrow_drag is None:
+            return
+        self.arrow_drag_display(x, y)
+        self._arrow_drag = None
+        self.update_feature_preview()
+
+    def start_up_to_face_pick(self) -> bool:
+        """"Up to face: Pick Face": the next click on the model picks the face (the document's model is shown)."""
+        session = self.feature_session
+        if self.sketch_state != "feature" or session is None or not isinstance(session.feature, ExtrudeFeature):
+            return False
+        if self._last_build is None or self._last_build.shape is None:
+            self._status_label.setText("Up to Face: there is no solid to pick a face on.")
+            return False
+        self.feature_picking_face = True
+        self._saved_pick_mode = self.viewport._selection_mode
+        self.viewport.set_selection_mode("face")
+        self.viewport.clear_preview()
+        self.viewport.clear_arrow()
+        self.feature_panel.set_picking_face(True)
+        self._status_label.setText("Up to Face: click a planar face (Esc stops picking).")
+        self._refresh_prompt()
+        return True
+
+    def _stop_face_pick(self) -> None:
+        self.feature_picking_face = False
+        self.viewport.set_selection_mode(self._saved_pick_mode)
+        self.viewport.clear_selection()
+        self.feature_panel.set_picking_face(False)
+
+    def _face_ref_usable(self, ref: FaceRef) -> bool:
+        """A linked face must come from a feature before the one being edited (no self / forward references)."""
+        session = self.feature_session
+        ids = [f.id for f in self.document.features]
+        if session is None or ref.feature_id not in ids:
+            return True
+        return ids.index(ref.feature_id) < session.index
+
+    def pick_up_to_face(self, face_index: int) -> bool:
+        """Use face ``face_index`` of the document's model as the Up to Face target (planar faces only)."""
+        session = self.feature_session
+        build = self._last_build
+        if not self.feature_picking_face or session is None or build is None or build.shape is None:
+            return False
+        try:
+            plane = SketchPlane.from_shape_face(build.shape, face_index)
+        except ValueError:
+            self._status_label.setText(f"Up to Face: face #{face_index} is not planar. Pick a planar face (Esc stops picking).")
+            return False
+        except IndexError as exc:
+            self._status_label.setText(f"Up to Face: {exc}")
+            return False
+        ref = build.face_ref(face_index)
+        if ref is not None and ref.is_linked and not self._face_ref_usable(ref):
+            owner = self.document.get_feature(ref.feature_id)
+            self._status_label.setText(
+                f"Up to Face: face #{face_index} is made by {owner.name if owner else ref.feature_id}, which comes "
+                f"after or is {session.feature.name}. Pick a face made before it."
+            )
+            return False
+        if ref is None:
+            ref = FaceRef.fixed(plane)
+        self._stop_face_pick()
+        session.set_fields(up_to_face=ref, extent=ExtrudeExtent.UP_TO_FACE.value)
+        self.feature_panel.set_face_label(describe_face_ref(self.document, ref))
+        self.update_feature_preview()
+        return True
+
+    def feature_escape(self) -> None:
+        """Esc in the feature panel: stop a face pick first, else Cancel."""
+        if self.feature_picking_face:
+            self._stop_face_pick()
+            self.update_feature_preview()
+            self._status_label.setText("Face pick stopped.")
+            return
+        self.cancel_solid_feature()
+
+    def commit_solid_feature(self) -> str | None:
+        """OK: write the feature into the document, rebuild and record ONE undo step. None if it cannot build."""
+        session = self.feature_session
+        if self.sketch_state != "feature" or session is None:
+            return None
+        if self.feature_picking_face:
+            self._stop_face_pick()
+        self.feature_panel.flush_edits()
+        res = self.last_feature_preview
+        if self.feature_panel.preview_pending or res is None:
+            res = self.update_feature_preview()
+        if res is None or not res.ok:
+            msg = res.message.splitlines()[0] if res is not None and res.message else "it cannot be built"
+            self._status_label.setText(f"Not applied: {msg}")
+            return None
+        if not session.dirty:
+            fid = session.feature_id
+            session.cancel()
+            self._exit_feature_mode()
+            self._status_label.setText(f"{session.feature.name}: no changes.")
+            return fid
+        fid, label = session.commit(self.document)
+        self._exit_feature_mode()
+        self.rebuild_document()
+        self._commit_document(label)
+        item = self.feature_tree.item_for_feature(fid)
+        if item is not None:
+            self.feature_tree.tree.setCurrentItem(item)
+            self.inspector.set_feature(self.document, self.document.get_feature(fid))
+        self._status_label.setText(f"{label} | {self._status_label.text()}")
+        return fid
+
+    def cancel_solid_feature(self) -> bool:
+        """Cancel: close the panel; the document and its undo history are untouched."""
+        session = self.feature_session
+        if self.sketch_state != "feature" or session is None:
+            return False
+        session.cancel()
+        self._exit_feature_mode()
+        self._status_label.setText(f"{session.feature.name} cancelled; the document is unchanged.")
+        return True
 
     def closeEvent(self, event) -> None:
         app = QApplication.instance()
