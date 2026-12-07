@@ -35,7 +35,16 @@ from cad_core.modeling.operations import (
 )
 from cad_core.modeling.errors import FeatureError
 from cad_core.modeling.planes import SketchPlane
-from cad_core.modeling.references import FACE_ROLES, FaceRef
+from cad_core.modeling.references import (
+    FACE_ROLES,
+    FaceDescriptor,
+    FaceMatcher,
+    FaceRef,
+    extrude_face_matchers,
+    identify_faces,
+    resolve_plane,
+    revolve_face_matchers,
+)
 from cad_core.modeling.solid_ops import extrude_profile, revolve_profile
 
 __all__ = [
@@ -49,6 +58,8 @@ __all__ = [
     "ExtrudeExtent",
     "ExtrudeFeature",
     "FACE_ROLES",
+    "FaceDescriptor",
+    "FaceMatcher",
     "FaceRef",
     "FeatureError",
     "FaceInfo",
@@ -67,12 +78,16 @@ __all__ = [
     "boolean_common",
     "boolean_cut",
     "boolean_fuse",
+    "extrude_face_matchers",
     "extrude_faces",
     "extrude_profile",
     "get_indexed_edges",
     "get_indexed_faces",
+    "identify_faces",
     "inspect_edge",
     "inspect_face",
+    "resolve_plane",
+    "revolve_face_matchers",
     "revolve_faces",
     "revolve_profile",
     "select_edges",
