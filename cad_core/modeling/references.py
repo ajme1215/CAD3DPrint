@@ -11,8 +11,8 @@ fillet, chamfer or boolean only, or any face whose producer cannot be identified
 
 Provenance (``identify_faces``): after a rebuild every planar face of the result is matched against analytic
 descriptors (``FaceDescriptor``) of the extrudes / revolves that built: same plane (either orientation) and every
-sample point of the face inside the feature's profile footprint; the most recent feature wins. ``resolve_plane``
-moves a reference's fallback plane onto the producer's current descriptor plane.
+sample point of the face inside the feature's profile footprint; the most recent feature wins.
+``FaceMatcher.resolve`` moves a reference's fallback plane rigidly to where the producer's face is now.
 """
 
 from __future__ import annotations
@@ -22,12 +22,16 @@ from dataclasses import dataclass
 from typing import Any, Sequence
 
 import numpy as np
+from OCP.Bnd import Bnd_Box
 from OCP.BRepAdaptor import BRepAdaptor_Surface
+from OCP.BRepBndLib import BRepBndLib
 from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
 from OCP.BRepClass import BRepClass_FaceClassifier
 from OCP.BRepExtrema import BRepExtrema_DistShapeShape
+from OCP.BRepGProp import BRepGProp
 from OCP.BRepTools import BRepTools
 from OCP.GeomAbs import GeomAbs_Plane
+from OCP.GProp import GProp_GProps
 from OCP.TopAbs import TopAbs_IN, TopAbs_ON
 from OCP.TopoDS import TopoDS_Face, TopoDS_Shape
 from OCP.gp import gp_Pnt, gp_Pnt2d
@@ -95,8 +99,9 @@ FOOTPRINT_TOL_MM = 1e-3
 class FaceDescriptor:
     """The current analytic plane of a face role of a feature (e.g. the end cap of ``Extrude 1`` at Z=8).
 
-    ``plane.normal`` points out of the feature's tool solid; ``plane.x_dir`` is an in-plane direction (the sketch's X
-    for caps, the line direction for side faces) used when a sketch's own X direction cannot be projected.
+    ``plane.normal`` points out of the feature's tool solid (for a cut, the built face faces the other way);
+    ``plane.x_dir`` is an in-plane direction (the sketch's X for caps, the line direction for side faces) used when
+    a sketch's own X direction cannot be projected.
     """
 
     feature_id: str
@@ -109,6 +114,10 @@ def _v(t: tuple[float, float, float] | Sequence[float]) -> np.ndarray:
     return np.asarray(t, dtype=np.float64)
 
 
+def _t3(a: np.ndarray) -> tuple[float, float, float]:
+    return (float(a[0]), float(a[1]), float(a[2]))
+
+
 def _rotate(p: np.ndarray, origin: np.ndarray, axis: np.ndarray, angle_rad: float) -> np.ndarray:
     """Rotate world point(s) ``p`` (N, 3) about the axis through ``origin`` along unit ``axis`` (right-hand rule)."""
     rel = np.atleast_2d(p) - origin[None, :]
@@ -119,33 +128,43 @@ def _rotate(p: np.ndarray, origin: np.ndarray, axis: np.ndarray, angle_rad: floa
     return out + origin[None, :]
 
 
-def _rotate_dir(d: tuple[float, float, float], axis: np.ndarray, angle_rad: float) -> tuple[float, float, float]:
-    r = _rotate(_v(d)[None, :], np.zeros(3), axis, angle_rad)[0]
-    return (float(r[0]), float(r[1]), float(r[2]))
+def _rotate_dir(d: tuple[float, float, float] | np.ndarray, axis: np.ndarray, angle_rad: float) -> np.ndarray:
+    return _rotate(_v(d)[None, :], np.zeros(3), axis, angle_rad)[0]
 
 
-def _point_to_faces_distance(faces: Sequence[TopoDS_Face], p: np.ndarray) -> float:
-    """Distance (mm) from world point ``p`` (on the faces' plane) to the nearest of ``faces`` (0 inside)."""
-    pnt = gp_Pnt(float(p[0]), float(p[1]), float(p[2]))
-    best = math.inf
-    for face in faces:
-        state = BRepClass_FaceClassifier(face, pnt, FOOTPRINT_TOL_MM).State()
-        if state in (TopAbs_IN, TopAbs_ON):
-            return 0.0
-        dist = BRepExtrema_DistShapeShape(BRepBuilderAPI_MakeVertex(pnt).Vertex(), face)
-        if dist.IsDone():
-            best = min(best, float(dist.Value()))
-    return best
+def _signed_angle(a: np.ndarray, b: np.ndarray, axis: np.ndarray) -> float | None:
+    """Angle (rad) turning ``a`` to ``b`` about unit ``axis`` (both projected perpendicular to it); None if degenerate."""
+    a = a - float(a @ axis) * axis
+    b = b - float(b @ axis) * axis
+    if float(np.linalg.norm(a)) < 1e-9 or float(np.linalg.norm(b)) < 1e-9:
+        return None
+    return math.atan2(float(axis @ np.cross(a, b)), float(a @ b))
+
+
+def _plane_from(o: np.ndarray, n: np.ndarray, x: np.ndarray, name: str) -> SketchPlane:
+    return SketchPlane(_t3(o), _t3(n), _t3(x), name)
+
+
+def _profile_center(profile: Sequence[TopoDS_Face]) -> np.ndarray | None:
+    """Area centroid of the profile faces (on the sketch plane), or None for an empty profile."""
+    props = GProp_GProps()
+    for face in profile:
+        BRepGProp.SurfaceProperties_s(face, props)
+    if props.Mass() <= 1e-12:
+        return None
+    c = props.CentreOfMass()
+    return np.array([c.X(), c.Y(), c.Z()])
 
 
 @dataclass(slots=True)
 class FaceMatcher:
-    """A ``FaceDescriptor`` plus what is needed to test whether a built face came from it.
+    """A ``FaceDescriptor`` plus what is needed to test whether a built face came from it, and to move a sketch that
+    was picked on that face to where the face is now (``resolve``).
 
     ``kind``: ``"cap"`` (extrude start / end cap: sample points projected along the extrude direction onto the sketch
     plane must lie in the profile), ``"side"`` (projected points must lie on the sketch line segment, and between the
-    caps along the extrude direction) or ``"revolve"`` (points rotated back by ``angle_rad`` about the axis must lie
-    in the profile).
+    caps along the extrude direction when that span is known) or ``"revolve"`` (points rotated back by ``angle_rad``
+    about the axis must lie in the profile). ``face_sign`` is -1 for a cut (its faces look into the tool solid).
     """
 
     descriptor: FaceDescriptor
@@ -158,6 +177,35 @@ class FaceMatcher:
     axis_origin: tuple[float, float, float] | None = None
     axis_dir: tuple[float, float, float] | None = None
     angle_rad: float = 0.0
+    face_sign: float = 1.0
+    profile_center: tuple[float, float, float] | None = None
+    _boxes: list[Bnd_Box] | None = None
+
+    # -- footprint ------------------------------------------------------------------------------------------------
+
+    def _in_profile(self, q: np.ndarray, tol: float = FOOTPRINT_TOL_MM) -> bool:
+        """Is world point ``q`` (on the sketch plane) inside the profile, within ``tol`` mm?"""
+        if self._boxes is None:
+            self._boxes = []
+            for face in self.profile:
+                box = Bnd_Box()
+                BRepBndLib.Add_s(face, box)
+                box.Enlarge(FOOTPRINT_TOL_MM)
+                self._boxes.append(box)
+        pnt = gp_Pnt(float(q[0]), float(q[1]), float(q[2]))
+        for face, box in zip(self.profile, self._boxes):
+            if box.IsOut(pnt):
+                continue
+            if BRepClass_FaceClassifier(face, pnt, FOOTPRINT_TOL_MM).State() in (TopAbs_IN, TopAbs_ON):
+                return True
+        if tol <= FOOTPRINT_TOL_MM:
+            return False
+        vertex = BRepBuilderAPI_MakeVertex(pnt).Vertex()
+        for face in self.profile:  # drafted cap: the face may be larger than the profile
+            dist = BRepExtrema_DistShapeShape(vertex, face)
+            if dist.IsDone() and float(dist.Value()) <= tol:
+                return True
+        return False
 
     def matches(self, normal: tuple[float, float, float], points: np.ndarray) -> bool:
         """True when a planar face with unit ``normal`` and sample ``points`` (N, 3) lies on this descriptor."""
@@ -173,7 +221,7 @@ class FaceMatcher:
         if self.kind == "revolve":
             assert self.axis_origin is not None and self.axis_dir is not None
             back = _rotate(points, _v(self.axis_origin), _v(self.axis_dir), -self.angle_rad)
-            return all(_point_to_faces_distance(self.profile, q) <= FOOTPRINT_TOL_MM for q in back)
+            return all(self._in_profile(q) for q in back)
         axial = (points - so[None, :]) @ sn
         if self.kind == "side":
             assert self.segment_2d is not None
@@ -192,11 +240,52 @@ class FaceMatcher:
             return bool(np.max(np.linalg.norm(uv - closest, axis=1)) <= FOOTPRINT_TOL_MM)
         # cap: project along the extrude direction onto the sketch plane
         projected = points - np.outer(axial, sn)
-        for q, s in zip(projected, axial):
-            tol = FOOTPRINT_TOL_MM + abs(float(s)) * self.draft_tan
-            if _point_to_faces_distance(self.profile, q) > tol:
-                return False
-        return True
+        return all(
+            self._in_profile(q, FOOTPRINT_TOL_MM + abs(float(s)) * self.draft_tan) for q, s in zip(projected, axial)
+        )
+
+    # -- following the face ---------------------------------------------------------------------------------------
+
+    def resolve(self, fallback: SketchPlane) -> SketchPlane:
+        """``fallback`` (the plane of the face when it was picked) moved rigidly to where the face is now.
+
+        The face's current normal is the descriptor's outward normal (reversed for a cut). The fallback plane is first
+        turned like the face turned: a revolve end face about the revolve axis, a side face about the sketch normal
+        through the line's start point, a cap that now faces the other way (e.g. the producer went Normal -> Reverse)
+        by a half turn about the sketch X direction through the profile centroid (so content near the profile's middle
+        stays there; the content is seen from the other side). It is then moved onto the current plane
+        (``resolve_plane``: origin and X projected).
+        """
+        d = self.descriptor
+        want = self.face_sign * _v(d.plane.normal)
+        o, n, x = _v(fallback.origin_mm), _v(fallback.normal), _v(fallback.x_dir)
+
+        def turn(center: np.ndarray, axis: np.ndarray, ang: float) -> None:
+            nonlocal o, n, x
+            o = _rotate(o[None, :], center, axis, ang)[0]
+            n = _rotate_dir(n, axis, ang)
+            x = _rotate_dir(x, axis, ang)
+
+        if self.kind == "revolve" and self.axis_origin is not None and self.axis_dir is not None:
+            k = _v(self.axis_dir)
+            ang = _signed_angle(n, want, k)
+            if ang is not None:
+                turn(_v(self.axis_origin), k, ang)
+        elif self.kind == "side" and self.segment_2d is not None:
+            sn = _v(self.sketch_plane.normal)
+            ang = _signed_angle(n, want, sn)
+            if ang is not None:
+                start = _v(self.sketch_plane.to_3d_tuple(*self.segment_2d[0]))
+                turn(start, sn, ang)
+        elif self.kind == "cap" and float(n @ want) < 0.0:
+            c = _v(self.profile_center) if self.profile_center is not None else _v(self.sketch_plane.origin_mm)
+            c = c - float((c - o) @ n) * n  # onto the fallback plane
+            turn(c, _v(self.sketch_plane.x_dir), math.pi)
+        if float(n @ want) < 0.0:  # any remaining flip: half turn about the plane's own X axis
+            turn(o, x / max(float(np.linalg.norm(x)), 1e-12), math.pi)
+        moved = _plane_from(o, n, x, fallback.name)
+        target = SketchPlane(d.plane.origin_mm, _t3(want), d.plane.x_dir, d.plane.name)
+        return resolve_plane(moved, target)
 
 
 def _offset_plane(plane: SketchPlane, offset_mm: float, outward_sign: float) -> SketchPlane:
@@ -206,6 +295,11 @@ def _offset_plane(plane: SketchPlane, offset_mm: float, outward_sign: float) -> 
         n = moved.normal
         return SketchPlane(moved.origin_mm, (-n[0], -n[1], -n[2]), moved.x_dir, moved.name)
     return moved
+
+
+def _profile_contains(profile: Sequence[TopoDS_Face], q: np.ndarray) -> bool:
+    pnt = gp_Pnt(float(q[0]), float(q[1]), float(q[2]))
+    return any(BRepClass_FaceClassifier(face, pnt, 1e-7).State() == TopAbs_IN for face in profile)
 
 
 def extrude_face_matchers(
@@ -219,25 +313,40 @@ def extrude_face_matchers(
     extent: Any,
     draft_deg: float = 0.0,
     up_to_plane: SketchPlane | None = None,
+    cut: bool = False,
 ) -> list[FaceMatcher]:
     """Descriptors of the planar faces an extrude makes, from its current parameters.
 
     - Caps: ``BLIND`` NORMAL = start on the sketch plane, end at +distance; REVERSE = end at -distance; SYMMETRIC =
-      start at -distance/2, end at +distance/2. ``UP_TO_FACE``: start on the sketch plane, end = ``up_to_plane``.
-      ``THROUGH_ALL`` has no usable caps (they lie outside the body).
-    - Sides: one per non-construction sketch line (the plane through the line containing the extrude direction).
-      With a non-zero draft the side walls are tilted; they are not described (such faces get no reference).
+      start at -distance/2, end at +distance/2. ``UP_TO_FACE``: start on the sketch plane, end = ``up_to_plane``
+      (on whichever side of the sketch it lies). ``THROUGH_ALL`` has no usable caps (they lie outside the body).
+    - Sides: one per non-construction sketch line that bounds the profile (one side of it inside, the other outside;
+      stray / internal lines are skipped), normal pointing out of the profile. They are limited to the span between
+      the caps when it is known (BLIND, UP_TO_FACE with a parallel target). With a non-zero draft the side walls are
+      tilted; they are not described (such faces get no reference).
+    - ``cut``: the feature removes material (its faces look into the tool solid, see ``FaceMatcher.resolve``).
     """
     from cad_core.modeling.features import ExtrudeDirection, ExtrudeExtent  # local: features imports this module
 
     direction = ExtrudeDirection(direction)
     extent = ExtrudeExtent(extent)
     draft_tan = abs(math.tan(math.radians(draft_deg)))
+    sign = -1.0 if cut else 1.0
+    center = _profile_center(profile)
+    center_t = _t3(center) if center is not None else None
     out: list[FaceMatcher] = []
 
     def cap(role: str, cap_plane: SketchPlane) -> None:
         out.append(
-            FaceMatcher(FaceDescriptor(feature_id, role, cap_plane), "cap", plane, profile, draft_tan=draft_tan)
+            FaceMatcher(
+                FaceDescriptor(feature_id, role, cap_plane),
+                "cap",
+                plane,
+                profile,
+                draft_tan=draft_tan,
+                face_sign=sign,
+                profile_center=center_t,
+            )
         )
 
     axial_range: tuple[float, float] | None = None
@@ -256,17 +365,21 @@ def extrude_face_matchers(
             cap("end_cap", _offset_plane(plane, 0.5 * d, 1.0))
             axial_range = (-0.5 * d, 0.5 * d)
     elif extent == ExtrudeExtent.UP_TO_FACE and up_to_plane is not None:
-        # The target side decides the outward direction of both caps.
-        # (orientation only matters for display: matching ignores it and resolution re-orients to the fallback).
+        # The side of the sketch the target plane lies on (seen from the profile centroid) sets the direction.
         nt, ns = _v(up_to_plane.normal), _v(plane.normal)
+        p0 = center if center is not None else _v(plane.origin_mm)
         denom = float(np.dot(nt, ns))
-        reach = float(np.dot(nt, _v(up_to_plane.origin_mm) - _v(plane.origin_mm)))
-        side = 1.0 if (reach / denom if abs(denom) > 1e-12 else 1.0) >= 0.0 else -1.0
+        reach = float(np.dot(nt, _v(up_to_plane.origin_mm) - p0))
+        t = reach / denom if abs(denom) > 1e-12 else 1.0
+        side = 1.0 if t >= 0.0 else -1.0
         cap("start_cap", _offset_plane(plane, 0.0, -side))
         n = up_to_plane.normal
-        if float(np.dot(_v(n), _v(plane.normal))) * side < 0:
+        if float(np.dot(_v(n), ns)) * side < 0:
             n = (-n[0], -n[1], -n[2])
         cap("end_cap", SketchPlane(up_to_plane.origin_mm, n, up_to_plane.x_dir, up_to_plane.name))
+        if abs(denom) >= 1.0 - NORMAL_TOL:  # parallel target: the sides end on it
+            s = float(np.dot(ns, _v(up_to_plane.origin_mm) - _v(plane.origin_mm)))
+            axial_range = (min(0.0, s), max(0.0, s))
 
     if abs(draft_deg) > 1e-9:
         return out
@@ -288,19 +401,24 @@ def extrude_face_matchers(
         if length < 1e-9:
             continue
         along /= length
-        side_n = np.cross(along, sn)  # outward for a CCW profile
-        desc_plane = SketchPlane(
-            tuple(float(c) for c in a), tuple(float(c) for c in side_n), tuple(float(c) for c in along),  # type: ignore[arg-type]
-            f"{ent_id} side",
-        )
+        perp = np.cross(along, sn)
+        mid = 0.5 * (a + b)
+        eps = min(1e-2, 0.05 * length)
+        inside_plus = _profile_contains(profile, mid + eps * perp)
+        inside_minus = _profile_contains(profile, mid - eps * perp)
+        if inside_plus == inside_minus:
+            continue  # not on the profile boundary (stray or internal line)
+        outward = -perp if inside_plus else perp
         out.append(
             FaceMatcher(
-                FaceDescriptor(feature_id, "side", desc_plane, entity_id=ent_id),
+                FaceDescriptor(feature_id, "side", _plane_from(a, outward, along, f"{ent_id} side"), entity_id=ent_id),
                 "side",
                 plane,
                 profile,
                 segment_2d=((p0.x, p0.y), (p1.x, p1.y)),
                 axial_range=axial_range,
+                face_sign=sign,
+                profile_center=center_t,
             )
         )
     return out
@@ -314,11 +432,14 @@ def revolve_face_matchers(
     axis_dir_2d: tuple[float, float],
     angle_deg: float,
     direction: Any,
+    *,
+    cut: bool = False,
 ) -> list[FaceMatcher]:
     """Start / end planes of a partial revolve: the sketch plane rotated about the axis by the start / end angle.
 
-    NORMAL: 0 -> +angle (right-hand rule about the axis direction); REVERSE: 0 -> -angle; SYMMETRIC: -angle/2 ->
-    +angle/2. A full turn (|angle| >= 360) has no start / end faces.
+    NORMAL: 0 -> +angle (right-hand rule about the axis direction); REVERSE: 0 -> -angle (= about the reversed axis);
+    SYMMETRIC: -angle/2 -> +angle/2. A full turn (|angle| >= 360) has no start / end faces. Normals point out of the
+    swept solid (which side depends on the side of the axis the profile lies on).
     """
     from cad_core.modeling.features import ExtrudeDirection  # local: features imports this module
 
@@ -338,21 +459,29 @@ def revolve_face_matchers(
     if norm < 1e-12:
         return []
     axis /= norm
+    sn = _v(plane.normal)
+    center = _profile_center(profile)
+    # The sketch-plane direction the profile moves in when turned positively about the axis.
+    sigma = 1.0
+    if center is not None and float(np.dot(np.cross(axis, center - origin), sn)) < 0.0:
+        sigma = -1.0
+    sweep = 1.0 if end >= start else -1.0
     out: list[FaceMatcher] = []
-    for role, ang in (("revolve_start", start), ("revolve_end", end)):
+    for role, ang, out_sign in (("revolve_start", start, -1.0), ("revolve_end", end, 1.0)):
         o = _rotate(_v(plane.origin_mm)[None, :], origin, axis, ang)[0]
-        n = _rotate_dir(plane.normal, axis, ang)
+        n = _rotate_dir(out_sign * sigma * sweep * sn, axis, ang)
         x = _rotate_dir(plane.x_dir, axis, ang)
-        rp = SketchPlane((float(o[0]), float(o[1]), float(o[2])), n, x, f"{role} plane")
         out.append(
             FaceMatcher(
-                FaceDescriptor(feature_id, role, rp),
+                FaceDescriptor(feature_id, role, _plane_from(o, n, x, f"{role} plane")),
                 "revolve",
                 plane,
                 profile,
-                axis_origin=(float(origin[0]), float(origin[1]), float(origin[2])),
-                axis_dir=(float(axis[0]), float(axis[1]), float(axis[2])),
+                axis_origin=_t3(origin),
+                axis_dir=_t3(axis),
                 angle_rad=ang,
+                face_sign=-1.0 if cut else 1.0,
+                profile_center=_t3(center) if center is not None else None,
             )
         )
     return out
@@ -395,11 +524,15 @@ def identify_faces(shape: TopoDS_Shape, matchers: Sequence[FaceMatcher]) -> dict
     for idx, face in enumerate(get_indexed_faces(shape)):
         if BRepAdaptor_Surface(face, True).GetType() != GeomAbs_Plane:
             continue
+        face_plane = SketchPlane.from_planar_face(face, name=f"Face {idx}")
+        fn = _v(face_plane.normal)
+        candidates = [m for m in matchers if abs(float(fn @ _v(m.descriptor.plane.normal))) >= 1.0 - NORMAL_TOL]
+        if not candidates:
+            continue
         points = _face_sample_points(face)
         if len(points) == 0:
             continue
-        face_plane = SketchPlane.from_planar_face(face, name=f"Face {idx}")
-        for m in reversed(matchers):
+        for m in reversed(candidates):
             if m.matches(face_plane.normal, points):
                 d = m.descriptor
                 refs[idx] = FaceRef(d.feature_id, d.role, face_plane, d.entity_id)
@@ -410,7 +543,8 @@ def identify_faces(shape: TopoDS_Shape, matchers: Sequence[FaceMatcher]) -> dict
 def resolve_plane(fallback: SketchPlane, descriptor_plane: SketchPlane) -> SketchPlane:
     """``fallback`` moved onto ``descriptor_plane``: the descriptor's normal (oriented like the fallback's), the
     fallback origin projected onto the new plane, the fallback X direction projected (or the descriptor's in-plane
-    direction when that projection degenerates). Keeps the fallback's name.
+    direction when that projection degenerates). Keeps the fallback's name. (Pure projection: see
+    ``FaceMatcher.resolve`` for the rigid turn applied first when the face turned.)
     """
     n = _v(descriptor_plane.normal)
     if float(np.dot(n, _v(fallback.normal))) < 0.0:
@@ -422,20 +556,21 @@ def resolve_plane(fallback: SketchPlane, descriptor_plane: SketchPlane) -> Sketc
     if float(np.linalg.norm(x)) < 1e-6:
         dx = _v(descriptor_plane.x_dir)
         x = dx - float(np.dot(dx, n)) * n
-    return SketchPlane(
-        (float(origin[0]), float(origin[1]), float(origin[2])),
-        (float(n[0]), float(n[1]), float(n[2])),
-        (float(x[0]), float(x[1]), float(x[2])),
-        fallback.name,
-    )
+    return _plane_from(origin, n, x, fallback.name)
+
+
+def find_matcher(matchers: Sequence[FaceMatcher], role: str, entity_id: str | None = None) -> FaceMatcher | None:
+    """The matcher of ``role`` (and ``entity_id`` for side faces) among one feature's matchers."""
+    for m in matchers:
+        d = m.descriptor
+        if d.role == role and (role != "side" or d.entity_id == entity_id):
+            return m
+    return None
 
 
 def find_descriptor(
     matchers: Sequence[FaceMatcher], role: str, entity_id: str | None = None
 ) -> FaceDescriptor | None:
     """The descriptor of ``role`` (and ``entity_id`` for side faces) among one feature's matchers."""
-    for m in matchers:
-        d = m.descriptor
-        if d.role == role and (role != "side" or d.entity_id == entity_id):
-            return d
-    return None
+    m = find_matcher(matchers, role, entity_id)
+    return m.descriptor if m is not None else None

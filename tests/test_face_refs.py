@@ -20,6 +20,7 @@ from cad_core.modeling import (
     resolve_plane,
 )
 from cad_core.modeling.operations import get_indexed_faces
+from cad_core.sketch.constraints import HorizontalDistanceConstraint, VerticalDistanceConstraint
 from cad_core.sketch.solver import Sketch
 from cad_core.units import Angle, Length
 
@@ -239,16 +240,20 @@ def _plate_with_boss():
     return doc, ref
 
 
-def test_producer_suppressed_uses_fallback_plane_with_warning():
+def test_producer_suppressed_keeps_the_last_resolved_plane_with_warning():
     doc, ref = _plate_with_boss()
     doc.set_suppressed("ex_plate", True)
     res = doc.rebuild()
     st = status(res, "sk_boss")
     assert st.success and "Plate is suppressed" in st.warning and "last known plane" in st.warning
     assert st.warning in st.message
-    assert doc.get_feature("sk_boss").plane == ref.fallback_plane
+    # Deliberate behaviour (review fix): an unresolvable link keeps the LAST RESOLVED plane (feat.plane, here the
+    # plate top at Z=8 after the 5 -> 8 change), not the pick-time fallback_plane (Z=5); so the boss stays at 8 + 4.
+    plane = doc.get_feature("sk_boss").plane
+    assert plane.origin_mm[2] == pytest.approx(8.0) and plane.normal == ref.fallback_plane.normal
+    assert doc.get_feature("sk_boss").face_ref.fallback_plane == ref.fallback_plane  # the link itself is unchanged
     assert status(res, "ex_boss").success and res.shape is not None
-    assert res.metrics.bbox_max_mm[2] == pytest.approx(9.0, abs=1e-3)  # 5 (last known) + 4
+    assert res.metrics.bbox_max_mm[2] == pytest.approx(12.0, abs=1e-3)  # 8 (last resolved) + 4
 
     doc.set_suppressed("ex_plate", False)
     res = doc.rebuild()
@@ -256,20 +261,32 @@ def test_producer_suppressed_uses_fallback_plane_with_warning():
     assert doc.get_feature("sk_boss").plane.origin_mm[2] == pytest.approx(8.0)
 
 
-def test_producer_deleted_or_failed_uses_fallback_plane_with_warning():
+def test_producer_deleted_or_failed_keeps_the_last_resolved_plane_with_warning():
     doc, ref = _plate_with_boss()
     doc.get_feature("ex_plate").distance = Length.from_mm(-1.0)  # the plate fails
     res = doc.rebuild()
     assert not status(res, "ex_plate").success
     st = status(res, "sk_boss")
     assert st.success and "Plate failed" in st.warning
-    assert doc.get_feature("sk_boss").plane == ref.fallback_plane
+    assert doc.get_feature("sk_boss").plane.origin_mm[2] == pytest.approx(8.0)  # last resolved, see above
 
     assert doc.remove_feature("ex_plate")
     res = doc.rebuild()
     st = status(res, "sk_boss")
     assert st.success and "was deleted" in st.warning and "ex_plate" in st.warning
     assert res.success and status(res, "ex_boss").success
+    assert doc.get_feature("sk_boss").plane.origin_mm[2] == pytest.approx(8.0)
+
+
+def test_never_resolved_link_uses_the_pick_time_plane():
+    doc, _ = plate_doc()
+    res = doc.rebuild()
+    ref = res.face_ref(find_face(res.shape, (0, 0, 1)))
+    add_boss(doc, ref, (20.0, 15.0, 5.0))  # feat.plane = fallback_plane, as a fresh pick / a file saves it
+    doc.remove_feature("ex_plate")
+    res = doc.rebuild()
+    assert "was deleted" in status(res, "sk_boss").warning
+    assert doc.get_feature("sk_boss").plane == ref.fallback_plane
 
 
 def test_reference_to_a_later_feature_is_not_followed():
@@ -339,3 +356,190 @@ def test_face_ref_json_round_trip():
     res = loaded.rebuild()
     assert res.success and loaded.get_feature("sk_boss").plane.origin_mm[2] == pytest.approx(8.0)
     assert res.metrics.bbox_max_mm[2] == pytest.approx(12.0, abs=1e-3)
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Review fixes: rigid following, orientation, laziness, side descriptors
+# ----------------------------------------------------------------------------------------------------------------------
+
+
+def _rotz(p, deg, center=(0.0, 0.0, 0.0)):
+    a = math.radians(deg)
+    x, y = p[0] - center[0], p[1] - center[1]
+    return (math.cos(a) * x - math.sin(a) * y + center[0], math.sin(a) * x + math.cos(a) * y + center[1], p[2])
+
+
+@pytest.mark.parametrize(
+    "axis_x, start_angle, new_angle",
+    [(0.0, 90.0, 200.0), (0.0, 90.0, 270.0), (50.0, 90.0, 120.0), (50.0, 60.0, 200.0)],
+)
+def test_sketch_on_revolve_end_turns_with_the_face(axis_x, start_angle, new_angle):
+    """Content on a revolve end face keeps its place on the face (rigid turn about the axis), also past 90 degrees
+    and with the axis away from the sketch origin."""
+    sk = Sketch(id="sk_rev", name="Revolve Sketch")
+    sk.add_rectangle(axis_x + 10.0, 0.0, 10.0, 10.0)
+    doc = PartDocument(name="Revolve")
+    doc.add_feature(SketchFeature("sk_rev", "Revolve Sketch", SketchPlane.XZ(), sk))
+    doc.add_feature(
+        RevolveFeature(
+            "rv",
+            "Part Turn",
+            "sk_rev",
+            axis_origin_2d=(axis_x, 0.0),
+            axis_dir_2d=(0.0, 1.0),
+            angle=Angle.from_degrees(start_angle),
+            operation=OperationType.NEW_BODY,
+        )
+    )
+    res = doc.rebuild()
+    end = next(i for i, r in res.face_refs.items() if r.role == "revolve_end")
+    ref = res.face_ref(end)
+    center = (axis_x, 0.0, 0.0)
+    world = _rotz((axis_x + 15.0, 0.0, 5.0), start_angle, center)  # middle of the end face
+    u, v = (float(t) for t in ref.fallback_plane.to_local(world))
+    sk2 = Sketch(id="sk_on_end", name="On End")
+    c = sk2.add_point(u, v, fixed=True)
+    sk2.add_circle(c, 2.0)
+    doc.add_feature(SketchFeature("sk_on_end", "On End", ref.fallback_plane, sk2, face_ref=ref))
+    doc.add_feature(ExtrudeFeature("ex_pin", "Pin", "sk_on_end", Length.from_mm(3.0)))
+    vol_before = doc.rebuild().metrics.volume_mm3
+
+    doc.get_feature("rv").angle = Angle.from_degrees(new_angle)
+    res = doc.rebuild()
+    assert res.success and status(res, "sk_on_end").warning == ""
+    plane = doc.get_feature("sk_on_end").plane
+    expected = _rotz(world, new_angle - start_angle, center)
+    assert _close(plane.to_3d_tuple(u, v), expected, 1e-6)
+    expected_normal = _rotz(ref.fallback_plane.normal, new_angle - start_angle)
+    assert _close(plane.normal, expected_normal, 1e-9)  # still out of the solid
+    # the pin still sticks out of the moved face: the volume grew by exactly the extra sweep of the revolve
+    extra_sweep = math.radians(new_angle - start_angle) * 15.0 * 100.0
+    assert res.metrics.volume_mm3 == pytest.approx(vol_before + extra_sweep, rel=1e-6)
+
+
+def test_side_face_sketch_turns_with_its_line():
+    """A sketch on the side face of a line that turns (its end point moves) turns with it about the line start."""
+    sk = Sketch(id="sk_plate", name="Plate Sketch")
+    p0 = sk.add_point(0.0, 0.0, fixed=True)
+    p1 = sk.add_point(40.0, 0.0, fixed=True)
+    p2 = sk.add_point(40.0, 30.0)
+    p3 = sk.add_point(0.0, 30.0, fixed=True)
+    for a, b in ((p0, p1), (p1, p2), (p2, p3), (p3, p0)):
+        sk.add_line(a, b)
+    right = [e for e in sk.entities.values() if e.start_id == p1.id][0]
+    sk.add_constraint(HorizontalDistanceConstraint("c_x2", p0.id, p2.id, Length.from_mm(40.0), name="X2"))
+    sk.add_constraint(VerticalDistanceConstraint("c_y2", p0.id, p2.id, Length.from_mm(30.0), name="Y2"))
+    doc = PartDocument(name="Quad")
+    doc.add_feature(SketchFeature("sk_plate", "Plate Sketch", SketchPlane.XY(), sk))
+    doc.add_feature(
+        ExtrudeFeature("ex_plate", "Plate", "sk_plate", Length.from_mm(5.0), operation=OperationType.NEW_BODY)
+    )
+    res = doc.rebuild()
+    face = find_face(res.shape, (1, 0, 0))
+    ref = res.face_ref(face)
+    assert (ref.role, ref.entity_id) == ("side", right.id)
+    world = (40.0, 15.0, 2.5)  # 15 mm along the right line from its start (40, 0)
+    u, v = (float(t) for t in ref.fallback_plane.to_local(world))
+    sk2 = Sketch(id="sk_side", name="Side")
+    c = sk2.add_point(u, v, fixed=True)
+    sk2.add_circle(c, 1.0)
+    doc.add_feature(SketchFeature("sk_side", "Side", ref.fallback_plane, sk2, face_ref=ref))
+
+    assert doc.update_sketch_dimension("sk_plate", "X2", 50.0)  # the right line now runs (40, 0) -> (50, 30)
+    res = doc.rebuild()
+    assert res.success and status(res, "sk_side").warning == ""
+    plane = doc.get_feature("sk_side").plane
+    d = (10.0 / math.hypot(10.0, 30.0), 30.0 / math.hypot(10.0, 30.0))
+    assert _close(plane.to_3d_tuple(u, v), (40.0 + 15.0 * d[0], 15.0 * d[1], 2.5), 1e-6)
+    assert _close(plane.normal, (d[1], -d[0], 0.0), 1e-9)  # outward of the plate
+
+
+def test_flipped_plate_keeps_the_boss_outside():
+    """Plate Normal -> Reverse: the sketch on its end cap moves to the new end cap (Z=-5) and faces out of it."""
+    doc, _ = plate_doc()
+    res = doc.rebuild()
+    ref = res.face_ref(find_face(res.shape, (0, 0, 1)))
+    add_boss(doc, ref, (20.0, 15.0, 5.0))
+    vol = doc.rebuild().metrics.volume_mm3
+    assert vol == pytest.approx(40 * 30 * 5 + math.pi * 25 * 4, rel=1e-3)
+
+    doc.get_feature("ex_plate").direction = ExtrudeDirection.REVERSE
+    res = doc.rebuild()
+    plane = doc.get_feature("sk_boss").plane
+    assert _close(plane.normal, (0.0, 0.0, -1.0), 1e-12) and plane.origin_mm[2] == pytest.approx(-5.0)
+    assert res.metrics.volume_mm3 == pytest.approx(vol, rel=1e-9)  # the boss was not swallowed
+    assert res.metrics.bbox_min_mm[2] == pytest.approx(-9.0, abs=1e-3)
+    # the half turn is about the profile centroid: a boss at the plate's centre stays there
+    centre = next(iter(doc.get_feature("sk_boss").sketch.points.values()))
+    cx, cy = centre.x, centre.y
+    assert _close(plane.to_3d_tuple(cx, cy), (20.0, 15.0, -5.0), 1e-9)
+
+
+def test_pocket_floor_sketch_faces_out_of_the_pocket():
+    doc, _ = plate_doc()
+    res = doc.rebuild()
+    top_ref = res.face_ref(find_face(res.shape, (0, 0, 1)))
+    sk = Sketch(id="sk_pocket", name="Pocket Sketch")
+    sk.add_rectangle(5.0, 5.0, 20.0, 20.0)
+    doc.add_feature(SketchFeature("sk_pocket", "Pocket Sketch", top_ref.fallback_plane, sk, face_ref=top_ref))
+    doc.add_feature(
+        ExtrudeFeature(
+            "ex_pocket", "Pocket", "sk_pocket", Length.from_mm(2.0),
+            operation=OperationType.CUT, direction=ExtrudeDirection.REVERSE,
+        )
+    )
+    res = doc.rebuild()
+    floor_ref = res.face_ref(find_face(res.shape, (0, 0, 1), lambda c: abs(c[2] - 3.0) < 1e-6))
+    assert floor_ref.feature_id == "ex_pocket"
+    sk2 = Sketch(id="sk_floor", name="Floor")
+    c = sk2.add_point(15.0, 15.0, fixed=True)
+    sk2.add_circle(c, 2.0)
+    doc.add_feature(SketchFeature("sk_floor", "Floor", floor_ref.fallback_plane, sk2, face_ref=floor_ref))
+    doc.add_feature(ExtrudeFeature("ex_stud", "Stud", "sk_floor", Length.from_mm(1.0)))
+    doc.get_feature("ex_pocket").distance = Length.from_mm(3.0)
+    res = doc.rebuild()
+    plane = doc.get_feature("sk_floor").plane
+    assert _close(plane.normal, (0.0, 0.0, 1.0), 1e-12) and plane.origin_mm[2] == pytest.approx(2.0)
+    expected = 40 * 30 * 5 - 20 * 20 * 3 + math.pi * 4 * 1
+    assert res.metrics.volume_mm3 == pytest.approx(expected, rel=1e-6)
+
+
+def test_face_refs_are_computed_lazily():
+    doc, _ = plate_doc()
+    res = doc.rebuild()
+    assert res._face_refs is None  # nothing computed yet
+    top = find_face(res.shape, (0, 0, 1))
+    assert res.face_ref(top).role == "end_cap"
+    assert res._face_refs is not None and len(res.face_refs) == 6
+
+
+def test_side_descriptors_only_for_profile_boundary_lines_with_outward_normals():
+    from cad_core.modeling import ExtrudeExtent, extrude_face_matchers
+    from cad_core.sketch.wire_builder import sketch_to_faces
+
+    # clockwise rectangle (traversed (0,0) -> (0,30) -> (40,30) -> (40,0)) plus a stray line outside it
+    sk = Sketch(id="sk", name="CW")
+    pts = [sk.add_point(x, y, fixed=True) for x, y in ((0, 0), (0, 30), (40, 30), (40, 0))]
+    lines = [sk.add_line(pts[i], pts[(i + 1) % 4]) for i in range(4)]
+    profile = sketch_to_faces(sk, SketchPlane.XY())
+    s0, s1 = sk.add_point(60, 0, fixed=True), sk.add_point(60, 30, fixed=True)
+    stray = sk.add_line(s0, s1)
+    ms = extrude_face_matchers(
+        "ex", sk, SketchPlane.XY(), profile, distance_mm=5.0, direction="normal", extent="blind"
+    )
+    sides = {m.descriptor.entity_id: m.descriptor.plane.normal for m in ms if m.descriptor.role == "side"}
+    assert stray.id not in sides and len(sides) == 4
+    assert _close(sides[lines[0].id], (-1.0, 0.0, 0.0), 1e-12)  # x = 0 line: outward is -X
+    assert _close(sides[lines[3].id], (0.0, -1.0, 0.0), 1e-12)  # y = 0 line: outward is -Y
+
+    up = extrude_face_matchers(
+        "ex", sk, SketchPlane.XY(), profile, distance_mm=1.0, direction="normal",
+        extent=ExtrudeExtent.UP_TO_FACE, up_to_plane=SketchPlane.XY(8.0),
+    )
+    assert {m.axial_range for m in up if m.kind == "side"} == {(0.0, 8.0)}
+    tilted = SketchPlane((0.0, 0.0, 8.0), (0.0, 0.6, 0.8), (1.0, 0.0, 0.0))
+    up = extrude_face_matchers(
+        "ex", sk, SketchPlane.XY(), profile, distance_mm=1.0, direction="normal",
+        extent=ExtrudeExtent.UP_TO_FACE, up_to_plane=tilted,
+    )
+    assert {m.axial_range for m in up if m.kind == "side"} == {None}

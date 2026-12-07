@@ -283,3 +283,68 @@ def test_feature_build_status_warning_defaults_to_empty():
     assert st.warning == ""
     res = plate_doc().rebuild()
     assert all(s.warning == "" for s in res.feature_statuses)
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Review fixes
+# ----------------------------------------------------------------------------------------------------------------------
+
+
+def test_cut_removing_the_whole_body_is_a_clear_failure():
+    doc = plate_doc()
+    sk = Sketch(id="sk_all", name="Everything")
+    sk.add_rectangle(-5.0, -5.0, 50.0, 40.0)
+    doc.add_feature(SketchFeature("sk_all", "Everything", SketchPlane.XY(-1.0), sk))
+    doc.add_feature(ExtrudeFeature("cut_all", "Cut All", "sk_all", Length.from_mm(10.0), operation=OperationType.CUT))
+    res = doc.rebuild()  # must not raise
+    st = status(res, "cut_all")
+    assert not st.success and "removes the whole body" in st.message
+    # the cut failed, so the part is the plate as before it
+    assert res.shape is not None and res.metrics.volume_mm3 == pytest.approx(40 * 30 * 5, rel=1e-6)
+
+
+def test_empty_final_shape_gives_no_shape_and_no_metrics(monkeypatch):
+    from OCP.TopoDS import TopoDS_Compound
+    from OCP.BRep import BRep_Builder
+
+    empty = TopoDS_Compound()
+    BRep_Builder().MakeCompound(empty)
+    monkeypatch.setattr(document_module, "extrude_profile", lambda *a, **k: empty)
+    res = plate_doc().rebuild()  # must not raise ("Bnd_Box is void")
+    assert res.shape is None and res.metrics is None and res.face_refs == {}
+    assert not res.success
+
+
+def test_parameter_value_error_passes_through_as_a_user_message():
+    doc = plate_doc()
+    doc.get_feature("ex_plate").distance = Length.from_mm(-1.0)
+    st = status(doc.rebuild(), "ex_plate")
+    assert not st.success and "must be positive" in st.message
+    assert not st.message.startswith("OpenCascade")
+
+
+def test_unexpected_error_while_following_a_face_is_reported_plainly(monkeypatch):
+    from cad_core.modeling import FaceMatcher
+
+    doc = plate_doc()
+    ref = top_face_ref(doc)
+    sk = Sketch(id="sk_on_top", name="On Top")
+    c = sk.add_point(20.0, 15.0, fixed=True)
+    sk.add_circle(c, 3.0)
+    doc.add_feature(SketchFeature("sk_on_top", "On Top", ref.fallback_plane, sk, face_ref=ref))
+
+    def broken(self, fallback):
+        raise RuntimeError("gp_Dir() - input vector has zero norm")
+
+    monkeypatch.setattr(FaceMatcher, "resolve", broken)
+    st = status(doc.rebuild(), "sk_on_top")
+    assert not st.success
+    assert st.message == "Could not follow its face (gp_Dir() - input vector has zero norm)"
+
+
+def test_up_to_face_status_has_no_distance(captured_up_to):
+    doc = plate_doc()
+    ref = top_face_ref(doc)
+    add_post(doc, extent=ExtrudeExtent.UP_TO_FACE, up_to_face=ref)
+    st = status(doc.rebuild(), "ex_post")
+    assert st.success and st.message == "Extruded up to face (add)"

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
@@ -32,6 +32,7 @@ from cad_core.modeling.operations import (
     boolean_common,
     boolean_cut,
     boolean_fuse,
+    get_indexed_faces,
     select_edges,
 )
 from cad_core.modeling.errors import FeatureError
@@ -40,9 +41,8 @@ from cad_core.modeling.references import (
     FaceMatcher,
     FaceRef,
     extrude_face_matchers,
-    find_descriptor,
+    find_matcher,
     identify_faces,
-    resolve_plane,
     revolve_face_matchers,
 )
 from cad_core.modeling.solid_ops import extrude_profile, revolve_profile
@@ -60,6 +60,11 @@ _FEATURE_KINDS: dict[type, str] = {
     ChamferFeature: "chamfer",
     BooleanFeature: "boolean",
 }
+
+
+def _is_empty(shape: TopoDS_Shape | None) -> bool:
+    """True for a null shape or one without any face (e.g. a cut that removed everything)."""
+    return shape is None or shape.IsNull() or not get_indexed_faces(shape)
 
 
 def _feature_kind(feat: Any) -> str:
@@ -97,8 +102,31 @@ class BuildResult:
     feature_statuses: list[FeatureBuildStatus]
     total_elapsed_ms: float
     # Phase 3B: face index in ``shape`` -> the linked reference of the face (only faces whose producing feature
-    # could be identified; see cad_core/modeling/references.py)
-    face_refs: dict[int, FaceRef] = field(default_factory=dict)
+    # could be identified; see cad_core/modeling/references.py). Exposed as the ``face_refs`` property below: when
+    # ``face_refs`` is not given, it is computed on first use from ``face_ref_source`` (rebuilds stay fast when no
+    # one asks).
+    face_refs: InitVar[dict[int, FaceRef] | None] = None
+    face_ref_source: Callable[[], dict[int, FaceRef]] | None = field(default=None, repr=False, compare=False)
+    _face_refs: dict[int, FaceRef] | None = field(default=None, init=False, repr=False, compare=False)
+
+    def __post_init__(self, face_refs: dict[int, FaceRef] | None) -> None:
+        self._face_refs = dict(face_refs) if face_refs is not None else None
+        if self._face_refs is None and self.face_ref_source is None:
+            self._face_refs = {}
+
+    def _get_face_refs(self) -> dict[int, FaceRef]:
+        if self._face_refs is None:
+            source, self.face_ref_source = self.face_ref_source, None
+            try:
+                self._face_refs = source() if source is not None else {}
+            except Exception:  # provenance must never break a caller
+                _log.warning("Face provenance failed", exc_info=True)
+                self._face_refs = {}
+        return self._face_refs
+
+    def _set_face_refs(self, value: dict[int, FaceRef]) -> None:
+        self._face_refs = dict(value)
+        self.face_ref_source = None
 
     def face_ref(self, face_index: int) -> FaceRef | None:
         """The linked reference of face ``face_index`` of ``shape``, or None when it is not identified."""
@@ -107,6 +135,12 @@ class BuildResult:
     @property
     def success(self) -> bool:
         return self.shape is not None and all(s.success or s.skipped for s in self.feature_statuses)
+
+
+# ``face_refs`` is an init-only argument of the dataclass and a lazy property of the instances.
+BuildResult.face_refs = property(  # type: ignore[assignment,method-assign]
+    BuildResult._get_face_refs, BuildResult._set_face_refs, doc="Face index -> linked FaceRef (computed on first use)."
+)
 
 
 @dataclass
@@ -184,7 +218,11 @@ class PartDocument:
             try:
                 if isinstance(feat, SketchFeature):
                     if feat.face_ref is not None:
-                        feat.plane, warning = self._resolve_face_ref(feat.face_ref, idx, index_of, built_ok, descriptors)
+                        # unresolvable: keep the last resolved plane (``feat.plane``; the pick-time plane in a file
+                        # that never resolved)
+                        feat.plane, warning = self._follow_face_ref(
+                            feat.face_ref, idx, index_of, built_ok, descriptors, feat.plane, "the last known plane"
+                        )
                     solve_res = feat.sketch.solve()
                     if not solve_res.is_valid:
                         raise FeatureError(solve_res.message)
@@ -198,8 +236,14 @@ class PartDocument:
                     if feat.extent == ExtrudeExtent.UP_TO_FACE:
                         if feat.up_to_face is None:
                             raise FeatureError("Up to Face: pick the face to extrude to")
-                        up_to_plane, warning = self._resolve_face_ref(
-                            feat.up_to_face, idx, index_of, built_ok, descriptors
+                        up_to_plane, warning = self._follow_face_ref(
+                            feat.up_to_face,
+                            idx,
+                            index_of,
+                            built_ok,
+                            descriptors,
+                            feat.up_to_face.fallback_plane,
+                            "the plane it was picked on",
                         )
                     tool_shape = extrude_profile(
                         faces,
@@ -226,6 +270,7 @@ class PartDocument:
                             extent=feat.extent,
                             draft_deg=feat.draft.degrees,
                             up_to_plane=up_to_plane,
+                            cut=feat.operation == OperationType.CUT,
                         ),
                     )
                     if feat.extent == ExtrudeExtent.THROUGH_ALL:
@@ -262,6 +307,7 @@ class PartDocument:
                             axis_dir_2d,
                             feat.angle.degrees,
                             feat.direction,
+                            cut=feat.operation == OperationType.CUT,
                         ),
                     )
                     msg = f"Revolved {feat.angle.degrees:.2f} deg ({feat.operation.value})"
@@ -302,11 +348,16 @@ class PartDocument:
                     if tool is None:
                         raise FeatureError(f"Tool body '{feat.tool_body}' not found")
                     if feat.op == BooleanOp.UNION:
-                        bodies[feat.target_body] = boolean_fuse(target, tool)
+                        combined = boolean_fuse(target, tool)
                     elif feat.op == BooleanOp.DIFFERENCE:
-                        bodies[feat.target_body] = boolean_cut(target, tool)
-                    elif feat.op == BooleanOp.INTERSECTION:
-                        bodies[feat.target_body] = boolean_common(target, tool)
+                        combined = boolean_cut(target, tool)
+                    else:
+                        combined = boolean_common(target, tool)
+                    if _is_empty(combined):
+                        raise FeatureError(
+                            f"Boolean {feat.op.value} leaves nothing of body '{feat.target_body}'"
+                        )
+                    bodies[feat.target_body] = combined
                     if not feat.keep_tool and feat.tool_body != feat.target_body:
                         bodies.pop(feat.tool_body, None)
                     active_body_name = feat.target_body
@@ -327,7 +378,11 @@ class PartDocument:
                     )
                 )
             except Exception as exc:
-                if isinstance(exc, FeatureError):
+                if isinstance(exc, ValueError):
+                    # FeatureError and plain parameter validation ("Extrude distance must be positive, ..."): the
+                    # message is meant for the user as is
+                    if not isinstance(exc, FeatureError):
+                        _log.debug("Rebuild: %s '%s' (%s): %s", _feature_kind(feat), feat.name, feat.id, exc)
                     message = str(exc)
                 else:
                     _log.warning("Rebuild: %s '%s' (%s) failed", _feature_kind(feat), feat.name, feat.id, exc_info=True)
@@ -350,24 +405,36 @@ class PartDocument:
             # Fuse remaining bodies if multiple exist
             all_b = list(bodies.values())
             final_shape = all_b[0]
-            for b in all_b[1:]:
-                final_shape = boolean_fuse(final_shape, b)
+            try:
+                for b in all_b[1:]:
+                    final_shape = boolean_fuse(final_shape, b)
+            except Exception:  # never raise from a rebuild: show the first body
+                _log.warning("Rebuild: could not fuse the bodies for display", exc_info=True)
+                final_shape = all_b[0]
+        if final_shape is not None and _is_empty(final_shape):
+            final_shape = None  # an empty part: no shape, no metrics
 
-        metrics = analyze_shape(final_shape) if final_shape is not None else None
-        face_refs: dict[int, FaceRef] = {}
+        metrics: ShapeMetrics | None = None
+        if final_shape is not None:
+            try:
+                metrics = analyze_shape(final_shape)
+            except Exception:  # never raise from a rebuild
+                _log.warning("Rebuild: could not measure the result", exc_info=True)
+        source = None
         if final_shape is not None and descriptors:
             matchers = [m for fid in (f.id for f in self.features) for m in descriptors.get(fid, [])]
-            try:
-                face_refs = identify_faces(final_shape, matchers)
-            except Exception:  # provenance must never break a rebuild
-                _log.warning("Rebuild: face provenance failed", exc_info=True)
+            shape_for_refs = final_shape
+
+            def source() -> dict[int, FaceRef]:
+                return identify_faces(shape_for_refs, matchers)
+
         result = BuildResult(
             shape=final_shape,
             bodies=bodies,
             metrics=metrics,
             feature_statuses=statuses,
             total_elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-            face_refs=face_refs,
+            face_ref_source=source,
         )
         self.last_build = result
         return result
@@ -421,6 +488,28 @@ class PartDocument:
             _log.warning("Rebuild: no face descriptors for '%s' (%s)", feat.name, feat.id, exc_info=True)
             return []
 
+    def _follow_face_ref(
+        self,
+        ref: FaceRef,
+        idx: int,
+        index_of: dict[str, int],
+        built_ok: set[str],
+        descriptors: dict[str, list[FaceMatcher]],
+        unresolved_plane: SketchPlane,
+        unresolved_name: str,
+    ) -> tuple[SketchPlane, str]:
+        """``_resolve_face_ref`` with unexpected failures turned into a plain ``FeatureError`` (and logged)."""
+        try:
+            return self._resolve_face_ref(
+                ref, idx, index_of, built_ok, descriptors, unresolved_plane, unresolved_name
+            )
+        except FeatureError:
+            raise
+        except Exception as exc:
+            _log.warning("Rebuild: following face reference %r failed", ref, exc_info=True)
+            detail = str(exc).strip().strip("'\"") or type(exc).__name__
+            raise FeatureError(f"Could not follow its face ({detail[:120]})") from exc
+
     def _resolve_face_ref(
         self,
         ref: FaceRef,
@@ -428,12 +517,15 @@ class PartDocument:
         index_of: dict[str, int],
         built_ok: set[str],
         descriptors: dict[str, list[FaceMatcher]],
+        unresolved_plane: SketchPlane | None = None,
+        unresolved_name: str = "the last known plane",
     ) -> tuple[SketchPlane, str]:
         """(plane, warning) for a face reference used by feature number ``idx`` of the tree.
 
-        Linked: the producer's current descriptor plane (``resolve_plane``); the producer must come earlier in the
-        tree and have built. Otherwise, and for ``FaceRef.fixed``, the reference's ``fallback_plane`` (a warning
-        for a linked reference that cannot be followed).
+        Linked: the face where the producer's current parameters put it (``FaceMatcher.resolve``: the pick-time
+        ``fallback_plane`` moved rigidly with the face); the producer must come earlier in the tree and have built.
+        A linked reference that cannot be followed gives ``unresolved_plane`` (default ``fallback_plane``) and a
+        warning naming it ``unresolved_name``. ``FaceRef.fixed``: always ``fallback_plane``, no warning.
         """
         if not ref.is_linked:
             return ref.fallback_plane, ""
@@ -447,11 +539,12 @@ class PartDocument:
         elif producer.id not in built_ok:
             reason = f"{producer.name} failed"
         else:
-            desc = find_descriptor(descriptors.get(producer.id, []), ref.role, ref.entity_id)
-            if desc is not None:
-                return resolve_plane(ref.fallback_plane, desc.plane), ""
+            matcher = find_matcher(descriptors.get(producer.id, []), ref.role, ref.entity_id)
+            if matcher is not None:
+                return matcher.resolve(ref.fallback_plane), ""
             reason = f"{producer.name} no longer has that face"
-        return ref.fallback_plane, f"Not following its face: {reason} - using the last known plane"
+        plane = unresolved_plane if unresolved_plane is not None else ref.fallback_plane
+        return plane, f"Not following its face: {reason} - using {unresolved_name}"
 
     @staticmethod
     def _apply_body_op(
@@ -468,7 +561,10 @@ class PartDocument:
         elif operation == OperationType.ADD:
             bodies[body_name] = boolean_fuse(existing, tool_shape)
         elif operation == OperationType.CUT:
-            bodies[body_name] = boolean_cut(existing, tool_shape)
+            result = boolean_cut(existing, tool_shape)
+            if _is_empty(result):
+                raise FeatureError(f"The cut removes the whole body '{body_name}' - nothing would be left")
+            bodies[body_name] = result
         return body_name
 
     def to_dict(self) -> dict[str, Any]:
