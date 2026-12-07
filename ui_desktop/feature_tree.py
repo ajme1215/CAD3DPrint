@@ -23,12 +23,13 @@ class FeatureTreeWidget(QWidget):
 
     PLANE_ROLE = Qt.ItemDataRole.UserRole + 1
     BODY_ROLE = Qt.ItemDataRole.UserRole + 2
+    KIND_ROLE = Qt.ItemDataRole.UserRole + 3  # "sketch" | "extrude" | "revolve" | ... (top-level feature items)
 
     feature_selected = Signal(str)  # feature_id
     feature_suppressed_toggled = Signal(str, bool)  # feature_id, suppressed
     feature_deleted = Signal(str)  # feature_id
     rebuild_requested = Signal()
-    feature_edit_requested = Signal(str)  # feature_id (double-click; the window opens sketches for editing)
+    feature_edit_requested = Signal(str)  # feature_id (double-click / Edit Feature: sketches and solid features)
     plane_sketch_requested = Signal(str)  # "XY" | "XZ" | "YZ" (double-click on an origin plane)
     body_visibility_toggled = Signal(str, bool)  # body name, visible
     sketch_visibility_toggled = Signal(str, bool)  # sketch feature id, visible
@@ -99,18 +100,22 @@ class FeatureTreeWidget(QWidget):
         for feat in doc.features:
             prefix = self._feature_prefix(feat)
             st = status_map.get(feat.id)
+            warning = str(getattr(st, "warning", "") or "") if st is not None else ""
             if feat.suppressed:
                 badge = "Suppressed"
             elif st is None:
                 badge = "Pending"
             elif st.success:
-                badge = "OK"
+                badge = "Warning" if warning else "OK"
             else:
                 badge = "Error"
 
             hidden_sk = isinstance(feat, SketchFeature) and feat.id in hidden_sketches
             item = QTreeWidgetItem(root, [f"{prefix} {feat.name}" + (" (hidden)" if hidden_sk else ""), badge])
             item.setData(0, Qt.ItemDataRole.UserRole, feat.id)
+            item.setData(0, self.KIND_ROLE, self.feature_kind(feat))
+            if isinstance(feat, (ExtrudeFeature, RevolveFeature)):
+                item.setToolTip(0, "Double-click to edit this feature")
 
             if feat.suppressed:
                 item.setForeground(0, QColor("#888888"))
@@ -120,7 +125,10 @@ class FeatureTreeWidget(QWidget):
             elif badge == "Error":
                 item.setForeground(1, QColor("#EF5350"))
                 if st:
-                    item.setToolTip(1, st.message)
+                    item.setToolTip(1, st.message + (f"\n{warning}" if warning else ""))
+            elif badge == "Warning":
+                item.setForeground(1, QColor("#FFB74D"))
+                item.setToolTip(1, warning)
 
             if isinstance(feat, SketchFeature):
                 for dim in feat.sketch.get_named_dimensions():
@@ -222,6 +230,11 @@ class FeatureTreeWidget(QWidget):
         is_suppressed = item.text(1) == "Suppressed"
 
         menu = QMenu(self)
+        if item.data(0, self.KIND_ROLE) in ("extrude", "revolve"):
+            act_edit = QAction("Edit Feature...", menu)
+            act_edit.triggered.connect(lambda: self.feature_edit_requested.emit(feature_id))
+            menu.addAction(act_edit)
+            menu.addSeparator()
         if item.text(0).startswith("[Sketch]"):
             hidden = feature_id in self._hidden_sketches
             act_vis = QAction("Show Sketch" if hidden else "Hide Sketch", menu)
@@ -241,6 +254,18 @@ class FeatureTreeWidget(QWidget):
         act_rebuild.triggered.connect(self.rebuild_requested.emit)
         menu.addAction(act_rebuild)
         return menu
+
+    @staticmethod
+    def feature_kind(feat: Feature) -> str:
+        """"sketch" / "extrude" / "revolve" / "fillet" / "chamfer" / "boolean"."""
+        return {
+            SketchFeature: "sketch",
+            ExtrudeFeature: "extrude",
+            RevolveFeature: "revolve",
+            FilletFeature: "fillet",
+            ChamferFeature: "chamfer",
+            BooleanFeature: "boolean",
+        }.get(type(feat), "feature")
 
     @staticmethod
     def _feature_prefix(feat: Feature) -> str:

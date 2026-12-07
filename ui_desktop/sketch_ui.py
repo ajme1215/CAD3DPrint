@@ -169,6 +169,21 @@ def command_icon(key: str, size: int = 24) -> QIcon:
         p.setPen(QPen(QColor("#EF5350"), 2.0 * s))
         p.drawEllipse(pt(12, 12), 8 * s, 8 * s)
         p.drawLine(pt(7, 17), pt(17, 7))
+    elif key == "extrude":  # Phase 3B: a profile pulled up into a box, with the depth arrow
+        p.drawPolygon([pt(3, 19), pt(13, 19), pt(17, 15), pt(7, 15)])
+        p.drawLine(pt(3, 19), pt(3, 11))
+        p.drawLine(pt(13, 19), pt(13, 11))
+        p.drawPolygon([pt(3, 11), pt(13, 11), pt(17, 7), pt(7, 7)])
+        p.setPen(QPen(_ACCENT, 1.7 * s))
+        p.drawLine(pt(20, 18), pt(20, 4))
+        p.drawPolyline([pt(17.5, 7), pt(20, 4), pt(22.5, 7)])
+    elif key == "revolve":
+        p.setPen(QPen(_ACCENT, 1.3 * s, Qt.PenStyle.DashLine))
+        p.drawLine(pt(12, 2), pt(12, 22))
+        p.setPen(pen)
+        p.drawRect(QRectF(pt(14, 7), pt(19, 17)))
+        p.drawArc(QRectF(pt(4, 14), pt(20, 22)), 180 * 16, 180 * 16)
+        p.drawPolyline([pt(4, 16), pt(4, 19), pt(7, 18)])
     else:
         p.drawRect(QRectF(pt(5, 5), pt(19, 19)))
     p.end()

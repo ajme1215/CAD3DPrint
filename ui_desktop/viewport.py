@@ -12,12 +12,13 @@ vtkmodules.qt.PyQtImpl = "PySide6"
 
 import vtkmodules.vtkInteractionStyle  # noqa: F401,E402
 import vtkmodules.vtkRenderingOpenGL2  # noqa: F401,E402
-from PySide6.QtCore import Signal  # noqa: E402
+from PySide6.QtCore import QEvent, Signal  # noqa: E402
 from PySide6.QtWidgets import QVBoxLayout, QWidget  # noqa: E402
 from vtkmodules.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor  # noqa: E402
 from vtkmodules.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray  # noqa: E402
 from vtkmodules.vtkCommonCore import vtkPoints  # noqa: E402
 from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData  # noqa: E402
+from vtkmodules.vtkFiltersSources import vtkConeSource, vtkLineSource  # noqa: E402
 from vtkmodules.vtkInteractionStyle import vtkInteractorStyleTrackballCamera  # noqa: E402
 from vtkmodules.vtkRenderingAnnotation import vtkAxesActor  # noqa: E402
 from vtkmodules.vtkRenderingCore import (  # noqa: E402
@@ -28,6 +29,7 @@ from vtkmodules.vtkRenderingCore import (  # noqa: E402
 )
 from vtkmodules.vtkInteractionWidgets import vtkOrientationMarkerWidget  # noqa: E402
 
+from cad_core.modeling.feature_edit import arrow_hit
 from cad_core.modeling.planes import SketchPlane
 from cad_core.sketch.picking import CameraState
 from cad_core.tessellation import DisplayMesh
@@ -63,6 +65,66 @@ def fill_polyline_polydata(
     poly.Modified()
 
 
+def fill_mesh_polydata(face_poly: vtkPolyData, edge_poly: vtkPolyData, mesh: DisplayMesh) -> None:
+    """Upload a DisplayMesh's triangles (with a ``FaceId`` cell array) and B-Rep edges (``EdgeId``) to polydata."""
+    # Upload faces
+    if len(mesh.vertices) > 0 and len(mesh.triangles) > 0:
+        v_vtk = vtkPoints()
+        v_vtk.SetData(numpy_to_vtk(np.ascontiguousarray(mesh.vertices, dtype=np.float64), deep=True))
+        face_poly.SetPoints(v_vtk)
+
+        n_tri = len(mesh.triangles)
+        cells = np.empty((n_tri, 4), dtype=np.int64)
+        cells[:, 0] = 3
+        cells[:, 1:] = mesh.triangles
+        vtk_cells = vtkCellArray()
+        vtk_cells.ImportLegacyFormat(numpy_to_vtkIdTypeArray(np.ascontiguousarray(cells.ravel()), deep=True))
+        face_poly.SetPolys(vtk_cells)
+
+        fids_arr = numpy_to_vtk(np.ascontiguousarray(mesh.face_ids, dtype=np.int32), deep=True)
+        fids_arr.SetName("FaceId")
+        face_poly.GetCellData().AddArray(fids_arr)
+    else:
+        face_poly.SetPoints(vtkPoints())
+        face_poly.SetPolys(vtkCellArray())
+
+    face_poly.Modified()
+
+    # Upload B-Rep edges
+    if len(mesh.edge_points) > 0 and len(mesh.edge_lines) > 0:
+        ep_vtk = vtkPoints()
+        ep_vtk.SetData(numpy_to_vtk(np.ascontiguousarray(mesh.edge_points, dtype=np.float64), deep=True))
+        edge_poly.SetPoints(ep_vtk)
+
+        n_lines = len(mesh.edge_lines)
+        lcells = np.empty((n_lines, 3), dtype=np.int64)
+        lcells[:, 0] = 2
+        lcells[:, 1:] = mesh.edge_lines
+        vtk_lcells = vtkCellArray()
+        vtk_lcells.ImportLegacyFormat(numpy_to_vtkIdTypeArray(np.ascontiguousarray(lcells.ravel()), deep=True))
+        edge_poly.SetLines(vtk_lcells)
+
+        eids_arr = numpy_to_vtk(np.ascontiguousarray(mesh.edge_ids, dtype=np.int32), deep=True)
+        eids_arr.SetName("EdgeId")
+        edge_poly.GetCellData().AddArray(eids_arr)
+    else:
+        edge_poly.SetPoints(vtkPoints())
+        edge_poly.SetLines(vtkCellArray())
+
+    edge_poly.Modified()
+
+
+#: Preview tint of the candidate model while a solid feature is edited, by operation
+PREVIEW_TINTS: dict[str, tuple[float, float, float]] = {
+    "add": (0.45, 0.80, 0.58),
+    "cut": (0.93, 0.56, 0.42),
+    "new_body": (0.72, 0.62, 0.95),
+}
+ARROW_COLOR = (1.0, 0.74, 0.15)
+ARROW_HOVER_COLOR = (1.0, 0.95, 0.45)
+ARROW_PICK_PX = 12.0
+
+
 @dataclass(frozen=True, slots=True)
 class SelectionInfo:
     """Emitted when the user picks an analytical B-Rep face or edge in the 3D viewport."""
@@ -81,6 +143,10 @@ class _CadInteractorStyle(vtkInteractorStyleTrackballCamera):
     (moved more than ``DRAG_THRESHOLD_PX``) is forwarded as press / drag / release instead of a click, and a
     double-click as ``sketch_double_clicked``. VTK's single-key bindings (wireframe, stereo, exit, ...) are
     off while sketching so typed HUD values and tool shortcuts never reach them.
+
+    While a solid feature is edited (Phase 3B) the depth arrow can be grabbed: a left press on the arrow
+    (``CadViewportWidget.arrow_hit_display``) is forwarded as ``arrow_pressed`` / ``arrow_dragged`` /
+    ``arrow_released`` (display coordinates) instead of orbiting; a left drag anywhere else still orbits.
     """
 
     DRAG_THRESHOLD_PX = 4.0
@@ -92,7 +158,10 @@ class _CadInteractorStyle(vtkInteractorStyleTrackballCamera):
         self._left_down = False
         self._dragging = False
         self._right_press: tuple[int, int] | None = None
+        self._arrow_drag = False
+        self._arrow_last: tuple[float, float] = (0.0, 0.0)
         self.AddObserver("CharEvent", self._on_char)
+        self.AddObserver("LeaveEvent", self._on_leave)
         self.AddObserver("MouseWheelForwardEvent", self._on_wheel_forward)
         self.AddObserver("MouseWheelBackwardEvent", self._on_wheel_backward)
         self.AddObserver("LeftButtonPressEvent", self._on_left_down)
@@ -107,7 +176,25 @@ class _CadInteractorStyle(vtkInteractorStyleTrackballCamera):
         if not self._vp.sketch_input_enabled:
             self.OnChar()
 
+    def end_arrow_drag(self) -> None:
+        """Finish an arrow drag whose release never arrived (left the view, lost focus): release where it was."""
+        if self._arrow_drag:
+            self._arrow_drag = False
+            self._vp.arrow_released.emit(*self._arrow_last)
+
+    def _on_leave(self, obj: object, event: str) -> None:
+        self.end_arrow_drag()
+        self.OnLeave()
+
     def _on_mouse_move(self, obj: object, event: str) -> None:
+        if self._arrow_drag:
+            x, y = self.GetInteractor().GetEventPosition()
+            self._arrow_last = (float(x), float(y))
+            self._vp.arrow_dragged.emit(float(x), float(y))
+            return
+        if self._vp.arrow_visible and not self._left_down:
+            x, y = self.GetInteractor().GetEventPosition()
+            self._vp.set_arrow_hover(self._vp.arrow_hit_display(float(x), float(y)))
         if self._vp.sketch_input_enabled:
             inter = self.GetInteractor()
             x, y = inter.GetEventPosition()
@@ -122,6 +209,7 @@ class _CadInteractorStyle(vtkInteractorStyleTrackballCamera):
         self.OnMouseMove()
 
     def _on_left_down(self, obj: object, event: str) -> None:
+        self.end_arrow_drag()  # a drag whose release was lost ends before anything new starts
         inter = self.GetInteractor()
         self._press_pos = inter.GetEventPosition()
         self._dragging = False
@@ -134,12 +222,23 @@ class _CadInteractorStyle(vtkInteractorStyleTrackballCamera):
             self._left_down = True
             self._vp.sketch_pressed.emit(float(x), float(y), bool(inter.GetShiftKey()), bool(inter.GetControlKey()))
             return
+        x, y = self._press_pos
+        if self._vp.arrow_hit_display(float(x), float(y)):
+            # a drag that starts on the depth arrow drags the arrow (no orbit, no pick)
+            self._arrow_drag = True
+            self._arrow_last = (float(x), float(y))
+            self._vp.arrow_pressed.emit(float(x), float(y))
+            return
         self._left_down = True
         self.OnLeftButtonDown()
 
     def _on_left_up(self, obj: object, event: str) -> None:
         inter = self.GetInteractor()
         pos = inter.GetEventPosition()
+        if self._arrow_drag:
+            self._arrow_drag = False
+            self._vp.arrow_released.emit(float(pos[0]), float(pos[1]))
+            return
         if self._vp.sketch_input_enabled:
             if self._left_down:
                 self._left_down = False
@@ -214,6 +313,9 @@ class CadViewportWidget(QWidget):
     sketch_released = Signal(float, float, bool, bool)  # left release ending a drag
     sketch_double_clicked = Signal(float, float)  # display x, y
     sketch_context_requested = Signal(float, float)  # right click without a drag in sketch mode: x, y
+    arrow_pressed = Signal(float, float)  # left press on the depth arrow (feature editing): display x, y
+    arrow_dragged = Signal(float, float)  # mouse move while the arrow is held
+    arrow_released = Signal(float, float)  # left release ending an arrow drag
 
     def __init__(self, parent: QWidget | None = None, *, init_vtk: bool = True) -> None:
         super().__init__(parent)
@@ -335,12 +437,69 @@ class CadViewportWidget(QWidget):
         self._ref_sketch_actor.PickableOff()
         self.renderer.AddActor(self._ref_sketch_actor)
 
+        # Phase 3B: preview of a solid feature being edited (the candidate's whole model, tinted by operation);
+        # the document's mesh stays loaded (and pickable) underneath and comes back when the preview ends.
+        self._pv_face_poly = vtkPolyData()
+        self._pv_face_mapper = vtkPolyDataMapper()
+        self._pv_face_mapper.SetInputData(self._pv_face_poly)
+        self._pv_face_mapper.ScalarVisibilityOff()
+        self._pv_face_actor = vtkActor()
+        self._pv_face_actor.SetMapper(self._pv_face_mapper)
+        pprop = self._pv_face_actor.GetProperty()
+        pprop.SetAmbient(0.2)
+        pprop.SetDiffuse(0.75)
+        pprop.SetSpecular(0.25)
+        pprop.SetSpecularPower(24.0)
+        self._pv_face_actor.PickableOff()
+        self._pv_edge_poly = vtkPolyData()
+        self._pv_edge_mapper = vtkPolyDataMapper()
+        self._pv_edge_mapper.SetInputData(self._pv_edge_poly)
+        self._pv_edge_mapper.ScalarVisibilityOff()
+        self._pv_edge_mapper.SetResolveCoincidentTopologyToPolygonOffset()
+        self._pv_edge_mapper.SetRelativeCoincidentTopologyLineOffsetParameters(-1, -1)
+        self._pv_edge_actor = vtkActor()
+        self._pv_edge_actor.SetMapper(self._pv_edge_mapper)
+        self._pv_edge_actor.GetProperty().SetColor(0.10, 0.12, 0.14)
+        self._pv_edge_actor.GetProperty().SetLineWidth(1.5)
+        self._pv_edge_actor.PickableOff()
+        self._pv_face_actor.VisibilityOff()
+        self._pv_edge_actor.VisibilityOff()
+        self.renderer.AddActor(self._pv_face_actor)
+        self.renderer.AddActor(self._pv_edge_actor)
+        self.preview_active = False
+        self.preview_operation = ""
+
+        # Depth arrow (extrude distance handle), drawn on the overlay layer so the solid never hides it
+        self._arrow_line = vtkLineSource()
+        self._arrow_cone = vtkConeSource()
+        self._arrow_cone.SetResolution(24)
+        self._arrow_line_actor = vtkActor()
+        lm = vtkPolyDataMapper()
+        lm.SetInputConnection(self._arrow_line.GetOutputPort())
+        self._arrow_line_actor.SetMapper(lm)
+        self._arrow_line_actor.GetProperty().SetLineWidth(4.0)
+        self._arrow_cone_actor = vtkActor()
+        cm = vtkPolyDataMapper()
+        cm.SetInputConnection(self._arrow_cone.GetOutputPort())
+        self._arrow_cone_actor.SetMapper(cm)
+        for act in (self._arrow_line_actor, self._arrow_cone_actor):
+            act.GetProperty().SetColor(*ARROW_COLOR)
+            act.GetProperty().SetAmbient(0.5)
+            act.PickableOff()
+            act.VisibilityOff()
+            self.overlay_renderer.AddActor(act)
+        self.arrow_visible = False
+        self.arrow_hovered = False
+        self.arrow_start: tuple[float, float, float] | None = None
+        self.arrow_end: tuple[float, float, float] | None = None
+
         self._rebuild_grid()
 
         self._picker = vtkCellPicker()
         self._picker.SetTolerance(0.008)
 
         self._style = _CadInteractorStyle(self)
+        self.vtk_widget.installEventFilter(self)  # focus-out ends a stuck arrow drag
         self._interactor = self.vtk_widget.GetRenderWindow().GetInteractor()
         self._interactor.SetInteractorStyle(self._style)
 
@@ -494,6 +653,11 @@ class CadViewportWidget(QWidget):
         edges_on = self._display_mode in ("shaded_edges", "wireframe")
         if (sketching and not self.show_bodies_while_sketching) or not self.model_visible:
             faces_on = edges_on = False
+        preview = self.preview_active and self.model_visible  # a hidden body stays hidden in the preview too
+        self._pv_face_actor.SetVisibility(1 if preview and self._display_mode != "wireframe" else 0)
+        self._pv_edge_actor.SetVisibility(1 if preview and self._display_mode != "shaded" else 0)
+        if self.preview_active:  # the candidate's model replaces the document's on screen
+            faces_on = edges_on = False
         self._face_actor.SetVisibility(1 if faces_on else 0)
         self._edge_actor.SetVisibility(1 if edges_on else 0)
         self._face_actor.GetProperty().SetOpacity(self.sketch_body_opacity if sketching else 1.0)
@@ -521,6 +685,91 @@ class CadViewportWidget(QWidget):
         """Show finished sketch curves (world (N, 3) polylines) as thin reference wires."""
         fill_polyline_polydata(self._ref_sketch_poly, polylines_world)
         self._render()
+
+    # ------------------------------------------------------------------
+    # Solid feature editing (Phase 3B): preview mesh and depth arrow
+    # ------------------------------------------------------------------
+
+    def set_preview_mesh(self, mesh: DisplayMesh | None, operation: str = "add") -> None:
+        """Show ``mesh`` (the candidate's whole model) instead of the document's, tinted by ``operation``
+        ("add" / "cut" / "new_body"); None ends the preview and shows the document's mesh again."""
+        if mesh is None:
+            self.clear_preview()
+            return
+        fill_mesh_polydata(self._pv_face_poly, self._pv_edge_poly, mesh)
+        self._pv_face_actor.GetProperty().SetColor(*PREVIEW_TINTS.get(operation, PREVIEW_TINTS["add"]))
+        self.preview_active = True
+        self.preview_operation = operation
+        self.clear_selection()
+        self._apply_body_display()
+        self._render()
+
+    def clear_preview(self) -> None:
+        """End the preview: the document's mesh is drawn again (it was never replaced)."""
+        self.preview_active = False
+        self.preview_operation = ""
+        for poly in (self._pv_face_poly, self._pv_edge_poly):
+            poly.SetPoints(vtkPoints())
+            poly.SetPolys(vtkCellArray())
+            poly.SetLines(vtkCellArray())
+            poly.Modified()
+        self._apply_body_display()
+        self._render()
+
+    def set_arrow(self, start: tuple[float, float, float], end: tuple[float, float, float], head_mm: float) -> None:
+        """Show the depth arrow from ``start`` to ``end`` (world mm) with a cone head ``head_mm`` long."""
+        a = np.asarray(start, dtype=np.float64)
+        b = np.asarray(end, dtype=np.float64)
+        vec = b - a
+        length = float(np.linalg.norm(vec))
+        if length <= 1e-9:
+            self.clear_arrow()
+            return
+        d = vec / length
+        head = min(max(float(head_mm), 0.2), 0.6 * length)
+        base = b - d * head
+        self._arrow_line.SetPoint1(*a)
+        self._arrow_line.SetPoint2(*base)
+        self._arrow_cone.SetHeight(head)
+        self._arrow_cone.SetRadius(0.35 * head)
+        self._arrow_cone.SetDirection(*d)
+        self._arrow_cone.SetCenter(*(base + d * head / 2.0))
+        self._arrow_line.Modified()
+        self._arrow_cone.Modified()
+        self.arrow_start = (float(a[0]), float(a[1]), float(a[2]))
+        self.arrow_end = (float(b[0]), float(b[1]), float(b[2]))
+        self.arrow_visible = True
+        self._arrow_line_actor.VisibilityOn()
+        self._arrow_cone_actor.VisibilityOn()
+        self._render()
+
+    def clear_arrow(self) -> None:
+        self.arrow_visible = False
+        self.arrow_start = self.arrow_end = None
+        self.set_arrow_hover(False)
+        self._arrow_line_actor.VisibilityOff()
+        self._arrow_cone_actor.VisibilityOff()
+        self._render()
+
+    def set_arrow_hover(self, hovered: bool) -> None:
+        if hovered == self.arrow_hovered:
+            return
+        self.arrow_hovered = hovered
+        color = ARROW_HOVER_COLOR if hovered else ARROW_COLOR
+        for act in (self._arrow_line_actor, self._arrow_cone_actor):
+            act.GetProperty().SetColor(*color)
+        self._render()
+
+    def arrow_hit_display(self, x: float, y: float) -> bool:
+        """Is display pixel (x, y) (VTK convention) on the depth arrow?"""
+        if not self.arrow_visible or self.arrow_start is None or self.arrow_end is None:
+            return False
+        return arrow_hit(self.camera_state(), self.arrow_start, self.arrow_end, (x, y), ARROW_PICK_PX)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802 (Qt API)
+        if obj is self.vtk_widget and event.type() in (QEvent.Type.FocusOut, QEvent.Type.Leave):
+            self._style.end_arrow_drag()
+        return super().eventFilter(obj, event)
 
     def render(self) -> None:
         self._render()
@@ -572,51 +821,7 @@ class CadViewportWidget(QWidget):
         self._display_mesh = mesh
         self.clear_selection()
 
-        # Upload faces
-        if len(mesh.vertices) > 0 and len(mesh.triangles) > 0:
-            v_vtk = vtkPoints()
-            v_vtk.SetData(numpy_to_vtk(np.ascontiguousarray(mesh.vertices, dtype=np.float64), deep=True))
-            self._face_poly.SetPoints(v_vtk)
-
-            n_tri = len(mesh.triangles)
-            cells = np.empty((n_tri, 4), dtype=np.int64)
-            cells[:, 0] = 3
-            cells[:, 1:] = mesh.triangles
-            vtk_cells = vtkCellArray()
-            vtk_cells.ImportLegacyFormat(numpy_to_vtkIdTypeArray(np.ascontiguousarray(cells.ravel()), deep=True))
-            self._face_poly.SetPolys(vtk_cells)
-
-            fids_arr = numpy_to_vtk(np.ascontiguousarray(mesh.face_ids, dtype=np.int32), deep=True)
-            fids_arr.SetName("FaceId")
-            self._face_poly.GetCellData().AddArray(fids_arr)
-        else:
-            self._face_poly.SetPoints(vtkPoints())
-            self._face_poly.SetPolys(vtkCellArray())
-
-        self._face_poly.Modified()
-
-        # Upload B-Rep edges
-        if len(mesh.edge_points) > 0 and len(mesh.edge_lines) > 0:
-            ep_vtk = vtkPoints()
-            ep_vtk.SetData(numpy_to_vtk(np.ascontiguousarray(mesh.edge_points, dtype=np.float64), deep=True))
-            self._edge_poly.SetPoints(ep_vtk)
-
-            n_lines = len(mesh.edge_lines)
-            lcells = np.empty((n_lines, 3), dtype=np.int64)
-            lcells[:, 0] = 2
-            lcells[:, 1:] = mesh.edge_lines
-            vtk_lcells = vtkCellArray()
-            vtk_lcells.ImportLegacyFormat(numpy_to_vtkIdTypeArray(np.ascontiguousarray(lcells.ravel()), deep=True))
-            self._edge_poly.SetLines(vtk_lcells)
-
-            eids_arr = numpy_to_vtk(np.ascontiguousarray(mesh.edge_ids, dtype=np.int32), deep=True)
-            eids_arr.SetName("EdgeId")
-            self._edge_poly.GetCellData().AddArray(eids_arr)
-        else:
-            self._edge_poly.SetPoints(vtkPoints())
-            self._edge_poly.SetLines(vtkCellArray())
-
-        self._edge_poly.Modified()
+        fill_mesh_polydata(self._face_poly, self._edge_poly, mesh)
 
         if reset_camera:
             self.fit_all()
