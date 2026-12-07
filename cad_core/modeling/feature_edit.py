@@ -133,8 +133,11 @@ def best_axis_choice(sketch_feature: SketchFeature) -> AxisChoice:
     return choices[1]
 
 
-def axis_choice_of(feature: RevolveFeature, choices: Sequence[AxisChoice]) -> int:
-    """Index in ``choices`` of the revolve's current axis (its line, or the matching sketch axis); -1 if none."""
+def axis_choice_of(feature: RevolveFeature, choices: Sequence[AxisChoice], *, allow_reversed: bool = False) -> int:
+    """Index in ``choices`` of the revolve's current axis (its line, or the matching sketch axis); -1 if none.
+
+    A sketch axis matches only in the same direction (a reversed axis turns a partial revolve the other way),
+    unless ``allow_reversed``."""
     if feature.axis_ref is not None:
         for i, c in enumerate(choices):
             if c.axis_ref == feature.axis_ref:
@@ -152,9 +155,25 @@ def axis_choice_of(feature: RevolveFeature, choices: Sequence[AxisChoice]) -> in
         cd = np.asarray(c.dir_2d)
         co = np.asarray(c.origin_2d)
         rel = o - co
-        if abs(abs(float(np.dot(cd, d))) - 1.0) < 1e-9 and abs(float(rel[0] * cd[1] - rel[1] * cd[0])) < 1e-9:
+        dot = float(np.dot(cd, d))
+        same = abs((abs(dot) if allow_reversed else dot) - 1.0) < 1e-9
+        if same and abs(float(rel[0] * cd[1] - rel[1] * cd[0])) < 1e-9:
             return i
     return -1
+
+
+def describe_axis(feature: RevolveFeature, choices: Sequence[AxisChoice]) -> str:
+    """The revolve axis in words: a choice label, "Sketch Y axis (reversed)", or the raw 2D axis."""
+    idx = axis_choice_of(feature, choices)
+    if idx >= 0:
+        return choices[idx].label
+    if feature.axis_ref:
+        return f"{feature.axis_ref} (missing)"
+    idx = axis_choice_of(feature, choices, allow_reversed=True)
+    if idx >= 0:
+        return f"{choices[idx].label} (reversed)"
+    (ox, oy), (dx, dy) = feature.axis_origin_2d, feature.axis_dir_2d
+    return f"through ({ox:.4g}, {oy:.4g}) along ({dx:.3g}, {dy:.3g})"
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -288,6 +307,13 @@ class PreviewResult:
     warning: str = ""
     downstream_failures: list[str] = field(default_factory=list)
     build: BuildResult | None = None
+    # downstream features that get a NEW build warning after this change ("Sketch 3: Not following its face ...")
+    downstream_warnings: list[str] = field(default_factory=list)
+
+    @property
+    def warnings(self) -> list[str]:
+        """The candidate's own warning (if any) followed by the downstream ones."""
+        return ([self.warning] if self.warning else []) + list(self.downstream_warnings)
 
 
 def next_feature_id(doc: PartDocument, kind: str) -> tuple[str, str]:
@@ -342,6 +368,7 @@ class SolidFeatureSession:
             self.feature: ExtrudeFeature | RevolveFeature = _copy_feature(old)  # type: ignore[assignment]
             self._original = old.to_dict()
             self._main_body = old.body_name if old.operation != OperationType.NEW_BODY else "Main"
+            sk_of = base_doc.get_feature(old.sketch_id)
             self.baseline: dict[str, FeatureBuildStatus] = self._baseline_statuses(doc, base_doc)
         else:
             sk = base_doc.get_feature(sketch_id) if sketch_id is not None else None
@@ -373,6 +400,12 @@ class SolidFeatureSession:
                 )
             self._original = None
             self.baseline = {}
+            sk_of = sk
+        # Face sketches have outward normals, so a cut goes into the body in Reverse: a new Cut defaults to it
+        # until the user picks a direction (an edited feature keeps its stored direction).
+        self._face_sketch = isinstance(sk_of, SketchFeature) and sk_of.face_ref is not None
+        self.direction_chosen = not self.is_new
+        self._auto_reversed = False
         self._new_body_name = _next_body_name(base_doc)
         if not self.is_new and self.feature.operation == OperationType.NEW_BODY:
             self._new_body_name = self.feature.body_name
@@ -433,11 +466,16 @@ class SolidFeatureSession:
                 setattr(f, key, value if isinstance(value, Angle) else Angle.from_degrees(float(value)))
             elif key == "operation":
                 op = OperationType(value)
+                if op != f.operation:
+                    # a new body needs its own body name (the rebuild replaces the body named by the feature)
+                    f.body_name = self._new_body_name if op == OperationType.NEW_BODY else self._main_body
                 f.operation = op
-                # a new body needs its own body name (the rebuild replaces the body named by the feature)
-                f.body_name = self._new_body_name if op == OperationType.NEW_BODY else self._main_body
             elif key == "direction":
-                f.direction = ExtrudeDirection(value)
+                d = ExtrudeDirection(value)
+                if d != f.direction:
+                    self.direction_chosen = True
+                    self._auto_reversed = False
+                f.direction = d
             elif key == "extent":
                 if not isinstance(f, ExtrudeFeature):
                     raise TypeError("extent applies to an extrude")
@@ -458,11 +496,22 @@ class SolidFeatureSession:
                 setattr(f, key, value)
             else:
                 raise AttributeError(f"{type(f).__name__} has no editable field {key!r}")
+        if isinstance(f, ExtrudeFeature):
+            if f.extent == ExtrudeExtent.UP_TO_FACE and f.direction == ExtrudeDirection.SYMMETRIC:
+                f.direction = ExtrudeDirection.NORMAL  # up to a face: the side is the face's, never both
+            if not self.direction_chosen and self._face_sketch:
+                if f.operation == OperationType.CUT and f.direction == ExtrudeDirection.NORMAL:
+                    f.direction = ExtrudeDirection.REVERSE  # into the body
+                    self._auto_reversed = True
+                elif f.operation != OperationType.CUT and self._auto_reversed:
+                    f.direction = ExtrudeDirection.NORMAL
+                    self._auto_reversed = False
 
     def candidate_document(self) -> PartDocument:
         """A copy of the document with the candidate in place (appended when new)."""
         work = self.base_document()
         cand = _copy_feature(self.feature)
+        cand.suppressed = False  # a suppressed feature is previewed as if active (it stays suppressed on OK)
         if self.is_new:
             work.features.append(cand)
         else:
@@ -477,6 +526,17 @@ class SolidFeatureSession:
         """
         if fields:
             self.set_fields(**fields)
+        f = self.feature
+        if (
+            isinstance(f, ExtrudeFeature)
+            and f.extent == ExtrudeExtent.THROUGH_ALL
+            and f.operation == OperationType.NEW_BODY
+        ):
+            res = PreviewResult(
+                False, f"{f.name}: Through All needs an existing body to go through; choose Add or Cut.", None, None
+            )
+            self.last_preview = res
+            return res
         work = self.candidate_document()
         try:
             build = work.rebuild()
@@ -497,11 +557,18 @@ class SolidFeatureSession:
             parts.append(f"{self.feature.name}: {st.message}")
         warning = str(getattr(st, "warning", "") or "") if st is not None else ""
         downstream: list[str] = []
+        downstream_warn: list[str] = []
         if not self.is_new:
             for feat in work.features[self.index + 1 :]:
                 new_st = statuses.get(feat.id)
                 old_st = self.baseline.get(feat.id)
-                if new_st is None or new_st.success or new_st.skipped:
+                if new_st is None or new_st.skipped:
+                    continue
+                if new_st.success:
+                    w_new = str(getattr(new_st, "warning", "") or "")
+                    w_old = str(getattr(old_st, "warning", "") or "") if old_st is not None else ""
+                    if w_new and w_new != w_old:
+                        downstream_warn.append(f"{feat.name}: {w_new}")
                     continue
                 if old_st is not None and not old_st.success and not old_st.skipped:
                     continue  # already failing before this change
@@ -515,6 +582,7 @@ class SolidFeatureSession:
             warning=warning,
             downstream_failures=downstream,
             build=build,
+            downstream_warnings=downstream_warn,
         )
         self.last_preview = res
         return res
@@ -527,6 +595,8 @@ class SolidFeatureSession:
         if self.closed:
             raise RuntimeError("The feature session is closed")
         cand = _copy_feature(self.feature)
+        if isinstance(cand, ExtrudeFeature) and cand.extent != ExtrudeExtent.UP_TO_FACE:
+            cand.up_to_face = None  # no stale hidden reference
         if self.is_new:
             if doc.get_feature(cand.id) is not None:
                 raise ValueError(f"Feature id {cand.id!r} already exists")

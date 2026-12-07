@@ -479,3 +479,209 @@ def test_tree_warning_badge_and_inspector_fields():
     texts = _inspector_texts(win)
     assert "Sketch Y axis" in texts and "Direction:" in texts
     win.close()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Review fixes
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def _unchanged_ok(win: CadMainWindow, fid: str) -> None:
+    before = win.document.to_dict()
+    depth = win.doc_history.undo_depth
+    assert win.edit_solid_feature(fid)
+    assert win.commit_solid_feature() == fid
+    assert win.document.to_dict() == before, fid
+    assert win.doc_history.undo_depth == depth
+
+
+def test_ok_without_a_change_changes_nothing_in_inch_odd_mm_and_revolves():
+    from cad_core.units import Angle
+
+    # inch display: 10 mm shows as 0.394 in
+    win = _window(_rect_doc(extrude_mm=10.0))
+    win._cmb_units.setCurrentIndex(win._cmb_units.findData("in"))
+    win.document.get_feature("ext_1").draft = Angle.from_degrees(1.23456)
+    win.rebuild_document()
+    win._commit_document("draft")
+    _unchanged_ok(win, "ext_1")
+    # an odd mm value
+    win.load_document(_rect_doc(extrude_mm=12.34567))
+    _unchanged_ok(win, "ext_1")
+    # a typed value that rounds back to the shown one is still the user's value
+    win.edit_solid_feature("ext_1")
+    win.feature_panel.spin_distance.setValue(20.0)
+    win.feature_panel.spin_distance.setValue(12.346)  # back to what was shown: the exact stored value is kept
+    assert win.commit_solid_feature() == "ext_1"
+    assert win.document.get_feature("ext_1").distance.mm == pytest.approx(12.34567, abs=1e-12)
+
+    # a partial revolve around the reversed sketch Y axis, and one on a line whose stored 2D axis is stale
+    doc = _rect_doc(x0=10.0, w=5.0, h=10.0, plane=SketchPlane.XZ())
+    sk = doc.get_feature("sk_1").sketch
+    line = next(iter(sk.entities))
+    doc.add_feature(RevolveFeature("rev_1", "Revolve 1", "sk_1", (0.0, 0.0), (0.0, -1.0), Angle.from_degrees(90.123456)))
+    doc.add_feature(RevolveFeature("rev_2", "Revolve 2", "sk_1", (1.0, 2.0), (0.6, 0.8), Angle.from_degrees(45.0), axis_ref=line))
+    win.load_document(doc)
+    _unchanged_ok(win, "rev_1")
+    win.edit_solid_feature("rev_1")
+    p = win.feature_panel
+    assert p.cmb_axis.currentText() == "(current: Sketch Y axis (reversed))"
+    win.cancel_solid_feature()
+    _unchanged_ok(win, "rev_2")
+    win.close()
+
+
+def test_inspector_is_locked_while_the_panel_or_a_sketch_is_open():
+    win = _window(_rect_doc(extrude_mm=10.0))
+    win._on_entity_selected(SelectionInfo(kind="edge", entity_id=0))
+    assert win.inspector._edge_action_box.isVisibleTo(win.inspector)
+    assert win.start_solid_feature("extrude")
+    assert not win.inspector.isEnabled()
+    assert not win.inspector._edge_action_box.isVisibleTo(win.inspector)  # geometry selection cleared
+    before = win.document.to_dict()
+    win.inspector.feature_modified.emit()
+    win.inspector.add_fillet_on_edge_requested.emit(0, 1.0)
+    win.feature_tree.feature_suppressed_toggled.emit("ext_1", True)
+    win.feature_tree.feature_deleted.emit("ext_1")
+    assert win.document.to_dict() == before and win.sketch_state == "feature"
+    win.cancel_solid_feature()
+    assert win.inspector.isEnabled()
+    win.start_sketch_on_plane("XY")
+    assert not win.inspector.isEnabled()
+    win.cancel_sketch(confirm=False)
+    win.close()
+
+
+def test_enter_commits_only_from_the_panel_or_the_view():
+    win = _window(_rect_doc(extrude_mm=10.0), show=True)
+    assert win.start_solid_feature("extrude")
+    p = win.feature_panel
+    p.btn_cancel.setFocus()
+    QApplication.processEvents()
+    QTest.keyClick(p.btn_cancel, Qt.Key.Key_Return)  # a focused Cancel button is not OK
+    assert win.sketch_state == "feature" and win.document.get_feature("ext_2") is None
+    assert not win._enter_means_ok(win.feature_tree.tree)
+    assert win._enter_means_ok(p.spin_distance) and win._enter_means_ok(win.viewport.vtk_widget)
+    p.spin_distance.setFocus()
+    QApplication.processEvents()
+    QTest.keyClick(p.spin_distance, Qt.Key.Key_Enter)
+    assert win.sketch_state == "idle" and win.document.get_feature("ext_2") is not None
+    win.close()
+
+
+def test_clicking_the_arrow_without_dragging_changes_nothing():
+    win = _window(_rect_doc(extrude_mm=12.34567))
+    win.viewport.set_view_preset("iso")
+    depth = win.doc_history.undo_depth
+    assert win.edit_solid_feature("ext_1")
+    vp = win.viewport
+    cam = vp.camera_state()
+    mid = world_to_display(cam, np.add(vp.arrow_start, vp.arrow_end) / 2.0)
+    vp.arrow_pressed.emit(*mid)
+    vp.arrow_dragged.emit(mid[0] + 2.0, mid[1] + 1.0)  # under the 4 px drag threshold
+    vp.arrow_released.emit(mid[0] + 2.0, mid[1] + 1.0)
+    assert win.feature_session.feature.distance.mm == 12.34567 and not win.feature_session.dirty
+    assert win.commit_solid_feature() == "ext_1"
+    assert win.document.get_feature("ext_1").distance.mm == 12.34567 and win.doc_history.undo_depth == depth
+
+    # a release that never arrives (left the view) still ends the drag
+    win.edit_solid_feature("ext_1")
+    style = vp._style
+    tip = world_to_display(cam, vp.arrow_end)
+    style.GetInteractor().SetEventInformation(int(round(tip[0])), int(round(tip[1])), 0, 0)
+    style._on_left_down(None, "LeftButtonPressEvent")
+    assert style._arrow_drag and win._arrow_drag is not None
+    style._on_leave(None, "LeaveEvent")
+    assert not style._arrow_drag and win._arrow_drag is None
+    win.cancel_solid_feature()
+    win.close()
+
+
+def test_suppressed_feature_edits_in_the_panel_and_stays_suppressed():
+    doc = _rect_doc(extrude_mm=10.0)
+    doc.get_feature("ext_1").suppressed = True
+    win = _window(doc)
+    assert win.edit_solid_feature("ext_1")
+    p = win.feature_panel
+    assert win.last_feature_preview.ok and p.btn_ok.isEnabled()
+    assert p.note_label.isVisibleTo(p) and "kept suppressed" in p.note_label.text()
+    p.spin_distance.setValue(20.0)
+    assert win.commit_solid_feature() == "ext_1"
+    f = win.document.get_feature("ext_1")
+    assert f.suppressed and f.distance.mm == pytest.approx(20.0)
+    win.close()
+
+
+def test_target_sketch_prefers_an_unused_one_and_close_ends_the_session():
+    doc = _rect_doc(extrude_mm=10.0)
+    sk2 = Sketch(id="sk_2", name="Sketch 2")
+    sk2.add_rectangle(5.0, 5.0, 10.0, 10.0)
+    doc.add_feature(SketchFeature("sk_2", "Sketch 2", SketchPlane.XY(10.0), sk2))
+    doc.add_feature(SketchFeature("sk_3", "Sketch 3", SketchPlane.XY(10.0), Sketch.from_dict(sk2.to_dict())))
+    doc.add_feature(ExtrudeFeature("ext_3", "Extrude 3", "sk_3", Length.from_mm(2.0)))
+    win = _window(doc)
+    win.feature_tree.tree.setCurrentItem(win.feature_tree.item_for_feature("ext_1"))  # a solid: not a sketch
+    assert win.target_sketch_id() == "sk_2"  # the latest sketch nothing uses yet
+    win.feature_tree.tree.setCurrentItem(win.feature_tree.item_for_feature("sk_1"))
+    assert win.target_sketch_id() == "sk_1"
+    assert win.start_solid_feature("extrude")
+    win.feature_panel.spin_distance.setValue(33.0)
+    assert win.feature_panel.preview_pending
+    win.close()
+    assert win.feature_session is None and win.sketch_state == "idle" and not win.feature_panel.preview_pending
+
+
+def test_inch_minimum_up_to_face_rules_and_stale_face_cleared():
+    win = _window(_rect_doc(extrude_mm=10.0))
+    win._cmb_units.setCurrentIndex(win._cmb_units.findData("in"))
+    assert win.start_solid_feature("extrude", "sk_1")
+    p = win.feature_panel
+    assert p.spin_distance.minimum() == pytest.approx(0.001)
+    p.spin_distance.setValue(0.0)
+    assert p.spin_distance.value() > 0.0
+    win.cancel_solid_feature()
+
+    win.edit_solid_feature("ext_1")
+    model = p.cmb_operation.model()
+    p.cmb_extent.setCurrentIndex(p.cmb_extent.findData("through_all"))
+    assert not model.item(p.cmb_operation.findData("new_body")).isEnabled()  # Through All needs a body
+    p.cmb_extent.setCurrentIndex(p.cmb_extent.findData("up_to_face"))
+    assert model.item(p.cmb_operation.findData("new_body")).isEnabled()
+    assert not p.cmb_direction.isEnabled()  # the side is automatic
+    shape = win._last_build.shape
+    top = next(i for i in range(len(get_indexed_faces(shape)))
+               if (lambda pl: pl.normal[2] > 0.99)(SketchPlane.from_shape_face(shape, i)))
+    win.start_up_to_face_pick()
+    win._on_entity_selected(SelectionInfo(kind="face", entity_id=top))
+    assert win.feature_session.feature.up_to_face is not None
+    p.cmb_extent.setCurrentIndex(p.cmb_extent.findData("blind"))
+    p.spin_distance.setValue(1.0)
+    assert win.commit_solid_feature() == "ext_1"
+    f = win.document.get_feature("ext_1")
+    assert f.extent == ExtrudeExtent.BLIND and f.up_to_face is None
+    win.close()
+
+
+def test_preview_respects_a_hidden_body_and_error_tooltips_carry_the_warning():
+    win = _window(_rect_doc(extrude_mm=10.0))
+    win.set_body_visible("Main", False)
+    assert win.start_solid_feature("extrude", "sk_1")
+    vp = win.viewport
+    assert vp.preview_active and not vp._pv_face_actor.GetVisibility() and not vp._face_actor.GetVisibility()
+    win.cancel_solid_feature()
+    win.set_body_visible("Main", True)
+
+    st = SimpleNamespace(feature_id="ext_1", success=False, skipped=False, message="Up to Face failed", elapsed_ms=0.0,
+                         warning="Not following its face")
+    fake = BuildResult(shape=None, bodies={}, metrics=None, feature_statuses=[st], total_elapsed_ms=0.0)
+    win.feature_tree.refresh(win.document, fake)
+    assert win.feature_tree.item_for_feature("ext_1").toolTip(1) == "Up to Face failed\nNot following its face"
+    win.document.last_build = fake
+    win.inspector.set_feature(win.document, win.document.get_feature("ext_1"))
+    assert "Up to Face failed (Not following its face)" in _inspector_texts(win)
+    # readable extents; Up to Face needs a face picked in the panel
+    cmb = next(w for w in win.inspector._form_widget.findChildren(type(win.feature_panel.cmb_extent))
+               if w.findData("through_all") >= 0)
+    assert [cmb.itemText(i) for i in range(cmb.count())] == ["Blind", "Through All", "Up to Face"]
+    assert not cmb.model().item(cmb.findData("up_to_face")).isEnabled()
+    win.close()

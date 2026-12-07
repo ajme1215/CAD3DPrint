@@ -146,7 +146,11 @@ def test_revolve_around_the_sketch_y_axis_matches_pappus():
     assert s.feature.axis_ref == left.axis_ref
     assert s.feature.axis_origin_2d == left.origin_2d and s.feature.axis_dir_2d == left.dir_2d
     assert axis_choice_of(s.feature, choices) == choices.index(left)
-    assert axis_choice_of(RevolveFeature("r", "r", "sk_1", (0.0, 5.0), (0.0, -1.0)), choices) == choices.index(y_axis)
+    assert axis_choice_of(RevolveFeature("r", "r", "sk_1", (0.0, 5.0), (0.0, 1.0)), choices) == choices.index(y_axis)
+    # the reversed Y axis turns a partial revolve the other way: only matched on request
+    reversed_y = RevolveFeature("r", "r", "sk_1", (0.0, 5.0), (0.0, -1.0))
+    assert axis_choice_of(reversed_y, choices) == -1
+    assert axis_choice_of(reversed_y, choices, allow_reversed=True) == choices.index(y_axis)
 
 
 def test_axis_choices_order_and_best_axis():
@@ -290,3 +294,110 @@ def test_ids_skip_taken_names_and_face_ref_labels():
         SolidFeatureSession(doc, "extrude", sketch_id="ext_1")
     with pytest.raises(ValueError):
         SolidFeatureSession(doc, "loft", sketch_id="sk_1")
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Review fixes
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def test_downstream_features_with_a_new_warning_are_reported(monkeypatch):
+    from types import SimpleNamespace
+
+    doc = _rect_doc(extrude_mm=10.0)
+    sk2 = Sketch(id="sk_2", name="Sketch 2")
+    sk2.add_rectangle(5.0, 5.0, 10.0, 10.0)
+    doc.add_feature(SketchFeature("sk_2", "Sketch 2", SketchPlane.XY(10.0), sk2))
+    doc.rebuild()
+    s = SolidFeatureSession(doc, "extrude", feature_id="ext_1")
+    assert not s.update(distance=12.0).downstream_warnings
+
+    real = PartDocument.rebuild
+
+    def with_warning(self):
+        build = real(self)
+        build.feature_statuses = [
+            SimpleNamespace(**{**{k: getattr(st, k) for k in ("feature_id", "success", "skipped", "message", "elapsed_ms")},
+                               "warning": "Not following its face: Extrude 1 no longer has that face"})
+            if st.feature_id == "sk_2" else st
+            for st in build.feature_statuses
+        ]
+        return build
+
+    monkeypatch.setattr(PartDocument, "rebuild", with_warning)
+    res = s.update(distance=14.0)
+    assert res.ok and res.warning == ""
+    assert res.downstream_warnings == ["Sketch 2: Not following its face: Extrude 1 no longer has that face"]
+    assert res.warnings == res.downstream_warnings
+
+
+def test_extrude_direction_rules_and_through_all_new_body():
+    doc = _rect_doc(extrude_mm=10.0)
+    sk2 = Sketch(id="sk_2", name="Sketch 2")
+    sk2.add_rectangle(5.0, 5.0, 10.0, 10.0)
+    top = SketchPlane.XY(10.0)
+    doc.add_feature(SketchFeature("sk_2", "Sketch 2", top, sk2, face_ref=FaceRef.fixed(top)))
+    doc.rebuild()
+    # a cut from a face sketch goes into the body (Reverse) until the user picks a side
+    s = SolidFeatureSession(doc, "extrude", sketch_id="sk_2")
+    assert s.feature.direction == ExtrudeDirection.NORMAL
+    s.update(operation="cut", direction="normal")  # (the panel re-sends the shown, unchanged direction)
+    assert s.feature.direction == ExtrudeDirection.REVERSE and not s.direction_chosen
+    res = s.update(operation="cut", direction="reverse", extent="blind", distance=4.0)
+    assert res.ok and _volume(res) == pytest.approx(8000 - 400, rel=1e-6)
+    s.update(operation="add", direction="reverse")
+    assert s.feature.direction == ExtrudeDirection.NORMAL  # back to the default side
+    s.update(direction="symmetric")
+    s.update(operation="cut", direction="symmetric")
+    assert s.direction_chosen and s.feature.direction == ExtrudeDirection.SYMMETRIC  # the user's choice stays
+    # Up to Face never goes both ways
+    s.update(extent="up_to_face", direction="symmetric")
+    assert s.feature.direction == ExtrudeDirection.NORMAL
+    # datum sketches keep Normal for a cut
+    d = SolidFeatureSession(doc, "extrude", sketch_id="sk_1")
+    d.update(operation="cut")
+    assert d.feature.direction == ExtrudeDirection.NORMAL
+    # Through All + New body is refused with a clear message (before any rebuild)
+    res = d.update(operation="new_body", extent="through_all")
+    assert not res.ok and "Through All needs an existing body" in res.message
+
+
+def test_suppressed_feature_previews_active_and_stays_suppressed():
+    doc = _rect_doc(extrude_mm=10.0)
+    doc.get_feature("ext_1").suppressed = True
+    doc.rebuild()
+    s = SolidFeatureSession(doc, "extrude", feature_id="ext_1")
+    res = s.update(distance=20.0)
+    assert res.ok and _volume(res) == pytest.approx(16000.0, rel=1e-6)
+    s.commit(doc)
+    f = doc.get_feature("ext_1")
+    assert f.suppressed and f.distance.mm == pytest.approx(20.0)
+
+
+def test_commit_drops_a_stale_up_to_face_and_operation_keeps_the_body():
+    doc = _rect_doc(extrude_mm=10.0)
+    s = SolidFeatureSession(doc, "extrude", feature_id="ext_1")
+    s.update(extent="up_to_face", up_to_face=FaceRef.fixed(SketchPlane.XY(30.0)))
+    s.update(extent="blind")
+    assert s.feature.up_to_face is not None  # kept while the panel is open (switching back keeps the face)
+    s.commit(doc)
+    assert doc.get_feature("ext_1").up_to_face is None
+    # re-sending the same operation does not touch the body name
+    doc.get_feature("ext_1").body_name = "Plate"
+    e = SolidFeatureSession(doc, "extrude", feature_id="ext_1")
+    e.update(operation="add")
+    assert e.feature.body_name == "Plate" and not e.dirty
+
+
+def test_reversed_sketch_axis_is_not_the_same_axis():
+    from cad_core.modeling.feature_edit import describe_axis
+
+    sk = Sketch(id="sk_1", name="S")
+    sk.add_rectangle(10.0, 0.0, 5.0, 10.0)
+    choices = axis_choices(SketchFeature("sk_1", "S", SketchPlane.XZ(), sk))
+    rev = RevolveFeature("r", "r", "sk_1", (0.0, 0.0), (0.0, -1.0))
+    assert axis_choice_of(rev, choices) == -1
+    assert axis_choice_of(rev, choices, allow_reversed=True) == 1
+    assert describe_axis(rev, choices) == "Sketch Y axis (reversed)"
+    assert describe_axis(RevolveFeature("r", "r", "sk_1", (0.0, 0.0), (0.0, 1.0)), choices) == "Sketch Y axis"
+    assert describe_axis(RevolveFeature("r", "r", "sk_1", axis_ref="gone"), choices) == "gone (missing)"

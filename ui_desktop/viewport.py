@@ -12,7 +12,7 @@ vtkmodules.qt.PyQtImpl = "PySide6"
 
 import vtkmodules.vtkInteractionStyle  # noqa: F401,E402
 import vtkmodules.vtkRenderingOpenGL2  # noqa: F401,E402
-from PySide6.QtCore import Signal  # noqa: E402
+from PySide6.QtCore import QEvent, Signal  # noqa: E402
 from PySide6.QtWidgets import QVBoxLayout, QWidget  # noqa: E402
 from vtkmodules.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor  # noqa: E402
 from vtkmodules.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray  # noqa: E402
@@ -159,7 +159,9 @@ class _CadInteractorStyle(vtkInteractorStyleTrackballCamera):
         self._dragging = False
         self._right_press: tuple[int, int] | None = None
         self._arrow_drag = False
+        self._arrow_last: tuple[float, float] = (0.0, 0.0)
         self.AddObserver("CharEvent", self._on_char)
+        self.AddObserver("LeaveEvent", self._on_leave)
         self.AddObserver("MouseWheelForwardEvent", self._on_wheel_forward)
         self.AddObserver("MouseWheelBackwardEvent", self._on_wheel_backward)
         self.AddObserver("LeftButtonPressEvent", self._on_left_down)
@@ -174,9 +176,20 @@ class _CadInteractorStyle(vtkInteractorStyleTrackballCamera):
         if not self._vp.sketch_input_enabled:
             self.OnChar()
 
+    def end_arrow_drag(self) -> None:
+        """Finish an arrow drag whose release never arrived (left the view, lost focus): release where it was."""
+        if self._arrow_drag:
+            self._arrow_drag = False
+            self._vp.arrow_released.emit(*self._arrow_last)
+
+    def _on_leave(self, obj: object, event: str) -> None:
+        self.end_arrow_drag()
+        self.OnLeave()
+
     def _on_mouse_move(self, obj: object, event: str) -> None:
         if self._arrow_drag:
             x, y = self.GetInteractor().GetEventPosition()
+            self._arrow_last = (float(x), float(y))
             self._vp.arrow_dragged.emit(float(x), float(y))
             return
         if self._vp.arrow_visible and not self._left_down:
@@ -196,6 +209,7 @@ class _CadInteractorStyle(vtkInteractorStyleTrackballCamera):
         self.OnMouseMove()
 
     def _on_left_down(self, obj: object, event: str) -> None:
+        self.end_arrow_drag()  # a drag whose release was lost ends before anything new starts
         inter = self.GetInteractor()
         self._press_pos = inter.GetEventPosition()
         self._dragging = False
@@ -212,6 +226,7 @@ class _CadInteractorStyle(vtkInteractorStyleTrackballCamera):
         if self._vp.arrow_hit_display(float(x), float(y)):
             # a drag that starts on the depth arrow drags the arrow (no orbit, no pick)
             self._arrow_drag = True
+            self._arrow_last = (float(x), float(y))
             self._vp.arrow_pressed.emit(float(x), float(y))
             return
         self._left_down = True
@@ -484,6 +499,7 @@ class CadViewportWidget(QWidget):
         self._picker.SetTolerance(0.008)
 
         self._style = _CadInteractorStyle(self)
+        self.vtk_widget.installEventFilter(self)  # focus-out ends a stuck arrow drag
         self._interactor = self.vtk_widget.GetRenderWindow().GetInteractor()
         self._interactor.SetInteractorStyle(self._style)
 
@@ -637,10 +653,10 @@ class CadViewportWidget(QWidget):
         edges_on = self._display_mode in ("shaded_edges", "wireframe")
         if (sketching and not self.show_bodies_while_sketching) or not self.model_visible:
             faces_on = edges_on = False
-        preview = self.preview_active
+        preview = self.preview_active and self.model_visible  # a hidden body stays hidden in the preview too
         self._pv_face_actor.SetVisibility(1 if preview and self._display_mode != "wireframe" else 0)
         self._pv_edge_actor.SetVisibility(1 if preview and self._display_mode != "shaded" else 0)
-        if preview:  # the candidate's model replaces the document's on screen
+        if self.preview_active:  # the candidate's model replaces the document's on screen
             faces_on = edges_on = False
         self._face_actor.SetVisibility(1 if faces_on else 0)
         self._edge_actor.SetVisibility(1 if edges_on else 0)
@@ -749,6 +765,11 @@ class CadViewportWidget(QWidget):
         if not self.arrow_visible or self.arrow_start is None or self.arrow_end is None:
             return False
         return arrow_hit(self.camera_state(), self.arrow_start, self.arrow_end, (x, y), ARROW_PICK_PX)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802 (Qt API)
+        if obj is self.vtk_widget and event.type() in (QEvent.Type.FocusOut, QEvent.Type.Leave):
+            self._style.end_arrow_drag()
+        return super().eventFilter(obj, event)
 
     def render(self) -> None:
         self._render()

@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from cad_core.modeling.document import PartDocument
-from cad_core.modeling.feature_edit import axis_choice_of, axis_choices, describe_face_ref
+from cad_core.modeling.feature_edit import axis_choices, describe_axis, describe_face_ref
 from cad_core.modeling.features import (
     BooleanFeature,
     BooleanOp,
@@ -37,6 +37,10 @@ from cad_core.modeling.features import (
 )
 from cad_core.modeling.operations import EdgeInfo, FaceInfo
 from cad_core.units import Angle, DocumentUnits, Length
+
+
+#: Readable extent names (Phase 3B)
+EXTENT_TEXT = {ExtrudeExtent.BLIND: "Blind", ExtrudeExtent.THROUGH_ALL: "Through All", ExtrudeExtent.UP_TO_FACE: "Up to Face"}
 
 
 class PropertyInspectorWidget(QWidget):
@@ -190,7 +194,8 @@ class PropertyInspectorWidget(QWidget):
             return
         warning = str(getattr(st, "warning", "") or "")
         if not st.success:
-            lbl = QLabel(st.message, self._form_widget)
+            # a failure caused by e.g. a lost face link carries the reason in the warning
+            lbl = QLabel(st.message + (f" ({warning})" if warning else ""), self._form_widget)
             lbl.setStyleSheet("color:#EF5350; font-weight:600;")
         elif warning:
             lbl = QLabel(f"Warning: {warning}", self._form_widget)
@@ -254,8 +259,14 @@ class PropertyInspectorWidget(QWidget):
 
         # Phase 3B: extent and draft (the up-to face is picked in the feature panel: double-click the feature)
         cmb_ext = QComboBox(self._form_widget)
-        for ext in ExtrudeExtent:
-            cmb_ext.addItem(ext.value, ext.value)
+        for ext, text in EXTENT_TEXT.items():
+            cmb_ext.addItem(text, ext.value)
+        if feat.up_to_face is None:
+            # Up to Face needs a picked face: that happens in the feature panel
+            item = cmb_ext.model().item(cmb_ext.findData(ExtrudeExtent.UP_TO_FACE.value))
+            if item is not None:
+                item.setEnabled(False)
+                item.setToolTip("Pick the face in the feature panel (double-click the feature)")
         cmb_ext.setCurrentIndex(cmb_ext.findData(feat.extent.value))
         self._form_layout.addRow("Extent:", cmb_ext)
         spin_draft = QDoubleSpinBox(self._form_widget)
@@ -271,12 +282,19 @@ class PropertyInspectorWidget(QWidget):
             face_lbl.setToolTip("Double-click the feature in Feature History to pick another face")
             self._form_layout.addRow("Up to face:", face_lbl)
 
+        shown_d, shown_draft = spin_d.value(), spin_draft.value()
+
         def apply() -> None:
-            feat.distance = Length.from_value(spin_d.value(), self._units.display_unit)
+            # unchanged spin boxes keep the exact stored value (no rounding to the displayed decimals)
+            if spin_d.value() != shown_d:
+                feat.distance = Length.from_value(spin_d.value(), self._units.display_unit)
             feat.operation = OperationType(cmb_op.currentData())
             feat.direction = ExtrudeDirection(cmb_dir.currentData())
             feat.extent = ExtrudeExtent(cmb_ext.currentData())
-            feat.draft = Angle.from_degrees(spin_draft.value())
+            if feat.extent != ExtrudeExtent.UP_TO_FACE:
+                feat.up_to_face = None  # no stale hidden reference
+            if spin_draft.value() != shown_draft:
+                feat.draft = Angle.from_degrees(spin_draft.value())
 
         self._apply_callbacks.append(apply)
 
@@ -301,9 +319,11 @@ class PropertyInspectorWidget(QWidget):
         cmb_dir.setCurrentIndex(cmb_dir.findData(feat.direction.value))
         self._form_layout.addRow("Direction:", cmb_dir)
         self._form_layout.addRow("Axis:", QLabel(self._revolve_axis_label(feat), self._form_widget))
+        shown_a = spin_a.value()
 
         def apply() -> None:
-            feat.angle = Angle.from_degrees(spin_a.value())
+            if spin_a.value() != shown_a:
+                feat.angle = Angle.from_degrees(spin_a.value())
             feat.operation = OperationType(cmb_op.currentData())
             feat.direction = ExtrudeDirection(cmb_dir.currentData())
 
@@ -311,15 +331,7 @@ class PropertyInspectorWidget(QWidget):
 
     def _revolve_axis_label(self, feat: RevolveFeature) -> str:
         sk = self._doc.get_feature(feat.sketch_id) if self._doc is not None else None
-        if isinstance(sk, SketchFeature):
-            choices = axis_choices(sk)
-            idx = axis_choice_of(feat, choices)
-            if idx >= 0:
-                return choices[idx].label
-        if feat.axis_ref:
-            return f"{feat.axis_ref} (missing)"
-        (ox, oy), (dx, dy) = feat.axis_origin_2d, feat.axis_dir_2d
-        return f"through ({ox:.4g}, {oy:.4g}) along ({dx:.3g}, {dy:.3g})"
+        return describe_axis(feat, axis_choices(sk) if isinstance(sk, SketchFeature) else [])
 
     def _build_fillet_fields(self, feat: FilletFeature) -> None:
         spin_r = self._make_length_spin(feat.radius, min_mm=0.05, max_mm=200.0)
@@ -406,6 +418,8 @@ class PropertyInspectorWidget(QWidget):
         self._sel_placeholder.setVisible(True)
 
     def _on_apply_clicked(self) -> None:
+        if not self.isEnabled():  # locked while a sketch / the feature panel is open
+            return
         for cb in self._apply_callbacks:
             cb()
         self.feature_modified.emit()

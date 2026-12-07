@@ -125,7 +125,7 @@ class FeatureTreeWidget(QWidget):
             elif badge == "Error":
                 item.setForeground(1, QColor("#EF5350"))
                 if st:
-                    item.setToolTip(1, st.message)
+                    item.setToolTip(1, st.message + (f"\n{warning}" if warning else ""))
             elif badge == "Warning":
                 item.setForeground(1, QColor("#FFB74D"))
                 item.setToolTip(1, warning)
