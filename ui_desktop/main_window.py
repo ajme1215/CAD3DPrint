@@ -52,13 +52,12 @@ from cad_core.modeling.features import (
     ExtrudeExtent,
     ExtrudeFeature,
     HoleFeature,
-    HoleType,
     RevolveFeature,
     SketchFeature,
 )
 from cad_core.modeling.hole_ops import hole_centers
 from cad_core.modeling import hole_standards
-from cad_core.modeling.hole_standards import FITS, preset_fields, preset_matches
+from cad_core.modeling.hole_standards import FITS, preset_matches
 from cad_core.modeling.operations import inspect_edge, inspect_face
 from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.references import FaceRef
@@ -348,6 +347,7 @@ class CadMainWindow(QMainWindow):
         self.feature_panel.remove_edge_requested.connect(self.remove_picked_edge)
         self.feature_panel.clear_edges_requested.connect(self.clear_picked_edges)
         self.viewport.edge_hovered.connect(self._on_edge_hovered)
+        self.viewport.selection_cleared.connect(self._on_viewport_selection_cleared)
         self.viewport.arrow_pressed.connect(self.arrow_press_display)
         self.viewport.arrow_dragged.connect(self.arrow_drag_display)
         self.viewport.arrow_released.connect(self.arrow_release_display)
@@ -1387,6 +1387,11 @@ class CadMainWindow(QMainWindow):
         idle = self.sketch_state == "idle"
         for obj in self._sketch_locked:
             obj.setEnabled(idle)
+        # a hole / fillet / chamfer panel sets the view's pick mode itself (faces / edges) and restores it on close
+        session = getattr(self, "feature_session", None)
+        run2_open = self.sketch_state == "feature" and session is not None and session.kind in RUN2_KINDS
+        if hasattr(self, "_cmb_pick"):
+            self._cmb_pick.setEnabled(not run2_open)
         self.ribbon_dock.setVisible(editing)
         self.sketch_ribbon.setVisible(editing)
         for act in [
@@ -2300,22 +2305,27 @@ class CadMainWindow(QMainWindow):
         return sketches[-1].id if sketches else None
 
     def hole_sketch_id(self) -> str | None:
-        """The sketch Hole... uses: the one selected in Feature History, else the latest sketch no feature uses yet
-        that has hole centres (circles / standalone points), else None (the holes are placed by clicking)."""
+        """The sketch Hole... uses: the one selected in Feature History when it has hole centres (circles /
+        standalone points), else the latest sketch no feature uses yet that has some, else None (the holes are
+        placed by clicking)."""
+
+        def has_centres(f: SketchFeature) -> bool:
+            try:
+                return bool(hole_centers(f))
+            except Exception:
+                log_handled_exception("Hole: reading the hole centres of a sketch failed")
+                return False
+
         sel = self.feature_tree.selected_feature_id()
         feat = self.document.get_feature(sel) if sel else None
-        if isinstance(feat, SketchFeature) and not feat.suppressed:
+        if isinstance(feat, SketchFeature) and not feat.suppressed and has_centres(feat):
             return feat.id
         used = {
             f.sketch_id for f in self.document.features if isinstance(f, (ExtrudeFeature, RevolveFeature, HoleFeature))
         }
         for f in reversed(self.document.features):
-            if isinstance(f, SketchFeature) and not f.suppressed and f.id not in used:
-                try:
-                    if hole_centers(f):
-                        return f.id
-                except Exception:
-                    log_handled_exception("Hole: reading the hole centres of a sketch failed")
+            if isinstance(f, SketchFeature) and not f.suppressed and f.id not in used and has_centres(f):
+                return f.id
         return None
 
     def start_solid_feature(
@@ -2342,8 +2352,7 @@ class CadMainWindow(QMainWindow):
         except (KeyError, ValueError) as exc:
             self._status_label.setText(f"{kind.title()}: {exc}")
             return False
-        self._enter_feature_mode(session, f"{session.feature.name} (new)")
-        return True
+        return self._enter_feature_mode(session, f"{session.feature.name} (new)")
 
     def _start_run2_feature(
         self, kind: str, sketch_id: str | None, edge_index: int | None, value_mm: float | None
@@ -2360,14 +2369,17 @@ class CadMainWindow(QMainWindow):
                 start_edge = edge_index if edge_index is not None else self._selected_edge
                 try:
                     session = SolidFeatureSession(self.document, kind, edge_index=start_edge)
-                except IndexError:  # a stale edge: start with an empty edge list
+                except (IndexError, ValueError):  # a stale edge or one that cannot be picked (a seam): no edges yet
+                    if start_edge is None:
+                        raise
                     session = SolidFeatureSession(self.document, kind)
                 if value_mm is not None and value_mm > 0.0:
                     session.set_fields(**{"radius" if kind == "fillet" else "distance": float(value_mm)})
         except (KeyError, ValueError, TypeError) as exc:
             self._status_label.setText(f"{what}: {exc}")
             return False
-        self._enter_feature_mode(session, f"{session.feature.name} (new)")
+        if not self._enter_feature_mode(session, f"{session.feature.name} (new)"):
+            return False
         if kind == "hole" and session.sketch_id is None:
             self.start_hole_face_pick()  # no sketch with hole centres: place the holes by clicking on a face
         return True
@@ -2386,10 +2398,11 @@ class CadMainWindow(QMainWindow):
         except (KeyError, ValueError, TypeError) as exc:
             self._status_label.setText(f"{feat.name}: {exc}")
             return False
-        self._enter_feature_mode(session, f"Editing {feat.name}")
-        return True
+        return self._enter_feature_mode(session, f"Editing {feat.name}")
 
-    def _enter_feature_mode(self, session: SolidFeatureSession, title: str) -> None:
+    def _enter_feature_mode(self, session: SolidFeatureSession, title: str) -> bool:
+        """Open the panel on ``session``; False (back to idle, nothing changed) when a hole / fillet / chamfer panel
+        could not be filled in."""
         self.feature_session = session
         self.sketch_state = "feature"
         self.feature_picking_face = False
@@ -2398,16 +2411,21 @@ class CadMainWindow(QMainWindow):
         self._feature_title = title
         f = session.feature
         if session.kind in RUN2_KINDS:
-            self._load_run2_panel(session, title)
-            self.inspector.clear_geometry_selection()
-            self._arrow_anchor = None
-            self.feature_dock.show()
-            self.feature_dock.raise_()
-            self._show_pick_model(session)
-            self._update_sketch_ui()
-            self.update_feature_preview()
-            self.feature_panel.focus_value()
-            return
+            try:
+                self._load_run2_panel(session, title)
+                self.inspector.clear_geometry_selection()
+                self._arrow_anchor = None
+                self.feature_dock.show()
+                self.feature_dock.raise_()
+                self._show_pick_model(session)
+                self._update_sketch_ui()
+                self.update_feature_preview()
+                self.feature_panel.focus_value()
+            except Exception:
+                log_handled_exception(f"{title}: opening the feature panel failed")
+                self._back_out_of_feature_mode(session, f"{f.name}: the panel could not be opened (see the log).")
+                return False
+            return True
         sk = self.document.get_feature(session.sketch_id)
         choices = session.axis_choices() if isinstance(f, RevolveFeature) else []
         self.feature_panel.load(
@@ -2434,6 +2452,24 @@ class CadMainWindow(QMainWindow):
         self._update_sketch_ui()
         self.update_feature_preview()
         self.feature_panel.focus_value()
+        return True
+
+    def _back_out_of_feature_mode(self, session: SolidFeatureSession, message: str) -> None:
+        """Opening the panel failed half-way: cancel the session and go back to idle (dock hidden, tree and
+        Inspector unlocked, the document's model shown), then say so."""
+        try:
+            session.cancel()
+        except Exception:
+            log_handled_exception("Feature panel: cancelling the session failed")
+        try:
+            self._exit_feature_mode()
+        except Exception:
+            log_handled_exception("Feature panel: leaving feature mode failed")
+            self.sketch_state = "idle"
+            self.feature_session = None
+            self.feature_dock.hide()
+            self._update_sketch_ui()
+        self._status_label.setText(message)
 
     def _exit_feature_mode(self) -> None:
         if self.feature_picking_face:
@@ -2713,7 +2749,12 @@ class CadMainWindow(QMainWindow):
             msg = res.message.splitlines()[0] if res is not None and res.message else "it cannot be built"
             self._status_label.setText(f"Not applied: {msg}")
             return None
-        fid, label = session.commit(self.document)
+        try:
+            fid, label = session.commit(self.document)
+        except (ValueError, KeyError) as exc:  # e.g. nothing to commit yet / the feature left the document
+            msg = exc.args[0] if exc.args else exc
+            self._status_label.setText(f"Not applied: {msg}")
+            return None  # the panel stays open
         self._exit_feature_mode()
         self.rebuild_document()
         self._commit_document(label)
@@ -2784,8 +2825,23 @@ class CadMainWindow(QMainWindow):
         vp.pick_model_mode = "edges" if edges else "faces"
         vp.set_selection_mode("auto" if edges else "face")
         vp.set_edge_hover_enabled(edges)
+        if edges:
+            vp.hover_edge_filter = self._pickable_edges(session)
         self._apply_body_visibility()
         vp.clear_selection()
+
+    @staticmethod
+    def _pickable_edges(session: SolidFeatureSession) -> frozenset[int] | None:
+        """Edges of the pick model a fillet / chamfer can use (slice S3: ``pickable_edge_indices()``; no seams), or
+        None (every edge) when the session cannot tell."""
+        pickable = getattr(session, "pickable_edge_indices", None)
+        if not callable(pickable):
+            return None
+        try:
+            return frozenset(int(e) for e in pickable())
+        except Exception:
+            log_handled_exception("Fillet / chamfer: listing the pickable edges failed")
+            return None
 
     @staticmethod
     def _pick_shape(session: SolidFeatureSession):
@@ -2831,10 +2887,10 @@ class CadMainWindow(QMainWindow):
 
     @staticmethod
     def _holes_text(n: int) -> str:
-        return f"{n} hole" + ("" if n == 1 else "s")
+        return f"{n} position" + ("" if n == 1 else "s")
 
     def _hole_positions_text(self, session: SolidFeatureSession) -> str:
-        """"Sketch 2: 4 holes" / "On Face #3: 2 holes - click to add" / what to do when none are placed."""
+        """"Sketch 2: 4 positions" / "On Face #3: 2 positions - click to add" / what to do when none are placed."""
         if self.hole_picking_face:
             return "Click a planar face of the model to put the holes on (Esc stops picking)."
         pl = session.placement
@@ -3076,27 +3132,6 @@ class CadMainWindow(QMainWindow):
 
     # -- hole presets ------------------------------------------------------------------------------------------
 
-    def _fill_missing_hole_dims(self, session: SolidFeatureSession) -> None:
-        """A counterbore / countersink needs its dimensions: the preset's for the size, else ones from the hole
-        diameter (only fields that are not set yet)."""
-        f = session.feature
-        want: dict[str, float] = {}
-        if f.hole_type == HoleType.COUNTERBORE and (f.cbore_diameter is None or f.cbore_depth is None):
-            want = {"cbore_diameter": 1.8 * f.diameter.mm, "cbore_depth": f.diameter.mm}
-        elif f.hole_type == HoleType.COUNTERSINK and f.csk_diameter is None:
-            want = {"csk_diameter": 2.0 * f.diameter.mm}
-        if not want:
-            return
-        if f.size and f.fit:
-            try:
-                preset = preset_fields(f.size, f.fit, f.hole_type)
-                want.update({k: v for k, v in preset.items() if k in want})
-            except KeyError:
-                pass
-        missing = {k: v for k, v in want.items() if getattr(f, k) is None}
-        if missing:
-            session.set_fields(**missing)
-
     def apply_hole_preset(self, size: str, fit: str) -> bool:
         """Size / fit chosen in the panel (also again): fill in the preset's dimensions for the hole's type."""
         session = self.feature_session
@@ -3109,22 +3144,18 @@ class CadMainWindow(QMainWindow):
             self._status_label.setText(f"Hole: {exc.args[0] if exc.args else exc}")
             self.feature_panel.refresh_hole_fields(session.feature, self._hole_custom_note(session.feature, session))
             return False
-        self._fill_missing_hole_dims(session)
         self.feature_panel.refresh_hole_fields(session.feature, self._hole_custom_note(session.feature, session))
         self.feature_panel.schedule_preview()
         self._status_label.setText(f"Hole: {size} {FITS.get(fit, fit).lower()} applied.")
         return True
 
     def _on_hole_type_changed(self, hole_type: str) -> None:
-        """Type changed in the panel: a hole still on its preset gets the preset of the new type; a counterbore /
-        countersink gets the dimensions it needs."""
+        """Type changed in the panel: first what the user typed in the other fields (not the counterbore /
+        countersink values the old type showed), then the type alone. The session fills the new type's seat values
+        (an edited hole gets its stored ones back), which the panel reads back."""
         session = self.feature_session
         if self.sketch_state != "feature" or session is None or session.kind != "hole":
             return
-        f = session.feature
-        on_preset = bool(f.size and f.fit and preset_matches(f))
-        # first what the user typed in the other fields (not the counterbore / countersink values the old type
-        # showed), then the type alone; the session fills the new type's values, read back below
         vals = {
             k: v for k, v in self.feature_panel.values().items()
             if k not in ("hole_type", "cbore_diameter", "cbore_depth", "csk_diameter", "csk_angle")
@@ -3132,12 +3163,6 @@ class CadMainWindow(QMainWindow):
         if vals:
             session.set_fields(**vals)
         session.set_fields(hole_type=hole_type)
-        if on_preset:
-            try:
-                session.apply_preset(f.size, f.fit)
-            except KeyError:
-                pass
-        self._fill_missing_hole_dims(session)
         self.feature_panel.refresh_hole_fields(session.feature, self._hole_custom_note(session.feature, session))
         self.feature_panel.schedule_preview()
 
@@ -3157,15 +3182,20 @@ class CadMainWindow(QMainWindow):
         if self.sketch_state != "feature" or session is None or session.kind not in EDGE_KINDS:
             return None
         was_picked = edge_index in self.viewport.picked_edges
-        before = len(session.edge_labels())
+        pickable = self._pickable_edges(session)
+        seam_text = f"Edge #{edge_index} cannot be picked (a seam); click a real edge."
+        if pickable is not None and edge_index not in pickable and not was_picked:
+            self._status_label.setText(seam_text)  # nothing to round, nothing changed
+            return False
+        before = len(self._edge_labels(session))
         try:
             added = session.toggle_edge(edge_index)
         except (IndexError, ValueError, TypeError) as exc:
             self._status_label.setText(f"{session.feature.name}: {exc}")
             return None
-        if not added and not was_picked and len(session.edge_labels()) == before:
+        if not added and not was_picked and len(self._edge_labels(session)) == before:
             # a seam / degenerated edge: nothing to round, nothing changed
-            self._status_label.setText(f"Edge #{edge_index} cannot be picked (a seam); click a real edge.")
+            self._status_label.setText(seam_text)
             return False
         self._edges_changed(session, f"Edge #{edge_index} {'added' if added else 'removed'}")
         return added
@@ -3193,7 +3223,7 @@ class CadMainWindow(QMainWindow):
     def remove_picked_edge(self, row: int) -> bool:
         """The panel's Remove: drop the ``row``-th picked edge."""
         session = self.feature_session
-        if session is None or session.kind not in EDGE_KINDS or not 0 <= row < len(session.edge_labels()):
+        if session is None or session.kind not in EDGE_KINDS or not 0 <= row < len(self._edge_labels(session)):
             return False
         session.remove_edge(row)
         self._edges_changed(session, f"Edge {row + 1} removed")
@@ -3207,8 +3237,17 @@ class CadMainWindow(QMainWindow):
         self._edges_changed(session, "All edges removed")
         return True
 
+    @staticmethod
+    def _edge_labels(session: SolidFeatureSession) -> list[str]:
+        """The picked edges' labels; [] (logged) when the session cannot describe them."""
+        try:
+            return list(session.edge_labels())
+        except Exception:
+            log_handled_exception("Fillet / chamfer: describing the picked edges failed")
+            return []
+
     def _edges_changed(self, session: SolidFeatureSession, status: str) -> None:
-        labels = session.edge_labels()
+        labels = self._edge_labels(session)
         self.feature_panel.set_edges(labels)
         try:
             self.viewport.set_picked_edges(session.picked_edge_indices())
@@ -3217,6 +3256,10 @@ class CadMainWindow(QMainWindow):
         self.feature_panel.schedule_preview()
         self._status_label.setText(f"{status} | {len(labels)} edge{'' if len(labels) == 1 else 's'} picked")
         self._refresh_prompt()
+
+    def _on_viewport_selection_cleared(self) -> None:
+        """No highlighted edge any more: Fillet... / Chamfer... no longer start on the last selected one."""
+        self._selected_edge = None
 
     def _on_edge_hovered(self, edge_index: int) -> None:
         session = self.feature_session

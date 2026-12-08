@@ -108,7 +108,7 @@ def test_hole_from_a_sketch_with_circles_preview_enter_ok_one_undo_step():
     assert win.sketch_state == "feature" and p.kind == "hole" and win.feature_dock.isVisible()
     s = win.feature_session
     assert s.kind == "hole" and s.sketch_id == "sk_2"  # the latest sketch no feature uses, with hole centres
-    assert p.positions_label.text() == "Sketch 2: 2 holes"
+    assert p.positions_label.text() == "Sketch 2: 2 positions"
     assert p.cmb_size.currentText() == "M3" and p.cmb_fit.currentData() == "normal"
     assert p.hole_spins["diameter"].value() == pytest.approx(3.4)
     assert not p.custom_label.text()
@@ -173,7 +173,7 @@ def test_hole_click_placement_on_a_face():
     assert win.hole_picking_face  # still waiting
     win._on_entity_selected(SelectionInfo(kind="face", entity_id=top, display_xy=(1.0, 1.0)))
     assert not win.hole_picking_face and s.placement is not None and s.placement.face_index == top
-    assert p.positions_label.text() == f"On Face #{top}: 0 holes - click to add"
+    assert p.positions_label.text() == f"On Face #{top}: 0 positions - click to add"
     assert s.feature.direction == ExtrudeDirection.REVERSE  # into the body
     assert not p.btn_ok.isEnabled() and "where each hole goes" in p.hint_label.text()
 
@@ -184,13 +184,13 @@ def test_hole_click_placement_on_a_face():
         win._on_entity_selected(SelectionInfo(kind="face", entity_id=top, display_xy=xy))
     placed = [s.placement.plane.to_world(np.asarray(uv)) for uv in s.centers_uv()]
     assert np.allclose(placed, [(10, 10, 10), (30, 10, 10), (20, 5, 10)], atol=1e-6)
-    assert p.positions_label.text() == f"On Face #{top}: 3 holes - click to add"
+    assert p.positions_label.text() == f"On Face #{top}: 3 positions - click to add"
     # a click on another face only gives a hint
     side = _face_at(shape, -1.0, 0.0)
     win._on_entity_selected(SelectionInfo(kind="face", entity_id=side, display_xy=(5.0, 5.0)))
     assert len(s.centers_uv()) == 3 and f"click on face #{top}" in win._status_label.text()
     p.btn_remove_last.click()
-    assert len(s.centers_uv()) == 2 and p.positions_label.text().endswith("2 holes - click to add")
+    assert len(s.centers_uv()) == 2 and p.positions_label.text().endswith("2 positions - click to add")
     p.btn_clear_positions.click()
     assert s.centers_uv() == [] and not p.btn_clear_positions.isEnabled()
     assert win.add_hole_center_world((10.0, 10.0, 10.0)) and win.place_hole_at_display(*world_to_display(cam, (30.0, 10.0, 10.0)))
@@ -542,7 +542,242 @@ def test_hole_in_the_tree_and_inspector():
             w = it.widget() if it is not None else None
             if w is not None and hasattr(w, "text") and callable(w.text):
                 texts.append(w.text())
-    assert "Hole:" in texts and "Through All" in texts and "Sketch 2" in texts
+    assert "Hole:" in texts and "Through All" in texts and "Sketch 2: 2 positions" in texts
     assert any("Double-click" in t for t in texts)
-    assert any(t.startswith("2 x ") for t in texts)  # describe_hole with the hole count
+    # the summary has no count: the positions are counted as positions (the build cuts only holes on the body)
+    assert any(t.startswith("M3 clearance (normal), ") for t in texts)
+    assert "M3 clearance (normal)" in texts  # the Preset: row while the dimensions are the preset's
+    win.close()
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Fix round: review findings
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def _custom_counterbore_doc() -> PartDocument:
+    doc = _plate(holes=True)
+    doc.add_feature(HoleFeature(
+        "hole_1", "Hole 1", "sk_2", Length.from_mm(3.4), Length.from_mm(5.0), hole_type=HoleType.COUNTERBORE,
+        cbore_diameter=Length.from_mm(7.0), cbore_depth=Length.from_mm(2.0), standard="iso_metric", size="M3",
+        fit="normal",
+    ))
+    return doc
+
+
+def test_type_round_trip_on_an_edited_custom_counterbore_keeps_its_values():
+    win = _window(_custom_counterbore_doc())
+    before = win.document.to_dict()
+    depth = win.doc_history.undo_depth
+    assert win.edit_solid_feature("hole_1")
+    p, s = win.feature_panel, win.feature_session
+    p.cmb_hole_type.setCurrentIndex(p.cmb_hole_type.findData("simple"))
+    p.cmb_hole_type.setCurrentIndex(p.cmb_hole_type.findData("counterbore"))
+    assert s.feature.cbore_diameter.mm == pytest.approx(7.0) and s.feature.cbore_depth.mm == pytest.approx(2.0)
+    assert p.hole_spins["cbore_diameter"].value() == pytest.approx(7.0)
+    assert p.hole_spins["cbore_depth"].value() == pytest.approx(2.0)
+    assert not s.dirty
+    assert win.commit_solid_feature() == "hole_1"
+    assert win.doc_history.undo_depth == depth and win.document.to_dict() == before
+    win.close()
+
+
+def test_a_typed_diameter_survives_a_type_change_inside_the_debounce():
+    win = _window(_plate(holes=True))
+    assert win.start_solid_feature("hole", "sk_2")
+    p, s = win.feature_panel, win.feature_session
+    _type_value(p.hole_spins["diameter"], "5")
+    p.cmb_hole_type.setCurrentIndex(p.cmb_hole_type.findData("counterbore"))
+    assert s.feature.hole_type == HoleType.COUNTERBORE
+    assert s.feature.diameter.mm == pytest.approx(5.0) and p.hole_spins["diameter"].value() == pytest.approx(5.0)
+    win.cancel_solid_feature()
+    win.close()
+
+
+def test_a_custom_hole_choosing_only_a_size_applies_that_size_with_the_default_fit():
+    doc = _plate(holes=True)
+    doc.add_feature(HoleFeature("hole_1", "Hole 1", "sk_2", Length.from_mm(4.0)))
+    win = _window(doc)
+    assert win.edit_solid_feature("hole_1")
+    p, s = win.feature_panel, win.feature_session
+    assert p.cmb_size.currentData() == "__other__" and p.cmb_fit.currentData() == "__other__"
+    # choosing "(custom)" itself changes nothing
+    p.cmb_size.activated.emit(p.cmb_size.currentIndex())
+    assert not s.dirty and s.feature.diameter.mm == pytest.approx(4.0)
+    i = p.cmb_size.findData("M5")
+    p.cmb_size.setCurrentIndex(i)
+    p.cmb_size.activated.emit(i)
+    assert s.feature.size == "M5" and s.feature.fit == "normal" and preset_matches(s.feature)
+    assert p.cmb_size.currentData() == "M5" and p.cmb_fit.currentData() == "normal"
+    assert p.hole_spins["diameter"].value() == pytest.approx(s.feature.diameter.mm) and not p.custom_label.text()
+    win.cancel_solid_feature()
+    win.close()
+
+
+def test_a_commit_that_raises_keeps_the_panel_open_with_a_status_message(monkeypatch):
+    win = _window(_plate(holes=True))
+    assert win.start_solid_feature("hole", "sk_2")
+    p, s = win.feature_panel, win.feature_session
+    win.update_feature_preview()
+    depth = win.doc_history.undo_depth
+
+    def boom(*_a, **_k):
+        raise ValueError("Feature id 'hole_1' already exists")
+
+    monkeypatch.setattr(s, "commit", boom)
+    assert win.commit_solid_feature() is None
+    assert win.sketch_state == "feature" and win.feature_session is s
+    assert win._status_label.text().startswith("Not applied: Feature id")
+    assert win.doc_history.undo_depth == depth
+    monkeypatch.undo()
+    win.cancel_solid_feature()
+    win.close()
+
+
+def test_edges_are_drawn_and_pickable_while_picking_edges_in_shaded_mode():
+    win = _window(_plate())
+    vp = win.viewport
+    vp.set_display_mode("shaded")
+    win._apply_body_visibility()
+    assert not vp._edge_actor.GetVisibility()
+    assert win.start_solid_feature("fillet")
+    assert vp._edge_actor.GetVisibility() and vp._pick_target_visible(vp._edge_actor)
+    win.toggle_picked_edge(0)
+    win.update_feature_preview()  # the preview is shown: the edges stay drawn on top
+    assert vp.preview_active and vp._edge_actor.GetVisibility()
+    win.cancel_solid_feature()
+    assert not vp._edge_actor.GetVisibility()
+    win.close()
+
+
+def test_the_pick_combo_is_locked_while_a_run2_panel_is_open():
+    win = _window(_plate(holes=True))
+    assert win._cmb_pick.isEnabled()
+    for kind in ("hole", "fillet", "chamfer"):
+        assert win.start_solid_feature(kind)
+        assert not win._cmb_pick.isEnabled()
+        win.cancel_solid_feature()
+        assert win._cmb_pick.isEnabled()
+    win.close()
+
+
+def test_the_selected_edge_is_forgotten_when_its_highlight_is_cleared():
+    win = _window(_plate(holes=True))
+    win._on_entity_selected(SelectionInfo(kind="edge", entity_id=0, display_xy=(1.0, 1.0)))
+    assert win._selected_edge == 0
+    assert win.start_solid_feature("extrude", "sk_2")  # opening Extrude clears the view's selection
+    win.cancel_solid_feature()
+    assert win._selected_edge is None
+    assert win.start_solid_feature("fillet")
+    assert win.feature_session.picked_edge_indices() == []
+    win.cancel_solid_feature()
+    win.close()
+
+
+def test_inspector_preset_row_says_custom_once_the_dimensions_differ():
+    doc = _plate(holes=True)
+    doc.add_feature(HoleFeature("hole_1", "Hole 1", "sk_2", Length.from_mm(4.0), standard="iso_metric", size="M3",
+                                fit="normal"))
+    win = _window(doc)
+    win.inspector.set_feature(win.document, win.document.get_feature("hole_1"))
+    form = win.inspector._form_layout
+    texts = []
+    for r in range(form.rowCount()):
+        it = form.itemAt(r, form.ItemRole.FieldRole)
+        w = it.widget() if it is not None else None
+        if w is not None and hasattr(w, "text") and callable(w.text):
+            texts.append(w.text())
+    assert "custom (was M3 clearance (normal))" in texts
+    win.close()
+
+
+def test_hover_skips_edges_that_cannot_be_picked(monkeypatch):
+    win = _window(_plate())
+    assert win.start_solid_feature("fillet")
+    vp, s = win.viewport, win.feature_session
+    assert vp.hover_edge_filter == frozenset(s.pickable_edge_indices())
+    vp.hover_edge_filter = frozenset({1})
+    monkeypatch.setattr(vp, "pick_entity", lambda *a, **k: SelectionInfo(kind="edge", entity_id=0))
+    assert vp.hover_at(5.0, 5.0) == -1 and vp.hover_edge is None
+    monkeypatch.setattr(vp, "pick_entity", lambda *a, **k: SelectionInfo(kind="edge", entity_id=1))
+    assert vp.hover_at(5.0, 5.0) == 1 and vp.hover_edge == 1
+    monkeypatch.undo()
+    win.cancel_solid_feature()
+    assert vp.hover_edge_filter is None
+    win.close()
+
+
+def test_a_panel_that_fails_to_load_backs_out_to_idle(monkeypatch):
+    from cad_core.modeling.feature_edit import SolidFeatureSession
+
+    win = _window(_plate())
+    before = win.document.to_dict()
+
+    def boom(self):
+        raise RuntimeError("edge labels failed")
+
+    monkeypatch.setattr(SolidFeatureSession, "edge_labels", boom)
+    assert not win.start_solid_feature("fillet")
+    assert win.sketch_state == "idle" and win.feature_session is None
+    assert not win.feature_dock.isVisibleTo(win)
+    assert win.feature_tree.isEnabled() and win.inspector.isEnabled() and win.act_fillet.isEnabled()
+    assert "could not be opened" in win._status_label.text()
+    assert win.viewport.pick_model_mode == "" and win.document.to_dict() == before
+    monkeypatch.undo()
+    assert win.start_solid_feature("fillet")  # works again
+    win.cancel_solid_feature()
+    win.close()
+
+
+def test_fillet_started_on_an_edge_that_cannot_be_picked_opens_with_no_edges(monkeypatch):
+    from cad_core.modeling import feature_edit
+
+    win = _window(_plate())
+    real = feature_edit.SolidFeatureSession
+
+    class Refusing(real):
+        def __init__(self, *a, edge_index=None, **k):
+            if edge_index is not None:
+                raise ValueError(f"Edge #{edge_index} cannot be picked (a seam)")
+            super().__init__(*a, **k)
+
+    import ui_desktop.main_window as mw
+
+    monkeypatch.setattr(mw, "SolidFeatureSession", Refusing)
+    assert win.start_solid_feature("fillet", edge_index=3)
+    assert win.sketch_state == "feature" and win.feature_session.picked_edge_indices() == []
+    assert "Click the edges" in win.feature_panel.hint_label.text()
+    win.cancel_solid_feature()
+    win.close()
+
+
+def test_hole_with_a_sketch_without_centres_selected_uses_the_sketch_with_centres():
+    win = _window(_plate(holes=True))
+    win.feature_tree.tree.setCurrentItem(win.feature_tree.item_for_feature("sk_1"))
+    assert win.feature_tree.selected_feature_id() == "sk_1"
+    assert win.hole_sketch_id() == "sk_2"
+    win.feature_tree.tree.setCurrentItem(win.feature_tree.item_for_feature("sk_2"))
+    assert win.hole_sketch_id() == "sk_2"
+    win.close()
+    win = _window(_plate())
+    win.feature_tree.tree.setCurrentItem(win.feature_tree.item_for_feature("sk_1"))
+    assert win.hole_sketch_id() is None  # the plate's own sketch has no hole centres: click placement
+    win.close()
+
+
+def test_a_click_on_an_edge_that_cannot_be_picked_only_gives_a_hint(monkeypatch):
+    win = _window(_plate())
+    assert win.start_solid_feature("fillet")
+    s = win.feature_session
+
+    def refuse(*_a, **_k):
+        raise AssertionError("toggle_edge must not be called for a seam")
+
+    monkeypatch.setattr(s, "pickable_edge_indices", lambda: [1, 2])
+    monkeypatch.setattr(s, "toggle_edge", refuse)
+    win._on_entity_selected(SelectionInfo(kind="edge", entity_id=0, display_xy=(1.0, 1.0)))
+    assert "cannot be picked" in win._status_label.text() and win.feature_panel.edge_list.count() == 0
+    assert win.sketch_state == "feature"
+    monkeypatch.undo()
+    win.cancel_solid_feature()
     win.close()

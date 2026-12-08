@@ -59,6 +59,9 @@ HOLE_DIRECTION_LABELS = ((ExtrudeDirection.NORMAL, "Normal"), (ExtrudeDirection.
 #: Hole length fields (spin box key = HoleFeature field)
 HOLE_LENGTH_FIELDS = ("diameter", "depth", "cbore_diameter", "cbore_depth", "csk_diameter")
 EDGE_HINT = "Click edges to add / remove them; click a face to add all its edges"
+#: The preset the other combo takes when a custom hole gets a size or a fit
+DEFAULT_SIZE = "M3"
+DEFAULT_FIT = "normal"
 RUN2_KINDS = ("hole", "fillet", "chamfer")
 
 
@@ -285,8 +288,8 @@ class SolidFeaturePanel(QWidget):
             spin.valueChanged.connect(self._changed)
         self.chk_drill_point.toggled.connect(self._changed)
         self.cmb_hole_type.currentIndexChanged.connect(self._on_hole_type)
-        self.cmb_size.activated.connect(self._on_preset)
-        self.cmb_fit.activated.connect(self._on_preset)
+        self.cmb_size.activated.connect(lambda *_: self._on_preset(self.cmb_size))
+        self.cmb_fit.activated.connect(lambda *_: self._on_preset(self.cmb_fit))
         self.edge_list.currentRowChanged.connect(lambda _row: self._update_edge_buttons())
         self._has_placement = False
         # run 2: fields the user changed since the last (re)load; only these are sent (``values``)
@@ -470,7 +473,7 @@ class SolidFeaturePanel(QWidget):
         cmb.setCurrentIndex(idx)
 
     def set_positions(self, text: str, *, can_place: bool | None = None, has_placement: bool | None = None) -> None:
-        """The hole positions line ("Sketch 2: 4 holes" / "On Face #3: 2 holes - click to add")."""
+        """The hole positions line ("Sketch 2: 4 positions" / "On Face #3: 2 positions - click to add")."""
         if can_place is not None:
             self._can_place = can_place
         if has_placement is not None:
@@ -542,9 +545,20 @@ class SolidFeaturePanel(QWidget):
         self._update_rows()
         self.hole_type_changed.emit(str(self.cmb_hole_type.currentData()))
 
-    def _on_preset(self, *_: object) -> None:
+    def _on_preset(self, chosen: QComboBox | None = None, *_: object) -> None:
+        """Size or fit chosen: apply that preset. Choosing "(custom)" itself changes nothing; when only the other
+        combo still shows "(custom)" (a hole with no preset), it takes the default (M3 / normal) so the preset
+        applied is the one the combos show."""
+        if self._loading:
+            return
+        if chosen is not None and chosen.currentData() == "__other__":
+            return
+        if self.cmb_size.currentData() == "__other__":
+            self._set_preset_combo(self.cmb_size, DEFAULT_SIZE if DEFAULT_SIZE in SIZES else SIZES[0], "")
+        if self.cmb_fit.currentData() == "__other__":
+            self._set_preset_combo(self.cmb_fit, DEFAULT_FIT if DEFAULT_FIT in FITS else next(iter(FITS)), "")
         size, fit = self.cmb_size.currentData(), self.cmb_fit.currentData()
-        if self._loading or size == "__other__" or fit == "__other__":
+        if size == "__other__" or fit == "__other__":
             return
         self.preset_requested.emit(str(size), str(fit))
 

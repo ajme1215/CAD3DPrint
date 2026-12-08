@@ -333,6 +333,7 @@ class CadViewportWidget(QWidget):
     arrow_dragged = Signal(float, float)  # mouse move while the arrow is held
     arrow_released = Signal(float, float)  # left release ending an arrow drag
     edge_hovered = Signal(int)  # Phase 3B run 2: edge under the cursor while picking edges (-1: none)
+    selection_cleared = Signal()  # the face / edge selection highlight was removed
 
     def __init__(self, parent: QWidget | None = None, *, init_vtk: bool = True) -> None:
         super().__init__(parent)
@@ -521,6 +522,8 @@ class CadViewportWidget(QWidget):
         self.picked_edges: tuple[int, ...] = ()
         self.hover_edge: int | None = None
         self.edge_hover_enabled = False
+        # edges the hover may highlight (None: every edge); e.g. no seams while picking fillet / chamfer edges
+        self.hover_edge_filter: frozenset[int] | None = None
         self._hover_pos: tuple[float, float] | None = None
         self._hover_timer = QTimer(self)
         self._hover_timer.setSingleShot(True)
@@ -712,6 +715,8 @@ class CadViewportWidget(QWidget):
         sketching = self.sketch_input_enabled
         faces_on = self._display_mode in ("shaded_edges", "shaded")
         edges_on = self._display_mode in ("shaded_edges", "wireframe")
+        if self.pick_model_mode == "edges":
+            edges_on = True  # fillet / chamfer edge picking: the edges are drawn (and pickable) in every mode
         if (sketching and not self.show_bodies_while_sketching) or not self.model_visible:
             faces_on = edges_on = False
         preview = self.preview_active and self.model_visible  # a hidden body stays hidden in the preview too
@@ -862,6 +867,7 @@ class CadViewportWidget(QWidget):
         self._hl_face_actor.VisibilityOff()
         self._hl_edge_actor.VisibilityOff()
         self._render()
+        self.selection_cleared.emit()
 
     @property
     def has_model(self) -> bool:
@@ -907,7 +913,7 @@ class CadViewportWidget(QWidget):
         if not (self.preview_active and self.pick_model_mode and self.model_visible):
             return False
         if actor is self._edge_actor:
-            return self._display_mode in ("shaded_edges", "wireframe")
+            return self._display_mode in ("shaded_edges", "wireframe") or self.pick_model_mode == "edges"
         return True
 
     def pick_entity(
@@ -1016,6 +1022,7 @@ class CadViewportWidget(QWidget):
         """Hover pre-highlight of edges on mouse move (only while edges are picked: picking on every move costs)."""
         self.edge_hover_enabled = bool(enabled)
         if not enabled:
+            self.hover_edge_filter = None
             self._hover_timer.stop()
             self._hover_pos = None
             self.set_hover_edge(None)
@@ -1036,6 +1043,8 @@ class CadViewportWidget(QWidget):
         """Pick the edge under display pixel (x, y) and pre-highlight it; returns its index (-1: none)."""
         sel = self.pick_entity(x, y, edges=True, faces=False)
         edge = sel.entity_id if sel.kind == "edge" else -1
+        if edge >= 0 and self.hover_edge_filter is not None and edge not in self.hover_edge_filter:
+            edge = -1  # an edge that cannot be picked (a seam): no pre-highlight
         changed = (None if edge < 0 else edge) != self.hover_edge
         self.set_hover_edge(edge)
         if changed:

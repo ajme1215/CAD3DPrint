@@ -39,7 +39,7 @@ from cad_core.modeling.features import (
     SketchFeature,
 )
 from cad_core.modeling.hole_ops import describe_hole, hole_centers
-from cad_core.modeling.hole_standards import FITS
+from cad_core.modeling.hole_standards import FITS, preset_matches, size_label
 from cad_core.modeling.operations import EdgeInfo, FaceInfo
 from cad_core.units import Angle, DocumentUnits, Length
 
@@ -395,13 +395,15 @@ class PropertyInspectorWidget(QWidget):
                 count = len(hole_centers(sk))
             except Exception:
                 count = None
-        summary = QLabel(describe_hole(feat, count, self._units), self._form_widget)
+        # the count is of positions: the build cuts only the holes that touch the body (its status says how many)
+        summary = QLabel(describe_hole(feat, None, self._units), self._form_widget)
         summary.setWordWrap(True)
         self._form_layout.addRow("Hole:", summary)
         where = sk.name if sk is not None else f"{feat.sketch_id} (missing)"
+        if count is not None:
+            where += f": {count} position" + ("" if count == 1 else "s")
         self._form_layout.addRow("Positions:", QLabel(where, self._form_widget))
-        preset = f"{feat.size} {FITS.get(feat.fit, feat.fit).lower()}".strip() if feat.size else "custom"
-        self._form_layout.addRow("Preset:", QLabel(preset, self._form_widget))
+        self._form_layout.addRow("Preset:", QLabel(self._hole_preset_text(feat), self._form_widget))
         self._form_layout.addRow("Diameter:", QLabel(self._units.format_length(feat.diameter.mm), self._form_widget))
         if feat.extent == ExtrudeExtent.THROUGH_ALL:
             depth = "Through All"
@@ -419,6 +421,22 @@ class PropertyInspectorWidget(QWidget):
         hint.setWordWrap(True)
         hint.setStyleSheet("color:#9AA5B1; font-style:italic;")
         self._form_layout.addRow("", hint)
+
+    @staticmethod
+    def _hole_preset_text(feat: HoleFeature) -> str:
+        """"M3 clearance (normal)" while the dimensions are that preset's, "custom (was M3 clearance (normal))" once
+        they differ, "custom" when the hole has no preset."""
+        if not (feat.size and feat.fit):
+            return "custom"
+        try:
+            label = size_label(feat.size, feat.fit)
+        except KeyError:
+            label = f"{feat.size} {FITS.get(feat.fit, feat.fit).lower()}"
+        try:
+            matches = preset_matches(feat)
+        except Exception:
+            matches = False
+        return label if matches else f"custom (was {label})"
 
     def _build_boolean_fields(self, feat: BooleanFeature) -> None:
         cmb_op = QComboBox(self._form_widget)
