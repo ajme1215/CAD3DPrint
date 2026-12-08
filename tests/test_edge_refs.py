@@ -822,6 +822,44 @@ def test_hole_rim_fillet_survives_a_new_hole_size_and_a_counterbore():
     assert rim_circle(res.shape, 4.5, 8.0)
 
 
+def standoff_doc() -> PartDocument:
+    """The R5 x 4 boss on the plate with a 3 mm x 3 mm deep hole at its centre (sketch linked to the boss top), and
+    an R0.3 fillet (``fil``) on the hole rim."""
+    doc = boss_doc(5.0)
+    res = build(doc)
+    top = next(r for r in res.face_refs.values() if (r.feature_id, r.role) == ("ex_boss", "end_cap"))
+    add_circle_sketch(doc, "sk_h", top, (20.0, 15.0, 9.0), 1.5)
+    doc.add_feature(HoleFeature("hole_1", "Hole 1", "sk_h", Length.from_mm(3.0), depth=Length.from_mm(3.0)))
+    rim = pick(doc, "circle", radius=1.5, z=9.0)
+    assert [(f.feature_id, f.role) for f in rim.linked_faces] == [("ex_boss", "end_cap")]
+    add_fillet(doc, "fil", [rim], 0.3)
+    res = build(doc)
+    assert rim_circle(res.shape, 1.8, 9.0) and rim_circle(res.shape, 5.0, 9.0)
+    return doc
+
+
+def test_standoff_hole_rim_fillet_follows_a_bigger_hole():
+    doc = standoff_doc()
+    doc.get_feature("hole_1").diameter = Length.from_mm(4.0)
+    res = build(doc)
+    assert "Filleted 1 edge" in status(res, "fil").message
+    assert rim_circle(res.shape, 2.3, 9.0)  # on the new R2 rim
+    assert rim_circle(res.shape, 5.0, 9.0)  # the boss's outer rim stays sharp
+
+
+@pytest.mark.parametrize("how", ["suppress", "delete"])
+def test_standoff_without_its_hole_does_not_round_the_outer_rim(how):
+    doc = standoff_doc()
+    if how == "suppress":
+        doc.set_suppressed("hole_1", True)
+    else:
+        doc.remove_feature("hole_1")
+    res = doc.rebuild()
+    st = status(res, "fil")
+    assert not st.success and st.message.startswith("The picked edge no longer exists")
+    assert rim_circle(res.shape, 5.0, 9.0) and not faces_of(res.shape, "Torus")  # the outer rim is not rounded
+
+
 def test_rim_on_a_face_with_two_concentric_circles_is_reported_missing_when_its_radius_changes():
     doc = plate_doc(5.0)
     ref = top_face_ref(doc)

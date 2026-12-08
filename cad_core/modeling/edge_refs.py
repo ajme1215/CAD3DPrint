@@ -33,10 +33,13 @@ Details of the rules:
 - Rule 2 tries each linked face identified on the body in turn (a missing ``FaceMatcher`` skips it); the edge must
   have the same curve kind, radius (circles, within ``EDGE_MATCH_TOL_MM``) and points (within ``EDGE_MATCH_TOL_MM``,
   either orientation) as the moved pick-time edge.
-  When no edge matches exactly, a circle / arc reference takes the circle of that face (full circle or arc like
-  the pick-time one) centred on the moved pick-time centre, with the face's normal as axis, whatever its radius: a
-  hole rim keeps its fillet when the hole's size or type changes (with a counterbore: the counterbore's rim, the
-  circle on that face). Several such circles (concentric circles on one face): ambiguous, reported missing.
+  When no edge matches exactly, a hole-like circle / arc reference takes the circle of that face (full circle or
+  arc like the pick-time one) centred on the moved pick-time centre, with the face's normal as axis, whatever its
+  radius: a hole rim keeps its fillet when the hole's size or type changes (with a counterbore: the counterbore's
+  rim, the circle on that face). Hole-like: the moved centre is off the face's material now (a suppressed hole:
+  on material -> missing), and of the face's circles around it the one nearest in radius to the pick-time circle
+  must have the face's material just outside it (a hole rim, not a boss's or ring's outer rim). Otherwise, or on
+  a tie: reported missing.
 - Rule 3 skips edges touching an identified face the reference does not name: such an edge is not the picked one
   (e.g. the base circle of a boss that moved to where a chamfer's edge was).
 - Points are compared at the start / middle / end parameter of the edge; a full circle is compared by its centre,
@@ -53,11 +56,13 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 from OCP.BRep import BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Curve
+from OCP.BRepClass import BRepClass_FaceClassifier
 from OCP.GeomAbs import GeomAbs_Circle, GeomAbs_Line
-from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
+from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_IN, TopAbs_ON
 from OCP.TopExp import TopExp
-from OCP.TopoDS import TopoDS, TopoDS_Edge, TopoDS_Shape
+from OCP.TopoDS import TopoDS, TopoDS_Edge, TopoDS_Face, TopoDS_Shape
 from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape, TopTools_IndexedMapOfShape
+from OCP.gp import gp_Pnt
 
 from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.errors import FeatureError
@@ -226,6 +231,7 @@ class _Topology:
         fmap = TopTools_IndexedMapOfShape()
         TopExp.MapShapes_s(shape, TopAbs_FACE, fmap)
         self.face_count = fmap.Extent()
+        self.faces: list[TopoDS_Face] = [TopoDS.Face_s(fmap.FindKey(i)) for i in range(1, self.face_count + 1)]
         ef_map = TopTools_IndexedDataMapOfShapeListOfShape()
         TopExp.MapShapesAndAncestors_s(shape, TopAbs_EDGE, TopAbs_FACE, ef_map)
         self.edges: list[TopoDS_Edge] = []
@@ -493,11 +499,15 @@ def _rule_one_face(
 ) -> tuple[list[int], bool]:
     """Rule 2: (an edge of a linked face at the pick-time position moved with that face, ambiguous?).
 
-    First an exact match (curve kind, radius, points) on any linked face; then, for a circle / arc, the circle of
-    the same face (full circle or arc like the pick-time one) whose centre is the pick-time centre moved with the
-    face and whose axis is the face's normal, whatever its radius (a hole rim after the hole's size or type
-    changed: with a counterbore that is the counterbore's rim, the circle on that face). Several such circles
-    (concentric circles on one face) or moves that disagree: ambiguous.
+    First an exact match (curve kind, radius, points) on any linked face; then, for a HOLE-LIKE circle / arc rim
+    only, the circle of the same face (full circle or arc like the pick-time one) whose centre is the pick-time
+    centre moved with the face and whose axis is the face's normal, whatever its radius (a hole rim after the
+    hole's size or type changed: with a counterbore that is the counterbore's rim, the circle on that face).
+    Hole-like: the moved centre is off the face's material now, and among the circles of that face around it, the
+    one nearest in radius to the pick-time circle has the face's material just outside it (a hole rim; on a
+    ring-shaped face, a picked outer rim whose radius changed stays nearest to the outer rim, so it is not handed
+    to the inner one). Anything else (no candidate, a tie, or moves that disagree) is missing, never a guess: e.g.
+    a suppressed hole (its centre is on material again) does not hand its fillet to a concentric outer rim.
     """
     candidates: list[tuple[FaceRef, list[int], list[np.ndarray]]] = []
     for face in ref.linked_faces:
@@ -524,15 +534,20 @@ def _rule_one_face(
     center = _circle_center(want, closed)
     if center is None:
         return [], False
+    r_pick = ref.radius_mm if ref.radius_mm is not None else float(np.linalg.norm(want[0] - center))
     for face, faces, _maps in candidates:
         moved_centers = _mappings(face, center[None, :], matchers) or []
         m = find_matcher(matchers.get(face.feature_id, []), face.role, face.entity_id)
         normal = np.asarray(m.descriptor.plane.normal, dtype=np.float64) if m is not None else None
         hits = set()
         for moved in moved_centers:
+            if any(_on_material(topo.faces[fi], moved[0]) for fi in faces):
+                return [], True  # not a hole any more (e.g. the hole was suppressed): never another rim
+            # every concentric circle on the face: (radius gap to the pick-time circle, edge, hole rim?)
+            rings: list[tuple[float, int, bool]] = []
             for fi in faces:
                 for ei in topo.face_edges.get(fi, []):
-                    if not topo.usable[ei]:
+                    if not topo.usable[ei] or any(ei == r[1] for r in rings):
                         continue
                     g = topo.geom(ei)
                     if g.kind != "circle" or g.center is None or g.axis is None or g.closed != closed:
@@ -541,12 +556,38 @@ def _rule_one_face(
                         continue
                     if normal is not None and abs(float(g.axis @ normal)) < 1.0 - 1e-6:
                         continue
-                    hits.add(ei)
+                    assert g.radius is not None
+                    # hole rim: material just outside it (not e.g. the outer rim of a boss / ring)
+                    rings.append((abs(g.radius - r_pick), ei, _material_outside(topo.faces[fi], g)))
+            rings.sort()
+            if not rings or not rings[0][2]:
+                continue
+            if len(rings) > 1 and rings[1][0] - rings[0][0] <= EDGE_MATCH_TOL_MM:
+                return [], True  # two circles as near in size: never a guess
+            hits.add(rings[0][1])
         if len(hits) > 1:
             return [], True
         if hits:
             return [hits.pop()], False
     return [], False
+
+
+def _on_material(face: TopoDS_Face, point: np.ndarray) -> bool:
+    """Is ``point`` (on the face's plane) inside the face or on its boundary?"""
+    pnt = gp_Pnt(float(point[0]), float(point[1]), float(point[2]))
+    return BRepClass_FaceClassifier(face, pnt, EDGE_MATCH_TOL_MM).State() in (TopAbs_IN, TopAbs_ON)
+
+
+def _material_outside(face: TopoDS_Face, g: _EdgeGeom) -> bool:
+    """Does ``face`` have material just outside circle ``g`` (a hole rim), toward the circle's middle point?"""
+    assert g.center is not None and g.radius is not None
+    d = g.points[1] - g.center
+    norm = float(np.linalg.norm(d))
+    if norm <= 1e-12:
+        return False
+    q = g.center + d / norm * (g.radius + max(1e-3, 1e-3 * g.radius))
+    pnt = gp_Pnt(float(q[0]), float(q[1]), float(q[2]))
+    return BRepClass_FaceClassifier(face, pnt, 1e-7).State() == TopAbs_IN
 
 
 def _rule_geometry(
