@@ -147,9 +147,13 @@ def _plane_from(o: np.ndarray, n: np.ndarray, x: np.ndarray, name: str) -> Sketc
 
 def _profile_center(profile: Sequence[TopoDS_Face]) -> np.ndarray | None:
     """Area centroid of the profile faces (on the sketch plane), or None for an empty profile."""
+    # SurfaceProperties_s overwrites the GProp_GProps it is given, so each face gets its own and they are added up
+    # (else a profile of several separate loops would give only the last loop's centroid).
     props = GProp_GProps()
     for face in profile:
-        BRepGProp.SurfaceProperties_s(face, props)
+        face_props = GProp_GProps()
+        BRepGProp.SurfaceProperties_s(face, face_props)
+        props.Add(face_props)
     if props.Mass() <= 1e-12:
         return None
     c = props.CentreOfMass()

@@ -37,7 +37,7 @@ from cad_core.modeling.operations import (
     get_indexed_faces,
     select_edges,
 )
-from cad_core.modeling.edge_refs import resolve_edge_refs
+from cad_core.modeling.edge_refs import describe_edge_ref, resolve_edge_refs
 from cad_core.modeling.errors import FeatureError
 from cad_core.modeling.hole_ops import build_hole
 from cad_core.modeling.planes import SketchPlane
@@ -324,8 +324,8 @@ class PartDocument:
                     target = bodies.get(feat.body_name)
                     if target is None:
                         raise FeatureError(f"Body '{feat.body_name}' not found")
-                    edges, warning = self._feature_edges(feat, target, descriptors)
-                    bodies[feat.body_name] = apply_fillet(target, edges, feat.radius.mm)
+                    edges, warning, labels = self._feature_edges(feat, target, descriptors)
+                    bodies[feat.body_name] = apply_fillet(target, edges, feat.radius.mm, labels)
                     active_body_name = feat.body_name
                     msg = f"Filleted {len(edges)} edge(s) at R={feat.radius.mm:.3f} mm"
 
@@ -333,8 +333,8 @@ class PartDocument:
                     target = bodies.get(feat.body_name)
                     if target is None:
                         raise FeatureError(f"Body '{feat.body_name}' not found")
-                    edges, warning = self._feature_edges(feat, target, descriptors)
-                    bodies[feat.body_name] = apply_chamfer(target, edges, feat.distance.mm)
+                    edges, warning, labels = self._feature_edges(feat, target, descriptors)
+                    bodies[feat.body_name] = apply_chamfer(target, edges, feat.distance.mm, labels)
                     active_body_name = feat.body_name
                     msg = f"Chamfered {len(edges)} edge(s) at {feat.distance.mm:.3f} mm"
 
@@ -494,12 +494,15 @@ class PartDocument:
 
     def _feature_edges(
         self, feat: FilletFeature | ChamferFeature, target: TopoDS_Shape, descriptors: dict[str, list[FaceMatcher]]
-    ) -> tuple[list[Any], str]:
-        """(edges of ``target``, warning) a fillet / chamfer works on.
+    ) -> tuple[list[Any], str, list[str] | None]:
+        """(edges of ``target``, warning, edge labels) a fillet / chamfer works on.
 
         ``PICKED``: its ``edge_refs`` found again on ``target`` (``resolve_edge_refs`` with the face provenance of
         ``target`` from the features built so far); missing edges are skipped with a warning, and none found is a
         ``FeatureError``. Other selectors: ``select_edges`` as before (indices / geometric predicates).
+
+        The labels (``PICKED`` only, else None) name each edge in words, parallel to the edges, so a fillet / chamfer
+        that OpenCascade refuses can say which picked edge is the problem.
         """
         if feat.edge_selector != EdgeSelector.PICKED:
             edges = select_edges(
@@ -508,7 +511,7 @@ class PartDocument:
                 explicit_indices=feat.edge_indices,
                 z_mm=feat.z_plane.mm if feat.z_plane is not None else None,
             )
-            return edges, ""
+            return edges, "", None
         if not feat.edge_refs:
             raise FeatureError("No edges picked: click the edges to round / chamfer")
         built = [f.id for f in self.features if f.id in descriptors]
@@ -526,7 +529,11 @@ class PartDocument:
         warning = ""
         if res.missing:
             warning = f"{len(res.missing)} of {total} picked edges not found - skipped"
-        return res.edges, warning
+        labels: list[str] | None = None
+        if len(res.sources) == len(res.edges):
+            names = {f.id: f.name for f in self.features}
+            labels = [describe_edge_ref(feat.edge_refs[s], names) for s in res.sources]
+        return res.edges, warning, labels
 
     @staticmethod
     def _safe_matchers(feat: Feature, make: Callable[[], list[FaceMatcher]]) -> list[FaceMatcher]:
