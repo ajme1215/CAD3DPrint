@@ -793,3 +793,44 @@ def test_edge_list_stays_consistent_when_an_edge_is_split_before_the_fillet():
     e = SolidFeatureSession(doc, "fillet", feature_id="fil_1")
     e.remove_edge(0)  # the front reference: every piece of it goes
     assert e.picked_edge_indices() == [back] and e.dirty
+
+
+def test_an_older_fillet_on_a_seam_opens_and_a_new_one_ignores_a_seam_start_edge():
+    doc = _plate()
+    h = SolidFeatureSession(doc, "hole")
+    h.set_placement_face(_planar_face(h.pick_build().shape, (0, 0, 1), 10.0))
+    h.add_center_world((20.0, 10.0, 10.0))
+    h.update(extent="through_all", diameter=6.0)
+    h.commit(doc)
+    doc.rebuild()
+    probe = SolidFeatureSession(doc, "fillet")
+    shape = probe.pick_shape()
+    usable = probe.pickable_edge_indices()
+    seam = next(i for i in range(len(get_indexed_edges(shape))) if i not in usable)
+    real = _top_edge_front(shape)
+    other = _line_edge(shape, (0, 20, 10), (40, 20, 10))
+
+    # a new fillet started on a seam: an empty list, no exception
+    s = SolidFeatureSession(doc, "fillet", edge_index=seam)
+    assert s.feature.edge_refs == [] and s.picked_edge_indices() == []
+    assert s.update().message == MSG_PICK_EDGES["fillet"]
+
+    # an older index-based fillet that names the seam too (the pre-run-2 Inspector accepted any edge)
+    doc.add_feature(FilletFeature("fillet_edge_1", "Fillet Edge #1", Length.from_mm(0.5), EdgeSelector.EXPLICIT, [real, seam]))
+    assert doc.rebuild().success
+    before = doc.to_dict()
+    e = SolidFeatureSession(doc, "fillet", feature_id="fillet_edge_1")
+    assert e.picked_edge_indices() == [real] and len(e.edge_labels()) == 1
+    assert e.update().ok and not e.dirty
+    assert e.toggle_edge(seam) is False and not e.dirty
+    assert e.toggle_edge(other) is True and e.dirty
+    assert e.toggle_edge(other) is False and not e.dirty  # back to the stored fields, seam index included
+    assert e.feature.edge_indices == [real, seam] and e.feature.edge_selector == EdgeSelector.EXPLICIT
+    e.commit(doc)
+    assert doc.to_dict() == before
+
+    # an older fillet on the seam only still builds: OK is not blocked
+    doc.features[-1].edge_indices = [seam]
+    if doc.rebuild().success:
+        o = SolidFeatureSession(doc, "fillet", feature_id="fillet_edge_1")
+        assert o.missing_input() == "" and o.edge_labels() == []

@@ -54,6 +54,7 @@ from cad_core.modeling.edge_refs import (
     face_edge_indices,
     resolve_edge_refs,
 )
+from cad_core.modeling.errors import FeatureError
 from cad_core.modeling.features import (
     ChamferFeature,
     EdgeSelector,
@@ -71,7 +72,7 @@ from cad_core.modeling.features import (
 )
 from cad_core.modeling.hole_ops import CENTER_MERGE_TOL_MM, default_direction, hole_centers
 from cad_core.modeling.hole_standards import CSK_ANGLE_DEG, preset_fields, preset_matches
-from cad_core.modeling.operations import select_edges
+from cad_core.modeling.operations import get_indexed_edges, select_edges
 from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.references import FaceRef, identify_faces
 from cad_core.sketch.commands import pretty_id
@@ -425,7 +426,6 @@ def kind_of(feat: Feature | None) -> str | None:
 def _usable_edge_indices(shape: TopoDS_Shape) -> list[int]:
     """Edges (``get_indexed_edges`` order) bounding two different faces and not degenerated: no seam edge (one
     face on both sides) or collapsed edge. Fallback when ``edge_refs.pickable_edge_indices`` is not there."""
-    from cad_core.modeling.operations import get_indexed_edges
 
     ef_map = TopTools_IndexedDataMapOfShapeListOfShape()
     TopExp.MapShapesAndAncestors_s(shape, TopAbs_EDGE, TopAbs_FACE, ef_map)
@@ -503,9 +503,11 @@ class SolidFeatureSession:
         self._ref_cache: dict[EdgeRef, list[int]] = {}
         self._legacy_refs: list[EdgeRef] | None = None
         self._legacy_idx: list[int] | None = None
+        self._legacy_edge_count = 0  # edges the older feature works on, seams included (the rebuild takes them)
         self._pre_call: Any = None  # the run-2 feature as it was before the current set_fields call
         self._pick_model_cache: tuple[TopoDS_Shape | None, dict[int, FaceRef]] | None = None
         self._pickable: list[int] | None = None
+        self._edge_total: int | None = None  # edges of the pick shape
         base_doc = PartDocument.from_dict(self._base)
         self._main_body = "Main"
         if kind in ("hole", *EDGE_KINDS):
@@ -759,12 +761,22 @@ class SolidFeatureSession:
             raise TypeError("edges apply to a fillet / chamfer")
         return self.feature
 
-    def _ref_from_index(self, edge_index: int) -> EdgeRef:
-        """The reference of pick-model edge ``edge_index`` (``IndexError`` for a bad index)."""
+    def _ref_from_index(self, edge_index: int) -> EdgeRef | None:
+        """The reference of pick-model edge ``edge_index``; None for an edge that cannot be referenced (a seam /
+        degenerated edge, not in ``pickable_edge_indices``). ``IndexError`` for a bad index."""
         shape, refs = self._pick_model()
         if shape is None:
             raise IndexError("There is no model to pick edges on")
-        return edge_ref_from_pick(shape, edge_index, refs)
+        if self._edge_total is None:
+            self._edge_total = len(get_indexed_edges(shape))
+        if not 0 <= edge_index < self._edge_total:
+            raise IndexError(f"Edge index {edge_index} out of range (shape has {self._edge_total} edges)")
+        if edge_index not in self.pickable_edge_indices():
+            return None
+        try:
+            return edge_ref_from_pick(shape, edge_index, refs)
+        except FeatureError:  # edge_ref_from_pick refuses an edge a reference can never find again
+            return None
 
     def _ref_edge_indices(self, ref: EdgeRef) -> list[int]:
         """The pick-model edge indices one reference names (``resolve_edge_refs`` with the pick model's face
@@ -788,9 +800,12 @@ class SolidFeatureSession:
 
     def _legacy_indices(self) -> list[int]:
         """Pick-model indices of the edges an older (index / selector based) fillet / chamfer works on, as the
-        rebuild selects them (``operations.select_edges`` on its body). Computed from the stored feature."""
+        rebuild selects them (``operations.select_edges`` on its body). Computed from the stored feature. Only
+        pickable edges are listed: a seam the old Inspector accepted (the rebuild still takes it) is left out of the
+        list, the highlight and the edge-set comparison (``_edges_changed``), so it can never break the panel."""
         if self._legacy_idx is None:
             self._legacy_idx = []
+            self._legacy_edge_count = 0
             orig = feature_from_dict(self._original) if self._original is not None else None
             shape = self.pick_shape()
             if isinstance(orig, (FilletFeature, ChamferFeature)) and shape is not None:
@@ -806,9 +821,11 @@ class SolidFeatureSession:
                     except Exception:
                         _log.warning("Feature panel: could not select the edges of %s", orig.id, exc_info=True)
                         edges = []
+                    self._legacy_edge_count = len(edges)
+                    usable = set(self.pickable_edge_indices())  # a seam the rebuild also takes is not listed
                     for edge in edges:
                         i = edge_index_of(shape, edge)
-                        if i >= 0 and i not in self._legacy_idx:
+                        if i in usable and i not in self._legacy_idx:
                             self._legacy_idx.append(i)
         return list(self._legacy_idx)
 
@@ -820,7 +837,8 @@ class SolidFeatureSession:
         if f.edge_selector == EdgeSelector.PICKED:
             return list(f.edge_refs)
         if self._legacy_refs is None:
-            self._legacy_refs = [self._ref_from_index(i) for i in self._legacy_indices()]
+            refs = (self._ref_from_index(i) for i in self._legacy_indices())
+            self._legacy_refs = [r for r in refs if r is not None]
         return list(self._legacy_refs)
 
     def _edge_feature(self) -> FilletFeature | ChamferFeature:
@@ -869,7 +887,7 @@ class SolidFeatureSession:
             if not drop.intersection(hits):
                 out.append(ref)
                 continue
-            out.extend(self._ref_from_index(i) for i in hits if i not in drop)
+            out.extend(r for r in (self._ref_from_index(i) for i in hits if i not in drop) if r is not None)
         f.edge_refs = out
 
     def picked_edge_indices(self) -> list[int]:
@@ -901,8 +919,8 @@ class SolidFeatureSession:
         ``pickable_edge_indices``) is ignored: False, nothing changes."""
         self._edge_kind_feature()
         ref = self._ref_from_index(edge_index)  # IndexError before anything changes
-        if edge_index not in self.pickable_edge_indices():
-            return False
+        if ref is None:
+            return False  # a seam / degenerated edge: ignored
         added = edge_index not in self.picked_edge_indices()
         if added:
             self._edge_feature().edge_refs.append(ref)
@@ -926,9 +944,12 @@ class SolidFeatureSession:
         have = set(self.picked_edge_indices())
         missing = [ei for ei in face_edges if ei not in have]
         if missing:
-            self._edge_feature().edge_refs.extend(self._ref_from_index(ei) for ei in missing)
+            new_refs = [r for r in (self._ref_from_index(ei) for ei in missing) if r is not None]
+            if not new_refs:
+                return 0
+            self._edge_feature().edge_refs.extend(new_refs)
             self._edges_changed()
-            return len(missing)
+            return len(new_refs)
         if face_edges:
             self._drop_edges(set(face_edges))
             self._edges_changed()
@@ -1290,6 +1311,7 @@ class SolidFeatureSession:
                 # another body: another pick shape (edge indices / references are looked up again)
                 self._pick_model_cache = None
                 self._pickable = None
+                self._edge_total = None
                 self._ref_cache.clear()
                 self._legacy_refs = None
                 self._legacy_idx = None
@@ -1317,7 +1339,11 @@ class SolidFeatureSession:
         clicking. ``update`` reports it as its (not ok) message; the rest of the model is still previewed."""
         f = self.feature
         if isinstance(f, (FilletFeature, ChamferFeature)):
-            empty = not f.edge_refs if f.edge_selector == EdgeSelector.PICKED else not self._legacy_indices()
+            if f.edge_selector == EdgeSelector.PICKED:
+                empty = not f.edge_refs
+            else:
+                self._legacy_indices()
+                empty = self._legacy_edge_count == 0  # an older feature on seams only still builds
             return MSG_PICK_EDGES[self.kind] if empty else ""
         if isinstance(f, HoleFeature) and self.is_new:
             if self.placement is None and not self.sketch_id:
