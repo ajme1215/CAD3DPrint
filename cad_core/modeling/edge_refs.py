@@ -33,6 +33,10 @@ Details of the rules:
 - Rule 2 tries each linked face identified on the body in turn (a missing ``FaceMatcher`` skips it); the edge must
   have the same curve kind, radius (circles, within ``EDGE_MATCH_TOL_MM``) and points (within ``EDGE_MATCH_TOL_MM``,
   either orientation) as the moved pick-time edge.
+  When no edge matches exactly, a circle / arc reference takes the circle of that face (full circle or arc like
+  the pick-time one) centred on the moved pick-time centre, with the face's normal as axis, whatever its radius: a
+  hole rim keeps its fillet when the hole's size or type changes (with a counterbore: the counterbore's rim, the
+  circle on that face). Several such circles (concentric circles on one face): ambiguous, reported missing.
 - Rule 3 skips edges touching an identified face the reference does not name: such an edge is not the picked one
   (e.g. the base circle of a boss that moved to where a chamfer's edge was).
 - Points are compared at the start / middle / end parameter of the edge; a full circle is compared by its centre,
@@ -466,6 +470,20 @@ def _rule_shared(
     return list(next(iter(picks))), False
 
 
+def _circle_center(points: np.ndarray, closed: bool) -> np.ndarray | None:
+    """Centre of the circle through an edge's start / middle / end points (a full circle: start and middle are
+    opposite), None when the points are collinear."""
+    if closed:
+        return 0.5 * (points[0] + points[1])
+    a, b, c = points
+    ab, ac = b - a, c - a
+    n = np.cross(ab, ac)
+    nn = float(n @ n)
+    if nn <= 1e-18:
+        return None
+    return a + (np.cross(n, ab) * float(ac @ ac) + np.cross(ac, n) * float(ab @ ab)) / (2.0 * nn)
+
+
 def _rule_one_face(
     topo: _Topology,
     ref: EdgeRef,
@@ -473,7 +491,15 @@ def _rule_one_face(
     groups: Mapping[tuple[str, str, str | None], list[int]],
     matchers: Mapping[str, Sequence[FaceMatcher]],
 ) -> tuple[list[int], bool]:
-    """Rule 2: (an edge of a linked face at the pick-time position moved with that face, ambiguous?)."""
+    """Rule 2: (an edge of a linked face at the pick-time position moved with that face, ambiguous?).
+
+    First an exact match (curve kind, radius, points) on any linked face; then, for a circle / arc, the circle of
+    the same face (full circle or arc like the pick-time one) whose centre is the pick-time centre moved with the
+    face and whose axis is the face's normal, whatever its radius (a hole rim after the hole's size or type
+    changed: with a counterbore that is the counterbore's rim, the circle on that face). Several such circles
+    (concentric circles on one face) or moves that disagree: ambiguous.
+    """
+    candidates: list[tuple[FaceRef, list[int], list[np.ndarray]]] = []
     for face in ref.linked_faces:
         faces = groups.get(_face_key(face), [])
         if not faces:
@@ -481,12 +507,41 @@ def _rule_one_face(
         maps = _mappings(face, want, matchers)
         if not maps:
             continue
+        candidates.append((face, faces, maps))
         hits: set[int] = set()
         for moved in maps:
             for fi in faces:
                 for ei in topo.face_edges.get(fi, []):
                     if topo.usable[ei] and _matches(topo.geom(ei), ref, moved):
                         hits.add(ei)
+        if len(hits) > 1:
+            return [], True
+        if hits:
+            return [hits.pop()], False
+    if ref.curve != "circle":
+        return [], False
+    closed = float(np.linalg.norm(want[0] - want[2])) <= EDGE_MATCH_TOL_MM
+    center = _circle_center(want, closed)
+    if center is None:
+        return [], False
+    for face, faces, _maps in candidates:
+        moved_centers = _mappings(face, center[None, :], matchers) or []
+        m = find_matcher(matchers.get(face.feature_id, []), face.role, face.entity_id)
+        normal = np.asarray(m.descriptor.plane.normal, dtype=np.float64) if m is not None else None
+        hits = set()
+        for moved in moved_centers:
+            for fi in faces:
+                for ei in topo.face_edges.get(fi, []):
+                    if not topo.usable[ei]:
+                        continue
+                    g = topo.geom(ei)
+                    if g.kind != "circle" or g.center is None or g.axis is None or g.closed != closed:
+                        continue
+                    if float(np.linalg.norm(g.center - moved[0])) > EDGE_MATCH_TOL_MM:
+                        continue
+                    if normal is not None and abs(float(g.axis @ normal)) < 1.0 - 1e-6:
+                        continue
+                    hits.add(ei)
         if len(hits) > 1:
             return [], True
         if hits:

@@ -776,3 +776,70 @@ def test_degenerated_edge_cannot_be_picked():
     assert degenerated[0] not in pickable_edge_indices(res.shape)
     with pytest.raises(ValueError, match="cannot be rounded or chamfered"):
         edge_ref_from_pick(res.shape, degenerated[0], res.face_refs)
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Rule 2, circle centre: a hole rim keeps its fillet when the hole changes size or type
+# ----------------------------------------------------------------------------------------------------------------------
+
+
+def rim_circle(shape, radius: float, z: float) -> bool:
+    """Is there a circle edge of ``radius`` at height ``z`` centred on (20, 15)?"""
+    for i in range(len(get_indexed_edges(shape))):
+        k, pts, r = edge_geom(shape, i)
+        if k == "circle" and r is not None and abs(r - radius) < 1e-6 and np.allclose(pts[:, 2], z, atol=1e-6):
+            if np.allclose(0.5 * (pts[0, :2] + pts[1, :2]), (20.0, 15.0), atol=1e-6):
+                return True
+    return False
+
+
+def test_hole_rim_fillet_survives_a_new_hole_size_and_a_counterbore():
+    from cad_core.modeling.features import HoleType
+
+    doc = hole_doc(5.0)  # R3 hole at (20, 15)
+    rim = pick(doc, "circle", radius=3.0, z=5.0)
+    corner = pick(doc, "line", mid=(0.0, 0.0, 2.5))
+    add_fillet(doc, "fil", [rim, corner], 0.5)
+    res = build(doc)
+    assert "Filleted 2 edge(s)" in status(res, "fil").message
+    assert rim_circle(res.shape, 3.5, 5.0)  # the fillet meets the top face 0.5 mm outside the rim
+
+    hole = doc.get_feature("hole_1")
+    hole.diameter = Length.from_mm(4.5)  # e.g. M3 -> M4 clearance
+    res = build(doc)
+    assert "Filleted 2 edge(s)" in status(res, "fil").message
+    assert rim_circle(res.shape, 2.75, 5.0) and not rim_circle(res.shape, 3.5, 5.0)
+
+    hole.hole_type = HoleType.COUNTERBORE
+    hole.cbore_diameter = Length.from_mm(8.0)
+    hole.cbore_depth = Length.from_mm(1.5)
+    res = build(doc)
+    assert "Filleted 2 edge(s)" in status(res, "fil").message
+    assert rim_circle(res.shape, 4.5, 5.0)  # the counterbore's rim (the circle on the top face) is rounded
+
+    set_plate(doc, distance=8.0)  # and it still follows the face
+    res = build(doc)
+    assert rim_circle(res.shape, 4.5, 8.0)
+
+
+def test_rim_on_a_face_with_two_concentric_circles_is_reported_missing_when_its_radius_changes():
+    doc = plate_doc(5.0)
+    ref = top_face_ref(doc)
+    plane = ref.fallback_plane
+    u, v = plane.to_local([(20.0, 15.0, 5.0)])[0]
+    sk = Sketch(id="sk_ring", name="Ring")
+    c = sk.add_point(float(u), float(v), fixed=True)
+    outer = sk.add_circle(c, 5.0)
+    sk.add_circle(c, 3.0)
+    doc.add_feature(SketchFeature("sk_ring", "Ring", plane, sk, face_ref=ref))
+    doc.add_feature(ExtrudeFeature("ex_ring", "Ring", "sk_ring", Length.from_mm(4.0), operation=OperationType.ADD))
+    rim = pick(doc, "circle", radius=5.0, z=9.0)
+    assert [(f.feature_id, f.role) for f in rim.linked_faces] == [("ex_ring", "end_cap")]
+    add_fillet(doc, "fil", [rim], 0.5)
+    assert "Filleted 1 edge" in status(build(doc), "fil").message
+
+    doc.get_feature("sk_ring").sketch.entities[outer.id].radius = 6.0
+    res = doc.rebuild()
+    assert status(res, "ex_ring").success and rim_circle(res.shape, 6.0, 9.0) and rim_circle(res.shape, 3.0, 9.0)
+    st = status(res, "fil")
+    assert not st.success and st.message.startswith("The picked edge no longer exists")  # R6 or R3: not guessed
