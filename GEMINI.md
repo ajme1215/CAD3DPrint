@@ -1,5 +1,17 @@
 # CAD3DPrint — Standing Project Rules & Architecture
 
+## 0. Start Here — Current Status, Resume Point and Who Leads
+- **Current status, code map, known issues, roadmap and the exact resume point are in `HANDOFF.md`** (§0 cold-start
+  checklist, §6 "NEXT"). Read it before any work; this file holds only the standing rules and the architecture.
+- **Gemini may act as lead, or as the sole developer, when Claude's credits run out.** Pick up from the resume point in
+  `HANDOFF.md` and follow the same rules as Claude (this file and `CLAUDE.md`):
+  - **No push without the owner's hand test and approval.** No commit without the owner's approval either (a
+    standing request such as "team mode" in `CLAUDE.md` approves only the local commits it names).
+  - **Small commits:** one logical step per commit, with the suite green first (§4); before stopping, leave a clean
+    commit and update the resume point in `HANDOFF.md`.
+  - **No AI/ML in the core** (§1); never upload user photos online.
+  - Use the venv Python; never rewrite history or force-push without the owner's explicit OK.
+
 ## 1. No AI / ML in the Core Pipeline
 - **Rule:** No AI/ML in the core pipeline. A future optional LOCAL AI assist (e.g. PaddleOCR/TrOCR for handwritten labels) is allowed, off by default, with all reads still passing the sanity check. Never upload user photos online.
 - The core is a **100% deterministic engineering & CAD application**: **NEVER** add AI, neural network, deep learning, machine learning, or external LLM packages to the core code or its dependencies (e.g., no `torch`, `tensorflow`, `keras`, `onnx`, `openai`, `anthropic`, `transformers`, `langchain`, `llama`, `scikit-learn`/`sklearn`, `xgboost`, `lightgbm`, `jax`, `diffusers`).
@@ -29,7 +41,7 @@
   - `tessellation.py`: adaptive B-Rep-to-triangle-mesh conversion (`tessellate_shape`)
   - `sample_parts.py`: built-in parametric test bracket (`create_mounting_bracket_document`)
 - **`print_export/`** — 3D printing validation & exporters:
-  - `validation.py`: `validate_mesh` (watertightness, manifoldness, positive volume checks)
+  - `validator.py`: `validate_mesh` (watertightness, manifoldness, positive volume checks)
   - `exporters.py`: `export_3mf`, `export_stl`, `export_step`
 - **`sketch_ingest/`** — Deterministic OpenCV + Tesseract paper-sketch pipeline:
   - `contracts.py`: typed dataclasses (`RawSketchImage`, `VectorLine`, `VectorCircle`, `VectorArc`, `VectorSpline`, `DimensionCallout`, `DimensionBinding`, `VectorizationConfig`, `IngestResult`)
@@ -51,6 +63,7 @@
   ```powershell
   .\.venv\Scripts\python.exe -m pytest -v
   ```
+  - **Docs-only commits** (only `*.md` files changed) may skip the full pytest run.
 - Line endings: `.gitattributes` pins `*.py` / `*.md` to LF (the repository stores LF); keep new files LF.
 - Test photos must not carry EXIF/GPS metadata: strip it (pixel data unchanged) before adding any image to the repo. The repo is **public** and phone photos carry GPS.
   - Commit JPEG only. Don't add HEIC/AVIF/other phone exports: they carry EXIF too and the venv can't strip them (a HEIC and an AVIF with GPS had to be purged from history).
