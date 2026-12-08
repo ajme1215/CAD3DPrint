@@ -20,6 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from cad_core.modeling.document import PartDocument
+from cad_core.modeling.edge_refs import describe_edge_ref
 from cad_core.modeling.feature_edit import axis_choices, describe_axis, describe_face_ref
 from cad_core.modeling.features import (
     BooleanFeature,
@@ -31,10 +32,14 @@ from cad_core.modeling.features import (
     ExtrudeFeature,
     Feature,
     FilletFeature,
+    HoleFeature,
+    HoleType,
     OperationType,
     RevolveFeature,
     SketchFeature,
 )
+from cad_core.modeling.hole_ops import describe_hole, hole_centers
+from cad_core.modeling.hole_standards import FITS, preset_matches, size_label
 from cad_core.modeling.operations import EdgeInfo, FaceInfo
 from cad_core.units import Angle, DocumentUnits, Length
 
@@ -172,6 +177,8 @@ class PropertyInspectorWidget(QWidget):
             self._build_chamfer_fields(feature)
         elif isinstance(feature, BooleanFeature):
             self._build_boolean_fields(feature)
+        elif isinstance(feature, HoleFeature):
+            self._build_hole_fields(feature)
 
     def _make_length_spin(self, length: Length, *, min_mm: float = 0.01, max_mm: float = 10000.0) -> QDoubleSpinBox:
         spin = QDoubleSpinBox(self._form_widget)
@@ -336,22 +343,100 @@ class PropertyInspectorWidget(QWidget):
     def _build_fillet_fields(self, feat: FilletFeature) -> None:
         spin_r = self._make_length_spin(feat.radius, min_mm=0.05, max_mm=200.0)
         self._form_layout.addRow("Radius:", spin_r)
-        self._form_layout.addRow("Selector:", QLabel(feat.edge_selector.value, self._form_widget))
-        if feat.edge_selector == EdgeSelector.EXPLICIT:
-            self._form_layout.addRow("Edges:", QLabel(str(feat.edge_indices), self._form_widget))
-        self._apply_callbacks.append(
-            lambda: setattr(feat, "radius", Length.from_value(spin_r.value(), self._units.display_unit))
-        )
+        self._add_edge_rows(feat)
+        shown = spin_r.value()
+
+        def apply() -> None:
+            if spin_r.value() != shown:  # an unchanged spin box keeps the exact stored value
+                feat.radius = Length.from_value(spin_r.value(), self._units.display_unit)
+
+        self._apply_callbacks.append(apply)
 
     def _build_chamfer_fields(self, feat: ChamferFeature) -> None:
         spin_d = self._make_length_spin(feat.distance, min_mm=0.05, max_mm=200.0)
         self._form_layout.addRow("Distance:", spin_d)
+        self._add_edge_rows(feat)
+        shown = spin_d.value()
+
+        def apply() -> None:
+            if spin_d.value() != shown:
+                feat.distance = Length.from_value(spin_d.value(), self._units.display_unit)
+
+        self._apply_callbacks.append(apply)
+
+    def _add_edge_rows(self, feat: FilletFeature | ChamferFeature) -> None:
+        """Selector and edges: picked edges (Phase 3B run 2) as a count and their labels, else the old rows."""
+        if feat.edge_selector == EdgeSelector.PICKED:
+            names = {f.id: f.name for f in self._doc.features} if self._doc is not None else {}
+            n = len(feat.edge_refs)
+            self._form_layout.addRow("Edges:", QLabel(f"{n} picked edge{'' if n == 1 else 's'}", self._form_widget))
+            if feat.edge_refs:
+                labels = QLabel(
+                    "\n".join(f"{i + 1}. {describe_edge_ref(r, names)}" for i, r in enumerate(feat.edge_refs)),
+                    self._form_widget,
+                )
+                labels.setWordWrap(True)
+                self._form_layout.addRow("", labels)
+            hint = QLabel("Double-click in Feature History to pick other edges.", self._form_widget)
+            hint.setWordWrap(True)
+            hint.setStyleSheet("color:#9AA5B1; font-style:italic;")
+            self._form_layout.addRow("", hint)
+            return
         self._form_layout.addRow("Selector:", QLabel(feat.edge_selector.value, self._form_widget))
         if feat.edge_selector == EdgeSelector.EXPLICIT:
             self._form_layout.addRow("Edges:", QLabel(str(feat.edge_indices), self._form_widget))
-        self._apply_callbacks.append(
-            lambda: setattr(feat, "distance", Length.from_value(spin_d.value(), self._units.display_unit))
-        )
+
+    def _build_hole_fields(self, feat: HoleFeature) -> None:
+        """A hole is edited in the feature panel: a read-only summary here."""
+        sk = self._doc.get_feature(feat.sketch_id) if self._doc is not None else None
+        count: int | None = None
+        if isinstance(sk, SketchFeature):
+            try:
+                count = len(hole_centers(sk))
+            except Exception:
+                count = None
+        # the count is of positions: the build cuts only the holes that touch the body (its status says how many)
+        summary = QLabel(describe_hole(feat, None, self._units), self._form_widget)
+        summary.setWordWrap(True)
+        self._form_layout.addRow("Hole:", summary)
+        where = sk.name if sk is not None else f"{feat.sketch_id} (missing)"
+        if count is not None:
+            where += f": {count} position" + ("" if count == 1 else "s")
+        self._form_layout.addRow("Positions:", QLabel(where, self._form_widget))
+        self._form_layout.addRow("Preset:", QLabel(self._hole_preset_text(feat), self._form_widget))
+        self._form_layout.addRow("Diameter:", QLabel(self._units.format_length(feat.diameter.mm), self._form_widget))
+        if feat.extent == ExtrudeExtent.THROUGH_ALL:
+            depth = "Through All"
+        else:
+            depth = self._units.format_length(feat.depth.mm) + (" + drill point" if feat.drill_point else "")
+        self._form_layout.addRow("Depth:", QLabel(depth, self._form_widget))
+        if feat.hole_type == HoleType.COUNTERBORE and feat.cbore_diameter is not None and feat.cbore_depth is not None:
+            fmt = self._units.format_length
+            text = f"{fmt(feat.cbore_diameter.mm)} x {fmt(feat.cbore_depth.mm)} deep"
+            self._form_layout.addRow("Counterbore:", QLabel(text, self._form_widget))
+        if feat.hole_type == HoleType.COUNTERSINK and feat.csk_diameter is not None:
+            text = f"{self._units.format_length(feat.csk_diameter.mm)} at {feat.csk_angle.degrees:g} deg"
+            self._form_layout.addRow("Countersink:", QLabel(text, self._form_widget))
+        hint = QLabel("Double-click the hole in Feature History to edit it.", self._form_widget)
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#9AA5B1; font-style:italic;")
+        self._form_layout.addRow("", hint)
+
+    @staticmethod
+    def _hole_preset_text(feat: HoleFeature) -> str:
+        """"M3 clearance (normal)" while the dimensions are that preset's, "custom (was M3 clearance (normal))" once
+        they differ, "custom" when the hole has no preset."""
+        if not (feat.size and feat.fit):
+            return "custom"
+        try:
+            label = size_label(feat.size, feat.fit)
+        except KeyError:
+            label = f"{feat.size} {FITS.get(feat.fit, feat.fit).lower()}"
+        try:
+            matches = preset_matches(feat)
+        except Exception:
+            matches = False
+        return label if matches else f"custom (was {label})"
 
     def _build_boolean_fields(self, feat: BooleanFeature) -> None:
         cmb_op = QComboBox(self._form_widget)
