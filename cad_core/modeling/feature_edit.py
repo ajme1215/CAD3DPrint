@@ -12,13 +12,25 @@ the arrow?), ``sketch_profile_anchor`` (where the arrow starts), ``describe_face
 Phase 3B run 2 adds the kinds ``"hole"`` (on a sketch's hole centres, or placed by clicking on a face: the session
 then also creates the position sketch, committed together with the hole as one undo step) and ``"fillet"`` /
 ``"chamfer"`` (on edges picked on the model as it is just before the feature: ``pick_build``; stored as
-``EdgeRef``s). Step 0 (interface skeleton): the API below is final; the run-2 parts are minimal (slice S3
-completes them: see the method docstrings).
+``EdgeRef``s). The run-2 rules:
+
+- ``pick_build`` is the model just before the feature (a new feature reuses the document's current ``last_build``);
+  its ``shape`` is what the viewport shows while the panel is open and every picked edge / face index refers to it.
+  A fillet / chamfer / hole works on the body that model shows (an edited one keeps its body).
+- Picked edges are stored as ``EdgeRef``s. An older index / selector based fillet / chamfer shows its current edges
+  and becomes ``PICKED`` only when the user changes its edge set; going back to the same edges restores the stored
+  feature exactly (so OK without a real change never alters the document).
+- A hole type change fills the counterbore / countersink values (the recorded preset size's, else 2 x diameter /
+  0.5 x depth / 90 deg) and clears the ones the new type does not use; ``preset_state`` tells the panel whether the
+  values are still a preset's ("Custom" otherwise).
+- ``update`` reports what is missing in words ("Pick the edges to round: click edges or a face", "Pick the face to
+  put the holes on", "Click on the face where each hole goes") instead of a build error.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import logging
 import math
 from dataclasses import dataclass, field
 from typing import Any, Sequence
@@ -26,15 +38,23 @@ from typing import Any, Sequence
 import numpy as np
 from OCP.BRepGProp import BRepGProp
 from OCP.GProp import GProp_GProps
-from OCP.TopoDS import TopoDS_Shape
+from OCP.BRep import BRep_Tool
+from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
+from OCP.TopExp import TopExp
+from OCP.TopoDS import TopoDS, TopoDS_Shape
+from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape
 
+import cad_core.modeling.edge_refs as _edge_refs_mod
 from cad_core.modeling.document import BuildResult, FeatureBuildStatus, PartDocument
 from cad_core.modeling.edge_refs import (
+    EdgeRef,
     describe_edge_ref,
+    edge_index_of,
     edge_ref_from_pick,
     face_edge_indices,
     resolve_edge_refs,
 )
+from cad_core.modeling.errors import FeatureError
 from cad_core.modeling.features import (
     ChamferFeature,
     EdgeSelector,
@@ -50,10 +70,11 @@ from cad_core.modeling.features import (
     SketchFeature,
     feature_from_dict,
 )
-from cad_core.modeling.hole_ops import default_direction
-from cad_core.modeling.hole_standards import preset_fields
+from cad_core.modeling.hole_ops import CENTER_MERGE_TOL_MM, default_direction, hole_centers
+from cad_core.modeling.hole_standards import CSK_ANGLE_DEG, preset_fields, preset_matches
+from cad_core.modeling.operations import get_indexed_edges, select_edges
 from cad_core.modeling.planes import SketchPlane
-from cad_core.modeling.references import FaceRef
+from cad_core.modeling.references import FaceRef, identify_faces
 from cad_core.sketch.commands import pretty_id
 from cad_core.sketch.editor import entity_polyline
 from cad_core.sketch.entities import SketchLine
@@ -61,6 +82,8 @@ from cad_core.sketch.picking import CameraState, pixel_ray, world_to_display
 from cad_core.sketch.solver import Sketch
 from cad_core.sketch.wire_builder import sketch_to_faces
 from cad_core.units import Angle, Length
+
+_log = logging.getLogger(__name__)
 
 SOLID_KINDS = ("extrude", "revolve", "hole", "fillet", "chamfer")
 #: Kinds that work on picked edges
@@ -73,6 +96,20 @@ DEFAULT_CHAMFER_MM = 1.0
 DEFAULT_HOLE_SIZE = "M3"
 DEFAULT_HOLE_FIT = "normal"
 DEFAULT_HOLE_DEPTH_MM = 10.0
+#: A hole type change without a usable preset: counterbore / countersink diameter = this x the hole diameter, ...
+DEFAULT_SEAT_DIAMETER_FACTOR = 2.0
+#: ... and counterbore depth = this x the hole depth
+DEFAULT_CBORE_DEPTH_FACTOR = 0.5
+#: A length / angle typed within this of the stored one is the stored one (mm <-> in float round-off)
+ROUND_OFF_TOL = 1e-9
+
+#: ``update`` messages for what is still missing
+MSG_PICK_EDGES = {
+    "fillet": "Pick the edges to round: click edges or a face",
+    "chamfer": "Pick the edges to chamfer: click edges or a face",
+}
+MSG_PICK_HOLE_FACE = "Pick the face to put the holes on"
+MSG_PLACE_HOLES = "Click on the face where each hole goes"
 
 #: kind -> (id prefix, name word, feature class)
 _KIND_NAMING: dict[str, tuple[str, str, type]] = {
@@ -386,6 +423,25 @@ def kind_of(feat: Feature | None) -> str | None:
     return None
 
 
+def _usable_edge_indices(shape: TopoDS_Shape) -> list[int]:
+    """Edges (``get_indexed_edges`` order) bounding two different faces and not degenerated: no seam edge (one
+    face on both sides) or collapsed edge. Fallback when ``edge_refs.pickable_edge_indices`` is not there."""
+
+    ef_map = TopTools_IndexedDataMapOfShapeListOfShape()
+    TopExp.MapShapesAndAncestors_s(shape, TopAbs_EDGE, TopAbs_FACE, ef_map)
+    out: list[int] = []
+    for i, edge in enumerate(get_indexed_edges(shape)):
+        if BRep_Tool.Degenerated_s(edge) or not ef_map.Contains(edge):
+            continue
+        faces: list[Any] = []
+        for f in ef_map.FindFromKey(edge):
+            if not any(f.IsSame(g) for g in faces):
+                faces.append(f)
+        if len(faces) >= 2 and not BRep_Tool.IsClosed_s(edge, TopoDS.Face_s(faces[0])):
+            out.append(i)
+    return out
+
+
 def _next_sketch_id(doc: PartDocument, taken: Sequence[str] = ()) -> str:
     ids = {f.id for f in doc.features} | set(taken)
     n = sum(1 for f in doc.features if isinstance(f, SketchFeature)) + 1
@@ -411,7 +467,14 @@ class HolePlacement:
 
 
 class SolidFeatureSession:
-    """Create (on ``sketch_id``) or edit (``feature_id``) an Extrude / Revolve on a copy of ``doc``."""
+    """Create (on ``sketch_id``) or edit (``feature_id``) an Extrude / Revolve on a copy of ``doc``.
+
+    Phase 3B run 2: also a Hole (on a sketch or placed by clicking), Fillet or Chamfer (on picked edges); panel
+    helpers: ``pick_build``, the edge list (``toggle_edge`` / ``add_face_edges`` / ``remove_edge`` / ``clear_edges``
+    / ``picked_edge_indices`` / ``edge_labels`` / ``edge_count``), hole placement (``set_placement_face`` /
+    ``add_center_world`` / ``add_center_uv`` / ``remove_center`` / ``centers_uv`` / ``placement_sketch`` /
+    ``placement_label``), ``hole_count`` / ``hole_centers_world``, ``apply_preset`` / ``preset_state`` and
+    ``missing_input``."""
 
     def __init__(
         self,
@@ -435,6 +498,16 @@ class SolidFeatureSession:
         self.last_preview: PreviewResult | None = None
         self.placement: HolePlacement | None = None
         self._pick_build: BuildResult | None = None
+        # run 2: picked edge reference -> its edge indices on the pick model; an older (index / selector) fillet's
+        # edges as references (computed once)
+        self._ref_cache: dict[EdgeRef, list[int]] = {}
+        self._legacy_refs: list[EdgeRef] | None = None
+        self._legacy_idx: list[int] | None = None
+        self._legacy_edge_count = 0  # edges the older feature works on, seams included (the rebuild takes them)
+        self._pre_call: Any = None  # the run-2 feature as it was before the current set_fields call
+        self._pick_model_cache: tuple[TopoDS_Shape | None, dict[int, FaceRef]] | None = None
+        self._pickable: list[int] | None = None
+        self._edge_total: int | None = None  # edges of the pick shape
         base_doc = PartDocument.from_dict(self._base)
         self._main_body = "Main"
         if kind in ("hole", *EDGE_KINDS):
@@ -533,6 +606,7 @@ class SolidFeatureSession:
                 depth=Length.from_mm(DEFAULT_HOLE_DEPTH_MM),
             )
             self.set_fields(**preset_fields(DEFAULT_HOLE_SIZE, DEFAULT_HOLE_FIT, HoleType.SIMPLE))
+            self.feature.body_name = self._active_body_name()
             if isinstance(sk, SketchFeature):
                 target = self.pick_build().bodies.get(self.feature.body_name)
                 self.feature.direction = (
@@ -581,6 +655,10 @@ class SolidFeatureSession:
         return PartDocument.from_dict(self._base)
 
     def sketch_feature(self) -> SketchFeature:
+        """The input sketch (for a hole placed by clicking: the position sketch the commit creates)."""
+        placed = self.placement_sketch()
+        if placed is not None and placed.id == self.sketch_id:
+            return placed
         sk = self.base_document().get_feature(self.sketch_id or "")
         if not isinstance(sk, SketchFeature):
             raise KeyError(f"Sketch {self.feature.sketch_id!r} not found")
@@ -595,15 +673,73 @@ class SolidFeatureSession:
         """The model as it is just before the feature (new: the whole document; edited: the features before it),
         on which edges / faces are picked. Cached for the session.
 
-        Step 0: rebuilt from the session's copy (S3: reuse the document's last build when it is current).
+        A new feature reuses the document's ``last_build`` (as it was when the session started) when it is current
+        (its feature ids are the document's, like ``_baseline_statuses`` checks); otherwise, and for an edited
+        feature, ``features[:index]`` of the session's copy is rebuilt. Its ``shape`` is the active body; the
+        viewport shows and picks on ``pick_shape()`` (the feature's own body, which an edited feature may have on
+        another body than the active one).
         """
         if self._pick_build is None:
-            work = self.base_document()
-            del work.features[self.index :]
-            self._pick_build = work.rebuild()
+            ids = [str(fd.get("id")) for fd in self._base.get("features", [])]
+            build = self._doc_build
+            if (
+                self.is_new
+                and build is not None
+                and [s.feature_id for s in build.feature_statuses] == ids
+            ):
+                self._pick_build = build
+            else:
+                work = self.base_document()
+                del work.features[self.index :]
+                self._pick_build = work.rebuild()
         return self._pick_build
 
+    def _pick_model(self) -> tuple[TopoDS_Shape | None, dict[int, FaceRef]]:
+        """(pick shape, its face references), computed once: the body the feature works on in ``pick_build`` (its
+        ``body_name``; a new feature's is the shown one), else the build's shape."""
+        if self._pick_model_cache is None:
+            build = self.pick_build()
+            shape, refs = build.shape, None
+            body = build.bodies.get(getattr(self.feature, "body_name", "") or "")
+            if body is not None and (shape is None or not body.IsSame(shape)):
+                shape = body
+                # the body's own face provenance, as the rebuild finds it (PartDocument._feature_edges)
+                matchers = [m for ms in build.face_matchers.values() for m in ms]
+                try:
+                    refs = identify_faces(body, matchers) if matchers else {}
+                except Exception:  # provenance must never break the panel: edges are still found by position
+                    _log.warning("Feature panel: face provenance of body %r failed", self.feature.body_name, exc_info=True)
+                    refs = {}
+            if refs is None:
+                refs = dict(build.face_refs) if shape is not None else {}
+            self._pick_model_cache = (shape, refs)
+        return self._pick_model_cache
+
+    def pick_shape(self) -> TopoDS_Shape | None:
+        """The shape the viewport shows and picks on while the panel is open (None when there is no model): the body
+        the feature works on, as it is just before the feature (``pick_build``). Every edge / face index the session
+        takes or returns (``toggle_edge``, ``add_face_edges``, ``picked_edge_indices``, ``set_placement_face``, the
+        ``edge_index`` argument) is a ``get_indexed_edges`` / ``get_indexed_faces`` index of this shape."""
+        return self._pick_model()[0]
+
+    def pick_face_refs(self) -> dict[int, FaceRef]:
+        """Face index of ``pick_shape()`` -> its linked reference (faces whose producer is identified)."""
+        return dict(self._pick_model()[1])
+
+    def pickable_edge_indices(self) -> list[int]:
+        """Edges of ``pick_shape()`` a fillet / chamfer can use (no seam / degenerated edges: a reference to one is
+        never found again); a click on another edge is ignored."""
+        if self._pickable is None:
+            shape = self.pick_shape()
+            if shape is None:
+                self._pickable = []
+            else:
+                fn = getattr(_edge_refs_mod, "pickable_edge_indices", None)
+                self._pickable = list(fn(shape)) if fn is not None else _usable_edge_indices(shape)
+        return list(self._pickable)
+
     def _active_body_name(self) -> str:
+        """The body the pick model shows (a new fillet / chamfer / hole works on it); "Main" when there is none."""
         build = self.pick_build()
         if build.shape is not None:
             for name, body in build.bodies.items():
@@ -615,97 +751,284 @@ class SolidFeatureSession:
         return {f.id: f.name for f in self.base_document().features}
 
     # -- run 2: picked edges (fillet / chamfer) ----------------------------------------------------------------
+    #
+    # The panel's edge list is the feature's ``edge_refs`` (an older index / selector feature: its current edges as
+    # references, ``_list_refs``). Indices are always edges of ``pick_shape()``. A reference may name no edge of the
+    # pick model (lost by an earlier change: listed "(not found)") or, by its face rule, more than one.
 
-    def _edge_feature(self) -> FilletFeature | ChamferFeature:
+    def _edge_kind_feature(self) -> FilletFeature | ChamferFeature:
         if not isinstance(self.feature, (FilletFeature, ChamferFeature)):
             raise TypeError("edges apply to a fillet / chamfer")
-        if self.feature.edge_selector != EdgeSelector.PICKED:
-            # S3: convert an older index / selector feature to picked edges (only once the user changes edges)
-            self.feature.edge_selector = EdgeSelector.PICKED
-            self.feature.edge_refs = []
         return self.feature
 
-    def picked_edge_indices(self) -> list[int]:
-        """Indices (``get_indexed_edges`` order of ``pick_build().shape``) of the picked edges, for the highlight.
-
-        Step 0: ``resolve_edge_refs`` on the pick model with its face provenance (``BuildResult.face_refs`` /
-        ``face_matchers``). S3: an older index-based feature shows its edges too."""
-        f = self.feature
-        build = self.pick_build()
-        if not isinstance(f, (FilletFeature, ChamferFeature)) or build.shape is None or not f.edge_refs:
-            return []
-        from cad_core.modeling.edge_refs import edge_index_of
-
-        res = resolve_edge_refs(build.shape, f.edge_refs, build.face_refs, build.face_matchers)
-        return [i for i in (edge_index_of(build.shape, e) for e in res.edges) if i >= 0]
-
-    def toggle_edge(self, edge_index: int) -> bool:
-        """Click on edge ``edge_index`` of ``pick_build().shape``: add it (True) or, when already picked, remove it
-        (False). Raises ``IndexError`` for a bad index."""
-        f = self._edge_feature()
-        build = self.pick_build()
-        if build.shape is None:
+    def _ref_from_index(self, edge_index: int) -> EdgeRef | None:
+        """The reference of pick-model edge ``edge_index``; None for an edge that cannot be referenced (a seam /
+        degenerated edge, not in ``pickable_edge_indices``). ``IndexError`` for a bad index."""
+        shape, refs = self._pick_model()
+        if shape is None:
             raise IndexError("There is no model to pick edges on")
-        ref = edge_ref_from_pick(build.shape, edge_index, build.face_refs)
-        if edge_index in self.picked_edge_indices():
-            idx = self.picked_edge_indices().index(edge_index)
-            del f.edge_refs[idx]
-            return False
-        f.edge_refs.append(ref)
-        return True
+        if self._edge_total is None:
+            self._edge_total = len(get_indexed_edges(shape))
+        if not 0 <= edge_index < self._edge_total:
+            raise IndexError(f"Edge index {edge_index} out of range (shape has {self._edge_total} edges)")
+        if edge_index not in self.pickable_edge_indices():
+            return None
+        try:
+            return edge_ref_from_pick(shape, edge_index, refs)
+        except FeatureError:  # edge_ref_from_pick refuses an edge a reference can never find again
+            return None
 
-    def add_face_edges(self, face_index: int) -> int:
-        """Click on face ``face_index`` of the pick model: add all its edges not picked yet; returns how many."""
-        build = self.pick_build()
-        if build.shape is None:
-            return 0
-        have = set(self.picked_edge_indices())
-        added = 0
-        for ei in face_edge_indices(build.shape, face_index):
-            if ei not in have:
-                self.toggle_edge(ei)
-                have.add(ei)
-                added += 1
-        return added
+    def _ref_edge_indices(self, ref: EdgeRef) -> list[int]:
+        """The pick-model edge indices one reference names (``resolve_edge_refs`` with the pick model's face
+        provenance); cached per reference (the pick model never changes during the session)."""
+        hit = self._ref_cache.get(ref)
+        if hit is None:
+            hit = []
+            shape, refs = self._pick_model()
+            if shape is not None:
+                try:
+                    res = resolve_edge_refs(shape, [ref], refs, self.pick_build().face_matchers)
+                    for edge in res.edges:
+                        i = edge_index_of(shape, edge)
+                        if i >= 0 and i not in hit:
+                            hit.append(i)
+                except Exception:  # a lookup problem only makes the edge "not found" in the panel
+                    _log.warning("Feature panel: could not find a picked edge on the model", exc_info=True)
+                    hit = []
+            self._ref_cache[ref] = hit
+        return list(hit)
 
-    def remove_edge(self, i: int) -> None:
-        """Remove the ``i``-th picked edge (the panel's edge list order)."""
-        del self._edge_feature().edge_refs[i]
+    def _legacy_indices(self) -> list[int]:
+        """Pick-model indices of the edges an older (index / selector based) fillet / chamfer works on, as the
+        rebuild selects them (``operations.select_edges`` on its body). Computed from the stored feature. Only
+        pickable edges are listed: a seam the old Inspector accepted (the rebuild still takes it) is left out of the
+        list, the highlight and the edge-set comparison (``_edges_changed``), so it can never break the panel."""
+        if self._legacy_idx is None:
+            self._legacy_idx = []
+            self._legacy_edge_count = 0
+            orig = feature_from_dict(self._original) if self._original is not None else None
+            shape = self.pick_shape()
+            if isinstance(orig, (FilletFeature, ChamferFeature)) and shape is not None:
+                body = self.pick_build().bodies.get(orig.body_name)
+                if body is not None:
+                    try:
+                        edges = select_edges(
+                            body,
+                            orig.edge_selector,
+                            explicit_indices=orig.edge_indices,
+                            z_mm=orig.z_plane.mm if orig.z_plane is not None else None,
+                        )
+                    except Exception:
+                        _log.warning("Feature panel: could not select the edges of %s", orig.id, exc_info=True)
+                        edges = []
+                    self._legacy_edge_count = len(edges)
+                    usable = set(self.pickable_edge_indices())  # a seam the rebuild also takes is not listed
+                    for edge in edges:
+                        i = edge_index_of(shape, edge)
+                        if i in usable and i not in self._legacy_idx:
+                            self._legacy_idx.append(i)
+        return list(self._legacy_idx)
 
-    def clear_edges(self) -> None:
-        self._edge_feature().edge_refs.clear()
-
-    def edge_labels(self) -> list[str]:
-        """The picked edges in words, in list order (see ``describe_edge_ref``)."""
+    def _list_refs(self) -> list[EdgeRef]:
+        """The panel's edge list: the picked references, or an older feature's current edges as references."""
         f = self.feature
         if not isinstance(f, (FilletFeature, ChamferFeature)):
             return []
+        if f.edge_selector == EdgeSelector.PICKED:
+            return list(f.edge_refs)
+        if self._legacy_refs is None:
+            refs = (self._ref_from_index(i) for i in self._legacy_indices())
+            self._legacy_refs = [r for r in refs if r is not None]
+        return list(self._legacy_refs)
+
+    def _edge_feature(self) -> FilletFeature | ChamferFeature:
+        """The fillet / chamfer, about to have its edge set changed: an older index / selector feature becomes
+        ``PICKED`` here, with its current edges as references (so only a real edge change converts it)."""
+        f = self._edge_kind_feature()
+        if f.edge_selector != EdgeSelector.PICKED:
+            refs = self._list_refs()
+            f.edge_selector = EdgeSelector.PICKED
+            f.edge_refs = refs
+            f.edge_indices = []
+            f.z_plane = None
+        return f
+
+    def _edges_changed(self) -> None:
+        """After an edge-set change of an edited feature: when the edges are the stored feature's again (same pick-
+        model edges, same references not found), put the stored edge fields back exactly, so it is not dirty."""
+        if self.is_new or self._original is None:
+            return
+        f = self._edge_kind_feature()
+        orig = feature_from_dict(self._original)
+        if not isinstance(orig, (FilletFeature, ChamferFeature)):
+            return
+        cur = {r: self._ref_edge_indices(r) for r in f.edge_refs}
+        cur_set = {i for hits in cur.values() for i in hits}
+        cur_missing = sorted((repr(r) for r, hits in cur.items() if not hits))
+        if orig.edge_selector == EdgeSelector.PICKED:
+            want = {r: self._ref_edge_indices(r) for r in orig.edge_refs}
+            want_set = {i for hits in want.values() for i in hits}
+            want_missing = sorted((repr(r) for r, hits in want.items() if not hits))
+            if cur_set == want_set and cur_missing == want_missing:
+                f.edge_refs = list(orig.edge_refs)
+        elif not cur_missing and cur_set == set(self._legacy_indices()):
+            f.edge_selector = orig.edge_selector
+            f.edge_indices = list(orig.edge_indices)
+            f.z_plane = orig.z_plane
+            f.edge_refs = []
+
+    def _drop_edges(self, drop: set[int]) -> None:
+        """Unpick the pick-model edges ``drop``; a reference that also names other edges is replaced by references
+        to those other edges."""
+        f = self._edge_feature()
+        out: list[EdgeRef] = []
+        for ref in f.edge_refs:
+            hits = self._ref_edge_indices(ref)
+            if not drop.intersection(hits):
+                out.append(ref)
+                continue
+            out.extend(r for r in (self._ref_from_index(i) for i in hits if i not in drop) if r is not None)
+        f.edge_refs = out
+
+    def picked_edge_indices(self) -> list[int]:
+        """Indices (``get_indexed_edges`` order of ``pick_shape()``) of the picked edges, for the highlight (list
+        order, each edge once).
+
+        ``resolve_edge_refs`` on the pick model with its face provenance (``pick_face_refs`` /
+        ``BuildResult.face_matchers``); an older index / selector based feature shows the edges it currently works
+        on."""
+        f = self.feature
+        if not isinstance(f, (FilletFeature, ChamferFeature)) or self.pick_shape() is None:
+            return []
+        if f.edge_selector != EdgeSelector.PICKED:
+            return self._legacy_indices()
+        out: list[int] = []
+        for ref in f.edge_refs:
+            for i in self._ref_edge_indices(ref):
+                if i not in out:
+                    out.append(i)
+        return out
+
+    def edge_count(self) -> int:
+        """How many pick-model edges the fillet / chamfer works on (0 for other kinds)."""
+        return len(self.picked_edge_indices())
+
+    def toggle_edge(self, edge_index: int) -> bool:
+        """Click on edge ``edge_index`` of ``pick_shape()``: add it (True) or, when already picked, remove it
+        (False). Raises ``IndexError`` for a bad index. A seam / degenerated edge (not in
+        ``pickable_edge_indices``) is ignored: False, nothing changes."""
+        self._edge_kind_feature()
+        ref = self._ref_from_index(edge_index)  # IndexError before anything changes
+        if ref is None:
+            return False  # a seam / degenerated edge: ignored
+        added = edge_index not in self.picked_edge_indices()
+        if added:
+            self._edge_feature().edge_refs.append(ref)
+        else:
+            self._drop_edges({edge_index})
+        self._edges_changed()
+        return added
+
+    def add_face_edges(self, face_index: int) -> int:
+        """Click on face ``face_index`` of the pick model: add all its edges not picked yet; returns how many.
+
+        A face whose edges are all picked already is a toggle: its edges are all unpicked and the result is minus
+        their number (so a second click on a face undoes the first). Seam / degenerated edges are never added.
+        Raises ``IndexError`` for a bad index."""
+        self._edge_kind_feature()
+        shape = self.pick_shape()
+        if shape is None:
+            return 0
+        usable = set(self.pickable_edge_indices())
+        face_edges = [ei for ei in face_edge_indices(shape, face_index) if ei in usable]
+        have = set(self.picked_edge_indices())
+        missing = [ei for ei in face_edges if ei not in have]
+        if missing:
+            new_refs = [r for r in (self._ref_from_index(ei) for ei in missing) if r is not None]
+            if not new_refs:
+                return 0
+            self._edge_feature().edge_refs.extend(new_refs)
+            self._edges_changed()
+            return len(new_refs)
+        if face_edges:
+            self._drop_edges(set(face_edges))
+            self._edges_changed()
+            return -len(face_edges)
+        return 0
+
+    def remove_edge(self, i: int) -> None:
+        """Remove the ``i``-th picked edge (the panel's edge list order, see ``edge_labels``). ``IndexError`` for a
+        bad index (nothing changes)."""
+        n = len(self._list_refs())
+        if not -n <= i < n:
+            raise IndexError(f"Edge list index {i} out of range ({n} edges)")
+        del self._edge_feature().edge_refs[i]
+        self._edges_changed()
+
+    def clear_edges(self) -> None:
+        """Unpick every edge (``update`` then asks for edges)."""
+        self._edge_feature().edge_refs = []
+        self._edges_changed()
+
+    def edge_labels(self) -> list[str]:
+        """The picked edges in words, in list order (see ``describe_edge_ref``); an edge that is not on the pick
+        model (an earlier change removed it) ends in " (not found)"."""
         names = self._feature_names()
-        return [describe_edge_ref(r, names) for r in f.edge_refs]
+        out: list[str] = []
+        for ref in self._list_refs():
+            label = describe_edge_ref(ref, names)
+            if not self._ref_edge_indices(ref):
+                label += " (not found)"
+            out.append(label)
+        return out
 
     # -- run 2: hole placement by clicking on a face ----------------------------------------------------------
 
     def set_placement_face(self, face_index: int) -> HolePlacement:
         """New hole without a sketch: place the holes on face ``face_index`` of ``pick_build().shape`` (planar faces
-        only: ``ValueError`` otherwise; ``IndexError`` for a bad index). Picking another face starts over."""
+        only: ``ValueError`` otherwise; ``IndexError`` for a bad index). Picking another face starts over (no
+        centres). A new hole started on a sketch switches to click placement here (its sketch is no longer used).
+
+        The position sketch follows the face: its ``face_ref`` is the face's linked reference with the picked plane
+        as ``fallback_plane`` (like Sketch on Face), or ``FaceRef.fixed`` when the face's producer is unknown. The
+        hole goes Reverse (face sketches have outward normals: into the body)."""
         if self.kind != "hole" or not self.is_new:
             raise TypeError("click placement applies to a new hole")
-        build = self.pick_build()
-        if build.shape is None:
+        shape, face_refs = self._pick_model()
+        if shape is None:
             raise IndexError("There is no model to place holes on")
-        plane = SketchPlane.from_shape_face(build.shape, face_index)
-        ref = build.face_ref(face_index)
+        plane = SketchPlane.from_shape_face(shape, face_index)
+        ref = face_refs.get(face_index)
         ref = dataclasses.replace(ref, fallback_plane=plane) if ref is not None else FaceRef.fixed(plane)
         sid = _next_sketch_id(self.base_document(), [self.feature.id])
-        self.placement = HolePlacement(face_index, ref, plane, sid, f"{self.feature.name} positions")
+        self.placement = HolePlacement(face_index, ref, plane, sid, self._placement_name())
         self.feature.sketch_id = sid
         self.feature.direction = ExtrudeDirection.REVERSE  # face sketches have outward normals: into the body
         return self.placement
 
+    @property
+    def click_placement(self) -> bool:
+        """A new hole placed by clicking on a face (no sketch given, or a face picked since)."""
+        return self.kind == "hole" and self.is_new and (self.placement is not None or not self.sketch_id)
+
+    def _placement_name(self) -> str:
+        """"<Hole N> positions", made unique among the document's feature names."""
+        base = f"{self.feature.name} positions"
+        names = {str(fd.get("name")) for fd in self._base.get("features", [])}
+        name, n = base, 2
+        while name in names:
+            name = f"{base} ({n})"
+            n += 1
+        return name
+
     def add_center_uv(self, u: float, v: float) -> int:
-        """Add a hole centre at (u, v) of the placement plane; returns its index."""
+        """Add a hole centre at (u, v) of the placement plane; returns its index. A centre within
+        ``hole_ops.CENTER_MERGE_TOL_MM`` of one already placed is that hole (its index; nothing is added)."""
         if self.placement is None:
             raise RuntimeError("Pick the face to place the holes on first")
+        for i, (cu, cv) in enumerate(self.placement.centers_uv):
+            if abs(cu - float(u)) <= CENTER_MERGE_TOL_MM and abs(cv - float(v)) <= CENTER_MERGE_TOL_MM:
+                return i
         self.placement.centers_uv.append((float(u), float(v)))
         return len(self.placement.centers_uv) - 1
 
@@ -717,19 +1040,26 @@ class SolidFeatureSession:
         return self.add_center_uv(float(u), float(v))
 
     def remove_center(self, i: int) -> None:
+        """Remove the ``i``-th placed centre (``IndexError`` for a bad index)."""
         if self.placement is None:
             raise RuntimeError("No holes placed")
         del self.placement.centers_uv[i]
 
     def centers_uv(self) -> list[tuple[float, float]]:
+        """The placed hole centres in the placement plane (empty when no face is picked)."""
         return list(self.placement.centers_uv) if self.placement is not None else []
 
     def placement_sketch(self) -> SketchFeature | None:
         """The position sketch the commit creates (face-linked, one construction circle of the hole diameter per
-        centre), or None when no face is picked."""
+        centre), or None when no face is picked.
+
+        The circles take the hole diameter as it is now: the preview sketch follows diameter changes and the
+        committed one has the diameter at the commit (cosmetic: only the circle centres place the holes). Its name is
+        "<hole name> positions" (unique), its id the next free ``sk_N``."""
         pl = self.placement
         if pl is None:
             return None
+        pl.sketch_name = self._placement_name()  # follows a renamed hole
         sk = Sketch(id=pl.sketch_id, name=pl.sketch_name)
         sk.add_point(0.0, 0.0, fixed=True, point_id="origin")
         r = 0.5 * max(float(self.feature.diameter.mm), MIN_DISTANCE_MM)
@@ -737,11 +1067,140 @@ class SolidFeatureSession:
             sk.add_circle(sk.add_point(u, v), r, construction=True)
         return SketchFeature(id=pl.sketch_id, name=pl.sketch_name, plane=pl.plane, sketch=sk, face_ref=pl.face_ref)
 
+    def placement_label(self) -> str:
+        """The placement face in words ("Extrude 1 end cap (linked)" / "fixed plane (not linked)"), "" for none."""
+        if self.placement is None:
+            return ""
+        return describe_face_ref(self.base_document(), self.placement.face_ref)
+
+    def hole_centers_uv(self) -> list[tuple[float, float]]:
+        """Centres of the holes in their sketch's coordinates: the placed ones, else the input sketch's
+        (``hole_ops.hole_centers``); empty when there is none (or not a hole)."""
+        if self.kind != "hole":
+            return []
+        if self.placement is not None:
+            return self.centers_uv()
+        try:
+            return hole_centers(self.sketch_feature())
+        except KeyError:
+            return []
+
+    def hole_centers_world(self) -> list[Vec3]:
+        """The hole centres in world mm (on the sketch's plane as stored / the picked face's plane), e.g. for
+        markers in the viewport."""
+        uv = self.hole_centers_uv()
+        if not uv:
+            return []
+        plane = self.sketch_feature().plane
+        return [plane.to_3d_tuple(u, v) for u, v in uv]  # type: ignore[misc]
+
+    def hole_count(self) -> int:
+        """How many holes the candidate makes (placed centres, or the input sketch's hole centres)."""
+        return len(self.hole_centers_uv())
+
+    # -- run 2: hole presets and types ----------------------------------------------------------------------------
+
     def apply_preset(self, size: str, fit: str) -> None:
-        """Fill the hole's dimensions from a preset (``hole_standards.preset_fields``) for its current type."""
+        """Fill the hole's dimensions from a preset (``hole_standards.preset_fields``) for its current type.
+
+        When that preset has no counterbore / countersink for the current type (e.g. a tap drill) and the current
+        ones no longer fit the new diameter, they are reset to the defaults (2 x diameter, 0.5 x depth, 90 deg)."""
         if self.kind != "hole":
             raise TypeError("presets apply to a hole")
         self.set_fields(**preset_fields(size, fit, self.feature.hole_type))
+        f = self.feature
+        if not self._seat_valid(f, f.hole_type):
+            for key, value in self._seat_defaults(f, f.hole_type).items():
+                setattr(f, key, value)
+
+    def preset_state(self) -> tuple[str, str] | None:
+        """(size, fit), e.g. ("M3", "normal"), while the hole's dimensions are exactly that preset's
+        (``hole_standards.preset_matches``); None ("Custom") otherwise or when it is not a hole."""
+        f = self.feature
+        if not isinstance(f, HoleFeature) or not preset_matches(f):
+            return None
+        return f.size, f.fit
+
+    _SEAT_FIELDS = ("cbore_diameter", "cbore_depth", "csk_diameter", "csk_angle")
+
+    @staticmethod
+    def _seat_valid(f: HoleFeature, hole_type: HoleType) -> bool:
+        """Do the counterbore / countersink values ``hole_type`` uses make sense with the hole's size?"""
+        d = float(f.diameter.mm)
+        blind = f.extent == ExtrudeExtent.BLIND
+        if hole_type == HoleType.COUNTERBORE:
+            if f.cbore_diameter is None or f.cbore_depth is None:
+                return False
+            depth = float(f.cbore_depth.mm)
+            return f.cbore_diameter.mm > d and depth > 0.0 and (not blind or depth < f.depth.mm)
+        if hole_type == HoleType.COUNTERSINK:
+            if f.csk_diameter is None or not 0.0 < f.csk_angle.degrees < 180.0:
+                return False
+            if not f.csk_diameter.mm > d:
+                return False
+            cone = 0.5 * (f.csk_diameter.mm - d) / math.tan(math.radians(0.5 * f.csk_angle.degrees))
+            return not blind or cone < f.depth.mm
+        return True
+
+    @staticmethod
+    def _seat_defaults(f: HoleFeature, hole_type: HoleType) -> dict[str, Any]:
+        """Defaults that always make a valid hole: 2 x diameter, 0.5 x depth, 90 deg (a countersink of 2 x diameter
+        at 90 deg is diameter / 2 deep, so a very shallow blind hole gets a narrower one)."""
+        d = float(f.diameter.mm)
+        if hole_type == HoleType.COUNTERBORE:
+            return {
+                "cbore_diameter": Length.from_mm(DEFAULT_SEAT_DIAMETER_FACTOR * d),
+                "cbore_depth": Length.from_mm(DEFAULT_CBORE_DEPTH_FACTOR * float(f.depth.mm)),
+            }
+        if hole_type == HoleType.COUNTERSINK:
+            csk = DEFAULT_SEAT_DIAMETER_FACTOR * d
+            if f.extent == ExtrudeExtent.BLIND:
+                csk = min(csk, d + float(f.depth.mm))  # cone depth (csk - d) / 2 stays within half the depth
+            return {"csk_diameter": Length.from_mm(csk), "csk_angle": Angle.from_degrees(CSK_ANGLE_DEG)}
+        return {}
+
+    def _hole_type_changed(self, old: HoleType, explicit: dict[str, Any]) -> None:
+        """Fill the new type's counterbore / countersink values and clear the ones it does not use.
+
+        Back to the stored hole's type with its size unchanged: the stored values. Otherwise the recorded preset
+        size's values (``preset_fields`` of its size / fit), else (no preset, or values that do not fit the
+        diameter) ``_seat_defaults``. A value given in the same ``set_fields`` call that differs from what was
+        stored before the call is the user's and is kept."""
+        f = self.feature
+        new = f.hole_type
+        if new == old:
+            return
+        values: dict[str, Any] = {
+            "cbore_diameter": None,
+            "cbore_depth": None,
+            "csk_diameter": None,
+            "csk_angle": f.csk_angle,
+        }
+        orig = feature_from_dict(self._original) if self._original is not None else None
+        same_size = isinstance(orig, HoleFeature) and (
+            (orig.diameter, orig.depth, orig.extent, orig.standard, orig.size, orig.fit)
+            == (f.diameter, f.depth, f.extent, f.standard, f.size, f.fit)
+        )
+        if isinstance(orig, HoleFeature) and orig.hole_type == new and same_size:
+            values = {k: getattr(orig, k) for k in self._SEAT_FIELDS}
+        elif new != HoleType.SIMPLE:
+            filled: dict[str, Any] = {}
+            if f.standard == "iso_metric" and f.size and f.fit:
+                try:
+                    pf = preset_fields(f.size, f.fit, new)
+                except KeyError:
+                    pf = {}
+                for key in self._SEAT_FIELDS:
+                    if key in pf:
+                        filled[key] = Angle.from_degrees(pf[key]) if key == "csk_angle" else Length.from_mm(pf[key])
+            values.update(filled)
+            trial = dataclasses.replace(f, **values)
+            if not self._seat_valid(trial, new):
+                values.update(self._seat_defaults(f, new))
+        for key in self._SEAT_FIELDS:
+            if key in explicit and explicit[key] is not None and explicit[key] != getattr(self._pre_call, key, None):
+                continue  # the user's own value, set together with the type
+            setattr(f, key, values[key])
 
     @staticmethod
     def _baseline_statuses(doc: PartDocument, base_doc: PartDocument) -> dict[str, FeatureBuildStatus]:
@@ -820,15 +1279,25 @@ class SolidFeatureSession:
     def _set_run2_fields(self, fields: dict[str, Any]) -> None:
         """``set_fields`` for hole / fillet / chamfer: lengths in mm (or Length; None clears an optional one),
         ``csk_angle`` in degrees (or Angle), enums by value, ``drill_point`` bool, ``standard`` / ``size`` / ``fit``
-        / ``name`` / ``suppressed`` / ``body_name`` as is."""
+        / ``name`` / ``suppressed`` / ``body_name`` as is.
+
+        A length / angle within float round-off (``ROUND_OFF_TOL``, relative) of the current or the stored value is
+        taken as exactly that value (an mm -> in -> mm round trip never makes the feature dirty). A ``hole_type``
+        change fills / clears the counterbore and countersink values (``_hole_type_changed``): read them back from
+        ``feature`` afterwards."""
         f = self.feature
+        old_type = f.hole_type if isinstance(f, HoleFeature) else None
+        self._pre_call = _copy_feature(f)
+        explicit: dict[str, Any] = {}
         for key, value in fields.items():
             if not hasattr(f, key) or key in ("id", "type", "edge_refs", "edge_indices", "edge_selector", "sketch_id"):
                 raise AttributeError(f"{type(f).__name__} has no editable field {key!r}")
             if key in self._LENGTH_FIELDS:
                 value = None if value is None else value if isinstance(value, Length) else Length.from_mm(float(value))
+                value = self._keep_stored(key, value)
             elif key == "csk_angle":
                 value = value if isinstance(value, Angle) else Angle.from_degrees(float(value))
+                value = self._keep_stored(key, value)
             elif key == "hole_type":
                 value = HoleType(value)
             elif key == "extent":
@@ -837,7 +1306,51 @@ class SolidFeatureSession:
                 value = ExtrudeDirection(value)
             elif key == "drill_point":
                 value = bool(value)
+            explicit[key] = value
+            if key == "body_name" and value != f.body_name:
+                # another body: another pick shape (edge indices / references are looked up again)
+                self._pick_model_cache = None
+                self._pickable = None
+                self._edge_total = None
+                self._ref_cache.clear()
+                self._legacy_refs = None
+                self._legacy_idx = None
             setattr(f, key, value)
+        if isinstance(f, HoleFeature) and old_type is not None:
+            self._hole_type_changed(old_type, explicit)
+
+    def _keep_stored(self, key: str, value: Length | Angle | None) -> Length | Angle | None:
+        """``value``, or the current / stored value of ``key`` when it equals ``value`` up to float round-off."""
+        if value is None:
+            return None
+        attr = "degrees" if isinstance(value, Angle) else "mm"
+        new = float(getattr(value, attr))
+        stored = feature_from_dict(self._original) if self._original is not None else None
+        for have in (getattr(self.feature, key, None), getattr(stored, key, None)):
+            if type(have) is type(value):
+                old = float(getattr(have, attr))
+                if abs(new - old) <= ROUND_OFF_TOL * max(1.0, abs(old)):
+                    return have
+        return value
+
+    def missing_input(self) -> str:
+        """What the user still has to pick / place before the candidate can build, in words ("" when nothing):
+        edges for a fillet / chamfer with an empty edge list, the face and then the centres for a hole placed by
+        clicking. ``update`` reports it as its (not ok) message; the rest of the model is still previewed."""
+        f = self.feature
+        if isinstance(f, (FilletFeature, ChamferFeature)):
+            if f.edge_selector == EdgeSelector.PICKED:
+                empty = not f.edge_refs
+            else:
+                self._legacy_indices()
+                empty = self._legacy_edge_count == 0  # an older feature on seams only still builds
+            return MSG_PICK_EDGES[self.kind] if empty else ""
+        if isinstance(f, HoleFeature) and self.is_new:
+            if self.placement is None and not self.sketch_id:
+                return MSG_PICK_HOLE_FACE
+            if self.placement is not None and not self.placement.centers_uv:
+                return MSG_PLACE_HOLES
+        return ""
 
     def candidate_document(self) -> PartDocument:
         """A copy of the document with the candidate in place (appended when new; a hole placed by clicking also
@@ -885,7 +1398,11 @@ class SolidFeatureSession:
         st = statuses.get(self.feature.id)
         ok = bool(st is not None and st.success and not st.skipped)
         parts: list[str] = []
-        if st is None:
+        missing = self.missing_input()
+        if missing:
+            ok = False
+            parts.append(missing)  # what to do next, instead of the build error it causes
+        elif st is None:
             parts.append(f"{self.feature.name}: not built")
         elif st.skipped:
             parts.append(f"{self.feature.name} is suppressed")
@@ -928,9 +1445,13 @@ class SolidFeatureSession:
     def commit(self, doc: PartDocument) -> tuple[str, str]:
         """Write the candidate into ``doc`` (appended when new, replaced in place when edited) and return
         (feature id, undo label): "Add Extrude 2" / "Edit Extrude 2". The caller rebuilds and records undo.
-        A hole placed by clicking also adds its position sketch (before the hole; the same undo step)."""
+        A hole placed by clicking also adds its position sketch (before the hole; the same undo step).
+        ``ValueError`` with the ``missing_input`` text (nothing written) while edges / a face / centres are missing."""
         if self.closed:
             raise RuntimeError("The feature session is closed")
+        missing = self.missing_input()
+        if missing:
+            raise ValueError(missing)  # nothing to commit yet (no edges / no face / no centres)
         cand = _copy_feature(self.feature)
         if isinstance(cand, ExtrudeFeature) and cand.extent != ExtrudeExtent.UP_TO_FACE:
             cand.up_to_face = None  # no stale hidden reference
