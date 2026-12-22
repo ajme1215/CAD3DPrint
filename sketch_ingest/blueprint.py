@@ -1,0 +1,902 @@
+"""Unified 2.5D and multi-view Base Drawing Blueprint schema, reconciliation, and verifier.
+
+GUI-free and zero AI/ML/CAD-kernel dependencies: pure Python stdlib plus ``cad_core.units``
+and ``sketch_ingest.contracts``.
+"""
+
+from __future__ import annotations
+
+import copy
+import json
+import math
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from cad_core.units import Length, Unit
+from sketch_ingest.contracts import (
+    DimensionBinding,
+    DimensionCallout,
+    IngestResult,
+    VectorArc,
+    VectorCircle,
+    VectorLine,
+    VectorizationConfig,
+)
+
+BLUEPRINT_SCHEMA_VERSION = "1.0"
+DRAWING_MODES: tuple[str, ...] = ("single_2_5d", "multi_view")
+VIEW_ROLES: tuple[str, ...] = (
+    "single_2_5d",
+    "top",
+    "front",
+    "right",
+    "left",
+    "bottom",
+    "back",
+    "isometric",
+)
+FEATURE_KINDS: tuple[str, ...] = (
+    "hole",
+    "slot",
+    "rect_cutout",
+    "circle_boss",
+    "polygon_cutout",
+)
+DIM_KINDS: tuple[str, ...] = (
+    "width",
+    "height",
+    "depth",
+    "thickness",
+    "diameter",
+    "radius",
+    "edge_inset_x",
+    "edge_inset_y",
+    "center_distance",
+    "length",
+    "angle",
+)
+DIM_PROVENANCE: tuple[str, ...] = (
+    "written",
+    "inferred",
+    "propagated",
+    "user_edited",
+    "variant_adjusted",
+)
+PROFILE_SHAPES: tuple[str, ...] = (
+    "rectangle",
+    "l_shape",
+    "rounded_rectangle",
+    "circle",
+    "polygon",
+    "custom",
+)
+
+_AUTHORITATIVE_PROVENANCE = frozenset({"written", "user_edited"})
+
+# Global orthographic axis mapping per view role: (x_global_axis, y_global_axis)
+_ORTHO_AXIS_MAP: dict[str, tuple[str, str]] = {
+    "top": ("overall_width", "overall_depth"),
+    "bottom": ("overall_width", "overall_depth"),
+    "front": ("overall_width", "overall_height"),
+    "back": ("overall_width", "overall_height"),
+    "right": ("overall_depth", "overall_height"),
+    "left": ("overall_depth", "overall_height"),
+}
+
+
+def rect_vertices_mm(width_mm: float, height_mm: float) -> list[tuple[float, float]]:
+    """Return closed-loop CCW rectangle vertices starting at (0, 0)."""
+    w = float(width_mm)
+    h = float(height_mm)
+    return [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)]
+
+
+def _pt_tuple(raw: object) -> tuple[float, float]:
+    seq = list(raw)  # type: ignore[arg-type]
+    return (float(seq[0]), float(seq[1]))
+
+
+def _bbox_tuple(raw: object) -> tuple[int, int, int, int]:
+    seq = list(raw)  # type: ignore[arg-type]
+    return (int(seq[0]), int(seq[1]), int(seq[2]), int(seq[3]))
+
+
+@dataclass(slots=True)
+class BlueprintProfile:
+    """Outer 2D boundary contour of a drawing view in millimeter local coordinates."""
+
+    shape: str
+    width_mm: float
+    height_mm: float
+    vertices_mm: list[tuple[float, float]] = field(default_factory=list)
+    corner_radii_mm: list[float] = field(default_factory=list)
+    center_mm: tuple[float, float] | None = None
+    radius_mm: float | None = None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "shape": self.shape,
+            "width_mm": float(self.width_mm),
+            "height_mm": float(self.height_mm),
+            "vertices_mm": [[float(x), float(y)] for x, y in self.vertices_mm],
+            "corner_radii_mm": [float(r) for r in self.corner_radii_mm],
+            "center_mm": [float(self.center_mm[0]), float(self.center_mm[1])] if self.center_mm is not None else None,
+            "radius_mm": float(self.radius_mm) if self.radius_mm is not None else None,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, object]) -> BlueprintProfile:
+        center = data.get("center_mm")
+        rad = data.get("radius_mm")
+        return cls(
+            shape=str(data.get("shape", "rectangle")),
+            width_mm=float(data.get("width_mm", 0.0)),
+            height_mm=float(data.get("height_mm", 0.0)),
+            vertices_mm=[_pt_tuple(p) for p in list(data.get("vertices_mm", []))],
+            corner_radii_mm=[float(r) for r in list(data.get("corner_radii_mm", []))],
+            center_mm=_pt_tuple(center) if center is not None else None,
+            radius_mm=float(rad) if rad is not None else None,
+        )
+
+
+@dataclass(slots=True)
+class BlueprintFeature:
+    """Interior or boss feature inside a drawing view (hole, slot, cutout, boss)."""
+
+    id: str
+    kind: str
+    center_mm: tuple[float, float]
+    diameter_mm: float | None = None
+    width_mm: float | None = None
+    height_mm: float | None = None
+    angle_deg: float = 0.0
+    through: bool = True
+    depth_mm: float | None = None
+    group_id: str | None = None
+    symmetry_role: str | None = None
+    notes: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "id": self.id,
+            "kind": self.kind,
+            "center_mm": [float(self.center_mm[0]), float(self.center_mm[1])],
+            "diameter_mm": float(self.diameter_mm) if self.diameter_mm is not None else None,
+            "width_mm": float(self.width_mm) if self.width_mm is not None else None,
+            "height_mm": float(self.height_mm) if self.height_mm is not None else None,
+            "angle_deg": float(self.angle_deg),
+            "through": bool(self.through),
+            "depth_mm": float(self.depth_mm) if self.depth_mm is not None else None,
+            "group_id": self.group_id,
+            "symmetry_role": self.symmetry_role,
+            "notes": self.notes,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, object]) -> BlueprintFeature:
+        diam = data.get("diameter_mm")
+        width = data.get("width_mm")
+        height = data.get("height_mm")
+        depth = data.get("depth_mm")
+        return cls(
+            id=str(data["id"]),
+            kind=str(data.get("kind", "hole")),
+            center_mm=_pt_tuple(data.get("center_mm", (0.0, 0.0))),
+            diameter_mm=float(diam) if diam is not None else None,
+            width_mm=float(width) if width is not None else None,
+            height_mm=float(height) if height is not None else None,
+            angle_deg=float(data.get("angle_deg", 0.0)),
+            through=bool(data.get("through", True)),
+            depth_mm=float(depth) if depth is not None else None,
+            group_id=str(data["group_id"]) if data.get("group_id") is not None else None,
+            symmetry_role=str(data["symmetry_role"]) if data.get("symmetry_role") is not None else None,
+            notes=str(data.get("notes", "")),
+        )
+
+
+@dataclass(slots=True)
+class BlueprintDimension:
+    """Dimension annotation attached to a view profile, feature(s), or part thickness."""
+
+    id: str
+    view_id: str
+    kind: str
+    value: float
+    unit: Unit = Unit.MM
+    target_ids: list[str] = field(default_factory=list)
+    raw_text: str = ""
+    provenance: str = "written"
+    confidence: float = 1.0
+    needs_review: bool = False
+    check_value: bool = False
+    suggested_value: float | None = None
+    bbox_px: tuple[int, int, int, int] = (0, 0, 0, 0)
+    note: str = ""
+
+    @property
+    def value_mm(self) -> float:
+        return Length.from_value(self.value, self.unit).mm
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "id": self.id,
+            "view_id": self.view_id,
+            "kind": self.kind,
+            "value": float(self.value),
+            "unit": self.unit.value,
+            "target_ids": list(self.target_ids),
+            "raw_text": self.raw_text,
+            "provenance": self.provenance,
+            "confidence": float(self.confidence),
+            "needs_review": bool(self.needs_review),
+            "check_value": bool(self.check_value),
+            "suggested_value": float(self.suggested_value) if self.suggested_value is not None else None,
+            "bbox_px": list(self.bbox_px),
+            "note": self.note,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, object]) -> BlueprintDimension:
+        sug = data.get("suggested_value")
+        unit_raw = str(data.get("unit", Unit.MM.value))
+        return cls(
+            id=str(data["id"]),
+            view_id=str(data.get("view_id", "")),
+            kind=str(data.get("kind", "length")),
+            value=float(data["value"]),
+            unit=Unit(unit_raw),
+            target_ids=[str(t) for t in list(data.get("target_ids", []))],
+            raw_text=str(data.get("raw_text", "")),
+            provenance=str(data.get("provenance", "written")),
+            confidence=float(data.get("confidence", 1.0)),
+            needs_review=bool(data.get("needs_review", False)),
+            check_value=bool(data.get("check_value", False)),
+            suggested_value=float(sug) if sug is not None else None,
+            bbox_px=_bbox_tuple(data.get("bbox_px", (0, 0, 0, 0))),
+            note=str(data.get("note", "")),
+        )
+
+
+@dataclass(slots=True)
+class BlueprintView:
+    """One 2D orthographic view (or a single 2.5D view with thickness notes)."""
+
+    id: str
+    role: str
+    profile: BlueprintProfile
+    features: list[BlueprintFeature] = field(default_factory=list)
+    dimensions: list[BlueprintDimension] = field(default_factory=list)
+    source_image_path: str = ""
+    source_bbox_px: tuple[int, int, int, int] = (0, 0, 0, 0)
+    rotation_applied_deg: int = 0
+    implied_symmetry: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "id": self.id,
+            "role": self.role,
+            "profile": self.profile.to_dict(),
+            "features": [f.to_dict() for f in self.features],
+            "dimensions": [d.to_dict() for d in self.dimensions],
+            "source_image_path": self.source_image_path,
+            "source_bbox_px": list(self.source_bbox_px),
+            "rotation_applied_deg": int(self.rotation_applied_deg),
+            "implied_symmetry": list(self.implied_symmetry),
+            "notes": list(self.notes),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, object]) -> BlueprintView:
+        return cls(
+            id=str(data["id"]),
+            role=str(data.get("role", "single_2_5d")),
+            profile=BlueprintProfile.from_dict(dict(data["profile"])),  # type: ignore[arg-type]
+            features=[BlueprintFeature.from_dict(dict(f)) for f in list(data.get("features", []))],  # type: ignore[arg-type]
+            dimensions=[BlueprintDimension.from_dict(dict(d)) for d in list(data.get("dimensions", []))],  # type: ignore[arg-type]
+            source_image_path=str(data.get("source_image_path", "")),
+            source_bbox_px=_bbox_tuple(data.get("source_bbox_px", (0, 0, 0, 0))),
+            rotation_applied_deg=int(data.get("rotation_applied_deg", 0)),
+            implied_symmetry=[str(s) for s in list(data.get("implied_symmetry", []))],
+            notes=[str(n) for n in list(data.get("notes", []))],
+        )
+
+
+@dataclass(slots=True)
+class BlueprintConflict:
+    """Validation finding or cross-view disagreement detected deterministically."""
+
+    code: str
+    severity: str  # "error" | "warning" | "info"
+    message: str
+    view_ids: list[str] = field(default_factory=list)
+    dimension_ids: list[str] = field(default_factory=list)
+    feature_ids: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "code": self.code,
+            "severity": self.severity,
+            "message": self.message,
+            "view_ids": list(self.view_ids),
+            "dimension_ids": list(self.dimension_ids),
+            "feature_ids": list(self.feature_ids),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, object]) -> BlueprintConflict:
+        return cls(
+            code=str(data["code"]),
+            severity=str(data.get("severity", "warning")),
+            message=str(data.get("message", "")),
+            view_ids=[str(v) for v in list(data.get("view_ids", []))],
+            dimension_ids=[str(d) for d in list(data.get("dimension_ids", []))],
+            feature_ids=[str(f) for f in list(data.get("feature_ids", []))],
+        )
+
+
+@dataclass(slots=True)
+class DrawingBlueprint:
+    """Top-level 2D engineering blueprint supporting single 2.5D and multi-view sketches."""
+
+    name: str = "Untitled Drawing"
+    drawing_mode: str = "single_2_5d"
+    default_unit: Unit = Unit.MM
+    ingest_engine: str = "local_ai"
+    part_thickness_mm: float | None = None
+    thickness_provenance: str = "inferred"
+    views: list[BlueprintView] = field(default_factory=list)
+    conflicts: list[BlueprintConflict] = field(default_factory=list)
+    missing_dimensions: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    schema_version: str = BLUEPRINT_SCHEMA_VERSION
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "schema_version": self.schema_version,
+            "name": self.name,
+            "drawing_mode": self.drawing_mode,
+            "default_unit": self.default_unit.value,
+            "ingest_engine": self.ingest_engine,
+            "part_thickness_mm": float(self.part_thickness_mm) if self.part_thickness_mm is not None else None,
+            "thickness_provenance": self.thickness_provenance,
+            "views": [v.to_dict() for v in self.views],
+            "conflicts": [c.to_dict() for c in self.conflicts],
+            "missing_dimensions": list(self.missing_dimensions),
+            "warnings": list(self.warnings),
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, object]) -> DrawingBlueprint:
+        thick = data.get("part_thickness_mm")
+        return cls(
+            name=str(data.get("name", "Untitled Drawing")),
+            drawing_mode=str(data.get("drawing_mode", "single_2_5d")),
+            default_unit=Unit(str(data.get("default_unit", Unit.MM.value))),
+            ingest_engine=str(data.get("ingest_engine", "local_ai")),
+            part_thickness_mm=float(thick) if thick is not None else None,
+            thickness_provenance=str(data.get("thickness_provenance", "inferred")),
+            views=[BlueprintView.from_dict(dict(v)) for v in list(data.get("views", []))],  # type: ignore[arg-type]
+            conflicts=[BlueprintConflict.from_dict(dict(c)) for c in list(data.get("conflicts", []))],  # type: ignore[arg-type]
+            missing_dimensions=[str(m) for m in list(data.get("missing_dimensions", []))],
+            warnings=[str(w) for w in list(data.get("warnings", []))],
+            schema_version=str(data.get("schema_version", BLUEPRINT_SCHEMA_VERSION)),
+        )
+
+    def to_json(self, indent: int = 2) -> str:
+        return json.dumps(self.to_dict(), indent=indent) + "\n"
+
+    @classmethod
+    def from_json(cls, text: str) -> DrawingBlueprint:
+        raw = json.loads(text)
+        if not isinstance(raw, dict):
+            raise ValueError("DrawingBlueprint JSON root must be an object.")
+        return cls.from_dict(raw)
+
+    def save(self, path: str | Path) -> Path:
+        dest = Path(path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(self.to_json(indent=2), encoding="utf-8")
+        return dest
+
+    @classmethod
+    def load(cls, path: str | Path) -> DrawingBlueprint:
+        return cls.from_json(Path(path).read_text(encoding="utf-8"))
+
+
+# ---------------------------------------------------------------------------
+# Cross-view orthographic dimension reconciliation
+# ---------------------------------------------------------------------------
+
+
+def _is_profile_dimension(dim: BlueprintDimension) -> bool:
+    """True when ``dim`` describes the view's overall profile rather than a specific interior feature."""
+    return not dim.target_ids or all(t in ("profile", "outline", "part", dim.view_id) for t in dim.target_ids)
+
+
+def _dim_matches_local_axis(view_role: str, local_axis: str, dim: BlueprintDimension) -> bool:
+    if not _is_profile_dimension(dim):
+        return False
+    if local_axis == "x":
+        if view_role in ("right", "left"):
+            return dim.kind in ("width", "depth")
+        return dim.kind == "width"
+    # local_axis == "y"
+    if view_role in ("top", "bottom"):
+        return dim.kind in ("height", "depth")
+    if view_role in ("front", "back", "right", "left"):
+        return dim.kind in ("height", "thickness")
+    return dim.kind == "height"
+
+
+def _scale_view_axis(view: BlueprintView, local_axis: str, target_mm: float) -> None:
+    """Proportionally scale a view's profile and feature centers along ``'x'`` or ``'y'``."""
+    if target_mm <= 1e-6:
+        return
+    if local_axis == "x":
+        cur = float(view.profile.width_mm)
+        scale = (target_mm / cur) if cur > 1e-6 else 1.0
+        view.profile.width_mm = float(target_mm)
+        if view.profile.vertices_mm:
+            view.profile.vertices_mm = [(x * scale, y) for x, y in view.profile.vertices_mm]
+        else:
+            view.profile.vertices_mm = rect_vertices_mm(view.profile.width_mm, view.profile.height_mm)
+        if view.profile.center_mm is not None:
+            view.profile.center_mm = (view.profile.center_mm[0] * scale, view.profile.center_mm[1])
+        for feat in view.features:
+            feat.center_mm = (feat.center_mm[0] * scale, feat.center_mm[1])
+    else:
+        cur = float(view.profile.height_mm)
+        scale = (target_mm / cur) if cur > 1e-6 else 1.0
+        view.profile.height_mm = float(target_mm)
+        if view.profile.vertices_mm:
+            view.profile.vertices_mm = [(x, y * scale) for x, y in view.profile.vertices_mm]
+        else:
+            view.profile.vertices_mm = rect_vertices_mm(view.profile.width_mm, view.profile.height_mm)
+        if view.profile.center_mm is not None:
+            view.profile.center_mm = (view.profile.center_mm[0], view.profile.center_mm[1] * scale)
+        for feat in view.features:
+            feat.center_mm = (feat.center_mm[0], feat.center_mm[1] * scale)
+
+
+def _next_dim_id(view: BlueprintView, prefix: str) -> str:
+    existing = {d.id for d in view.dimensions}
+    idx = 1
+    while f"{view.id}_{prefix}_{idx}" in existing:
+        idx += 1
+    return f"{view.id}_{prefix}_{idx}"
+
+
+def reconcile_multiview_dimensions(
+    blueprint: DrawingBlueprint,
+    *,
+    rel_tol: float = 0.02,
+    abs_tol_mm: float = 0.5,
+) -> DrawingBlueprint:
+    """Reconcile shared axes across orthographic views (Top / Front / Right / Left / Back / Bottom).
+
+    Returns a deep-copied blueprint with:
+    * Authoritative disagreements recorded as ``cross_view_mismatch`` errors and flagged ``check_value=True``.
+    * Consensus values propagated to mating views lacking an authoritative dimension on that axis.
+    * ``part_thickness_mm`` populated from consensus ``overall_height`` when unset or inferred.
+    """
+    bp = copy.deepcopy(blueprint)
+    bp.conflicts = [c for c in bp.conflicts if c.code != "cross_view_mismatch"]
+
+    axis_slots: dict[str, list[tuple[BlueprintView, str]]] = {
+        "overall_width": [],
+        "overall_depth": [],
+        "overall_height": [],
+    }
+    for view in bp.views:
+        mapping = _ORTHO_AXIS_MAP.get(view.role)
+        if mapping is None:
+            continue
+        x_axis, y_axis = mapping
+        axis_slots[x_axis].append((view, "x"))
+        axis_slots[y_axis].append((view, "y"))
+
+    for global_axis, entries in axis_slots.items():
+        if not entries:
+            continue
+        authoritative: list[tuple[BlueprintView, str, BlueprintDimension]] = []
+        for view, local_axis in entries:
+            for dim in view.dimensions:
+                if (
+                    dim.provenance in _AUTHORITATIVE_PROVENANCE
+                    and not dim.check_value
+                    and _dim_matches_local_axis(view.role, local_axis, dim)
+                ):
+                    authoritative.append((view, local_axis, dim))
+
+        if not authoritative:
+            continue
+
+        vals_mm = [d.value_mm for _, _, d in authoritative]
+        min_v, max_v = min(vals_mm), max(vals_mm)
+        tol = max(float(abs_tol_mm), float(rel_tol) * max_v)
+        if len(authoritative) >= 2 and (max_v - min_v) > tol:
+            for _, _, dim in authoritative:
+                dim.check_value = True
+                dim.needs_review = True
+            summary = ", ".join(f"{v.id}={d.value_mm:g} mm" for v, _, d in authoritative)
+            bp.conflicts.append(
+                BlueprintConflict(
+                    code="cross_view_mismatch",
+                    severity="error",
+                    message=f"Views disagree on {global_axis.replace('_', ' ')}: {summary}.",
+                    view_ids=list(dict.fromkeys(v.id for v, _, _ in authoritative)),
+                    dimension_ids=[d.id for _, _, d in authoritative],
+                )
+            )
+            continue
+
+        consensus_mm = sum(vals_mm) / float(len(vals_mm))
+        src_view_id = authoritative[0][0].id
+        src_views_with_auth = {v.id for v, _, _ in authoritative}
+
+        for view, local_axis in entries:
+            if view.id in src_views_with_auth:
+                continue
+            _scale_view_axis(view, local_axis, consensus_mm)
+            dim_kind = "width" if local_axis == "x" else "height"
+            target_unit = bp.default_unit
+            display_val = Length.from_mm(consensus_mm).to(target_unit)
+            existing_prop = next(
+                (
+                    d
+                    for d in view.dimensions
+                    if d.provenance == "propagated" and _dim_matches_local_axis(view.role, local_axis, d)
+                ),
+                None,
+            )
+            note = f"Propagated from {src_view_id} ({global_axis.replace('_', ' ')})"
+            if existing_prop is not None:
+                existing_prop.value = display_val
+                existing_prop.unit = target_unit
+                existing_prop.note = note
+            else:
+                view.dimensions.append(
+                    BlueprintDimension(
+                        id=_next_dim_id(view, f"prop_{dim_kind}"),
+                        view_id=view.id,
+                        kind=dim_kind,
+                        value=display_val,
+                        unit=target_unit,
+                        target_ids=["profile"],
+                        raw_text=f"{display_val:g} {target_unit.value}",
+                        provenance="propagated",
+                        confidence=1.0,
+                        note=note,
+                    )
+                )
+
+        if global_axis == "overall_height" and (
+            bp.part_thickness_mm is None or bp.thickness_provenance == "inferred"
+        ):
+            bp.part_thickness_mm = consensus_mm
+            bp.thickness_provenance = "propagated"
+
+    return bp
+
+
+# ---------------------------------------------------------------------------
+# Deterministic geometry sanity verifier
+# ---------------------------------------------------------------------------
+
+
+def _feature_half_extents(feat: BlueprintFeature) -> tuple[float, float]:
+    if feat.kind in ("hole", "circle_boss"):
+        r = 0.5 * float(feat.diameter_mm or 0.0)
+        return (r, r)
+    fw = float(feat.width_mm or feat.diameter_mm or 0.0)
+    fh = float(feat.height_mm or feat.diameter_mm or 0.0)
+    rad = math.radians(float(feat.angle_deg or 0.0))
+    c, s = abs(math.cos(rad)), abs(math.sin(rad))
+    return (0.5 * (fw * c + fh * s), 0.5 * (fw * s + fh * c))
+
+
+def _append_unique(target: list[str], message: str) -> None:
+    if message not in target:
+        target.append(message)
+
+
+def verify_blueprint_geometry(
+    blueprint: DrawingBlueprint,
+    *,
+    drawn_aspect_ratios: dict[str, float] | None = None,
+    aspect_tolerance: float = 1.45,
+) -> list[BlueprintConflict]:
+    """Run deterministic geometric & sanity checks on every view of ``blueprint``.
+
+    Mutates ``blueprint.missing_dimensions`` (adding plain-English notes without duplicates) and
+    flags contradictory aspect-ratio dimensions with ``check_value=True, needs_review=True``.
+    Returns the newly detected ``BlueprintConflict`` list (does not discard ``cross_view_mismatch``
+    conflicts already stored on ``blueprint``).
+    """
+    findings: list[BlueprintConflict] = []
+    ratios = drawn_aspect_ratios or {}
+
+    for view in blueprint.views:
+        w = float(view.profile.width_mm)
+        h = float(view.profile.height_mm)
+        if w <= 0.0 or h <= 0.0:
+            findings.append(
+                BlueprintConflict(
+                    code="invalid_profile",
+                    severity="error",
+                    message=f"View '{view.id}' has non-positive dimensions ({w:g} x {h:g} mm).",
+                    view_ids=[view.id],
+                )
+            )
+            continue
+
+        if view.id in ratios and ratios[view.id] > 1e-6:
+            drawn_ar = float(ratios[view.id])
+            w_dims = [
+                d
+                for d in view.dimensions
+                if d.provenance in _AUTHORITATIVE_PROVENANCE and _dim_matches_local_axis(view.role, "x", d)
+            ]
+            h_dims = [
+                d
+                for d in view.dimensions
+                if d.provenance in _AUTHORITATIVE_PROVENANCE and _dim_matches_local_axis(view.role, "y", d)
+            ]
+            if w_dims and h_dims:
+                stated_ar = w_dims[0].value_mm / max(h_dims[0].value_mm, 1e-6)
+                ratio_err = max(stated_ar / drawn_ar, drawn_ar / max(stated_ar, 1e-6))
+                if ratio_err > float(aspect_tolerance):
+                    for dim in (*w_dims, *h_dims):
+                        dim.check_value = True
+                        dim.needs_review = True
+                        if not dim.note:
+                            dim.note = "Check value: stated aspect ratio does not match drawn proportions."
+                    findings.append(
+                        BlueprintConflict(
+                            code="aspect_ratio_mismatch",
+                            severity="warning",
+                            message=(
+                                f"View '{view.id}' stated aspect ratio ({stated_ar:.2f}) differs from "
+                                f"drawn proportions ({drawn_ar:.2f})."
+                            ),
+                            view_ids=[view.id],
+                            dimension_ids=[d.id for d in (*w_dims, *h_dims)],
+                        )
+                    )
+
+        # Feature bounds & wall margins
+        circles: list[BlueprintFeature] = []
+        for feat in view.features:
+            if feat.kind not in ("hole", "slot", "rect_cutout"):
+                continue
+            rx, ry = _feature_half_extents(feat)
+            if rx <= 0.0 or ry <= 0.0:
+                continue
+            cx, cy = feat.center_mm
+            margin_left = cx - rx
+            margin_right = w - (cx + rx)
+            margin_bottom = cy - ry
+            margin_top = h - (cy + ry)
+            min_margin = min(margin_left, margin_right, margin_bottom, margin_top)
+
+            if min_margin < -1e-6:
+                findings.append(
+                    BlueprintConflict(
+                        code="hole_wall_overlap",
+                        severity="error",
+                        message=f"Feature '{feat.id}' in view '{view.id}' extends outside the outer boundary.",
+                        view_ids=[view.id],
+                        feature_ids=[feat.id],
+                    )
+                )
+            else:
+                safe_min = max(1.5, 0.25 * min(2.0 * rx, 2.0 * ry))
+                if min_margin < safe_min:
+                    findings.append(
+                        BlueprintConflict(
+                            code="thin_wall",
+                            severity="warning",
+                            message=(
+                                f"Feature '{feat.id}' in view '{view.id}' has a thin wall margin "
+                                f"({min_margin:.2f} mm < recommended {safe_min:.2f} mm)."
+                            ),
+                            view_ids=[view.id],
+                            feature_ids=[feat.id],
+                        )
+                    )
+            if feat.kind == "hole":
+                circles.append(feat)
+
+        # Pairwise hole overlap check
+        for i in range(len(circles)):
+            a = circles[i]
+            ra = 0.5 * float(a.diameter_mm or 0.0)
+            for j in range(i + 1, len(circles)):
+                b = circles[j]
+                rb = 0.5 * float(b.diameter_mm or 0.0)
+                dist = math.hypot(a.center_mm[0] - b.center_mm[0], a.center_mm[1] - b.center_mm[1])
+                if dist < (ra + rb - 1e-6):
+                    findings.append(
+                        BlueprintConflict(
+                            code="hole_overlap",
+                            severity="error",
+                            message=(
+                                f"Holes '{a.id}' and '{b.id}' overlap in view '{view.id}' "
+                                f"(center spacing {dist:.2f} mm < {ra + rb:.2f} mm)."
+                            ),
+                            view_ids=[view.id],
+                            feature_ids=[a.id, b.id],
+                        )
+                    )
+
+        # Unwritten feature positions check
+        if view.features:
+            has_pos_dim = any(
+                d.kind in ("edge_inset_x", "edge_inset_y", "center_distance")
+                and d.provenance in _AUTHORITATIVE_PROVENANCE
+                for d in view.dimensions
+            )
+            if not has_pos_dim:
+                msg = (
+                    f"View '{view.id}': feature center positions (edge insets / spacing) were not "
+                    "written on the sketch and were estimated from the drawing."
+                )
+                findings.append(
+                    BlueprintConflict(
+                        code="unwritten_dimension",
+                        severity="info",
+                        message=msg,
+                        view_ids=[view.id],
+                        feature_ids=[f.id for f in view.features],
+                    )
+                )
+                _append_unique(blueprint.missing_dimensions, msg)
+
+    if blueprint.part_thickness_mm is None:
+        _append_unique(
+            blueprint.missing_dimensions,
+            "Part thickness / extrusion depth was not found on the drawing.",
+        )
+
+    return findings
+
+
+# ---------------------------------------------------------------------------
+# View -> IngestResult adapter (keeps compatibility with existing SketchToCadBinder)
+# ---------------------------------------------------------------------------
+
+
+def _rotate_pt(x: float, y: float, angle_rad: float, cx: float, cy: float) -> tuple[float, float]:
+    c, s = math.cos(angle_rad), math.sin(angle_rad)
+    return (cx + x * c - y * s, cy + x * s + y * c)
+
+
+def blueprint_view_to_ingest_result(
+    view: BlueprintView,
+    *,
+    part_thickness_mm: float | None = None,
+) -> IngestResult:
+    """Convert one ``BlueprintView`` into an ``IngestResult`` compatible with existing review/CAD tools."""
+    lines: list[VectorLine] = []
+    circles: list[VectorCircle] = []
+    arcs: list[VectorArc] = []
+    callouts: list[DimensionCallout] = []
+    bindings: list[DimensionBinding] = []
+
+    profile = view.profile
+    l_idx = 0
+    c_idx = 0
+    a_idx = 0
+    profile_line_ids: list[str] = []
+
+    if profile.shape == "circle" and (profile.radius_mm or profile.width_mm > 0):
+        c_idx += 1
+        r = float(profile.radius_mm if profile.radius_mm is not None else 0.5 * profile.width_mm)
+        ctr = profile.center_mm if profile.center_mm is not None else (0.5 * profile.width_mm, 0.5 * profile.height_mm)
+        circles.append(VectorCircle(id=f"circle_{c_idx}", center_mm=ctr, radius_mm=r))
+    else:
+        verts = profile.vertices_mm if len(profile.vertices_mm) >= 3 else rect_vertices_mm(profile.width_mm, profile.height_mm)
+        for i in range(len(verts)):
+            l_idx += 1
+            lid = f"line_{l_idx}"
+            lines.append(VectorLine(id=lid, start_mm=verts[i], end_mm=verts[(i + 1) % len(verts)]))
+            profile_line_ids.append(lid)
+
+    feat_to_prim: dict[str, str] = {}
+    for feat in view.features:
+        cx, cy = feat.center_mm
+        if feat.kind in ("hole", "circle_boss") and feat.diameter_mm and feat.diameter_mm > 0:
+            c_idx += 1
+            cid = f"circle_{c_idx}"
+            circles.append(VectorCircle(id=cid, center_mm=(cx, cy), radius_mm=0.5 * float(feat.diameter_mm)))
+            feat_to_prim[feat.id] = cid
+        elif feat.kind == "slot" and feat.width_mm and feat.height_mm:
+            major = max(float(feat.width_mm), float(feat.height_mm))
+            minor = min(float(feat.width_mm), float(feat.height_mm))
+            r = 0.5 * minor
+            half_span = max(0.0, 0.5 * (major - minor))
+            ang = math.radians(float(feat.angle_deg or 0.0) + (90.0 if feat.height_mm > feat.width_mm else 0.0))
+            c1 = _rotate_pt(-half_span, 0.0, ang, cx, cy)
+            c2 = _rotate_pt(half_span, 0.0, ang, cx, cy)
+            p1 = _rotate_pt(-half_span, -r, ang, cx, cy)
+            p2 = _rotate_pt(half_span, -r, ang, cx, cy)
+            p3 = _rotate_pt(half_span, r, ang, cx, cy)
+            p4 = _rotate_pt(-half_span, r, ang, cx, cy)
+            l_idx += 1
+            lid1 = f"line_{l_idx}"
+            lines.append(VectorLine(id=lid1, start_mm=p1, end_mm=p2))
+            a_idx += 1
+            arcs.append(VectorArc(id=f"arc_{a_idx}", center_mm=c2, start_mm=p2, end_mm=p3, ccw=True))
+            l_idx += 1
+            lines.append(VectorLine(id=f"line_{l_idx}", start_mm=p3, end_mm=p4))
+            a_idx += 1
+            arcs.append(VectorArc(id=f"arc_{a_idx}", center_mm=c1, start_mm=p4, end_mm=p1, ccw=True))
+            feat_to_prim[feat.id] = lid1
+        elif feat.kind == "rect_cutout" and feat.width_mm and feat.height_mm:
+            hw, hh = 0.5 * float(feat.width_mm), 0.5 * float(feat.height_mm)
+            ang = math.radians(float(feat.angle_deg or 0.0))
+            corners = [
+                _rotate_pt(-hw, -hh, ang, cx, cy),
+                _rotate_pt(hw, -hh, ang, cx, cy),
+                _rotate_pt(hw, hh, ang, cx, cy),
+                _rotate_pt(-hw, hh, ang, cx, cy),
+            ]
+            first_lid = ""
+            for ci in range(4):
+                l_idx += 1
+                lid = f"line_{l_idx}"
+                if ci == 0:
+                    first_lid = lid
+                lines.append(VectorLine(id=lid, start_mm=corners[ci], end_mm=corners[(ci + 1) % 4]))
+            feat_to_prim[feat.id] = first_lid
+
+    # Identify bottom horizontal edge and right/left vertical edge for linear bindings
+    horiz_edge = None
+    vert_edge = None
+    if profile_line_ids:
+        p_lines = [ln for ln in lines if ln.id in profile_line_ids]
+        horiz_candidates = [ln for ln in p_lines if abs(ln.end_mm[0] - ln.start_mm[0]) >= abs(ln.end_mm[1] - ln.start_mm[1])]
+        vert_candidates = [ln for ln in p_lines if ln not in horiz_candidates]
+        if horiz_candidates:
+            horiz_edge = min(horiz_candidates, key=lambda ln: 0.5 * (ln.start_mm[1] + ln.end_mm[1])).id
+        if vert_candidates:
+            vert_edge = max(vert_candidates, key=lambda ln: 0.5 * (ln.start_mm[0] + ln.end_mm[0])).id
+
+    for dim in view.dimensions:
+        prefix = "diameter" if dim.kind == "diameter" else "radius" if dim.kind == "radius" else ""
+        callout = DimensionCallout(
+            id=dim.id,
+            raw_text=dim.raw_text or f"{dim.value:g} {dim.unit.value}",
+            value=float(dim.value),
+            unit=dim.unit,
+            bbox_px=dim.bbox_px,
+            confidence=dim.confidence,
+            prefix=prefix,
+            needs_review=dim.needs_review,
+            check_value=dim.check_value,
+            suggested_value=dim.suggested_value,
+            note=dim.note,
+        )
+        callouts.append(callout)
+
+        if dim.kind == "width" and _is_profile_dimension(dim) and horiz_edge is not None:
+            bindings.append(DimensionBinding(dim.id, horiz_edge, "horizontal_distance", name="width"))
+        elif dim.kind in ("height", "depth") and _is_profile_dimension(dim) and vert_edge is not None:
+            bindings.append(DimensionBinding(dim.id, vert_edge, "vertical_distance", name="height"))
+        elif dim.kind == "diameter":
+            for tid in dim.target_ids:
+                prim_id = feat_to_prim.get(tid)
+                if prim_id is not None and prim_id.startswith("circle_"):
+                    bindings.append(DimensionBinding(dim.id, prim_id, "diameter", name=f"dia_{tid}"))
+
+    depth_mm = float(part_thickness_mm) if (part_thickness_mm is not None and part_thickness_mm > 0.0) else 10.0
+    cfg = VectorizationConfig(extrude_depth_mm=depth_mm)
+    return IngestResult(
+        lines=lines,
+        circles=circles,
+        arcs=arcs,
+        callouts=callouts,
+        bindings=bindings,
+        config=cfg,
+    )

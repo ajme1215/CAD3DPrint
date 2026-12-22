@@ -124,6 +124,73 @@ def _detect_and_warp_page_quad(bgr: np.ndarray) -> tuple[np.ndarray, bool]:
     return warped, True
 
 
+def _distinct_axis_bins(
+    mask: np.ndarray,
+    *,
+    axis: int,
+    min_span: int,
+    bin_step: int,
+    min_aspect: float = 1.0,
+) -> tuple[int, np.ndarray]:
+    """Count distinct row (axis=0) or column (axis=1) positions of long thin line components.
+
+    Returns ``(distinct_bins, filtered_long_lines_mask)``.
+    """
+    n_cc, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    long_mask = np.zeros_like(mask)
+    bins: set[int] = set()
+    step = max(1, int(bin_step))
+    for lbl in range(1, n_cc):
+        x = int(stats[lbl, cv2.CC_STAT_LEFT])
+        y = int(stats[lbl, cv2.CC_STAT_TOP])
+        cw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        ch = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        span = cw if axis == 0 else ch
+        thick = ch if axis == 0 else cw
+        if span < min_span:
+            continue
+        if (span / max(thick, 1)) < min_aspect:
+            continue
+        pos = (y + ch // 2) if axis == 0 else (x + cw // 2)
+        bins.add(pos // step)
+        long_mask[labels == lbl] = 255
+    return len(bins), long_mask
+
+
+def _strip_vertical_ruled_lines(
+    ink: np.ndarray,
+    clean_gray: np.ndarray,
+    *,
+    is_lined_paper: bool,
+    has_tinted_rules: bool = False,
+) -> tuple[np.ndarray, np.ndarray, bool, bool]:
+    """Subtract thin periodic vertical ruled notebook lines without removing genuine part walls."""
+    h, w = ink.shape[:2]
+    v_span = max(120, int(h * 0.14))
+    if v_span >= h:
+        return ink, clean_gray, is_lined_paper, False
+    v_lines = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, v_span)))
+    if np.count_nonzero(v_lines) == 0:
+        return ink, clean_gray, is_lined_paper, False
+    thick_h = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 1)))
+    thin_v = cv2.bitwise_and(
+        v_lines,
+        cv2.bitwise_not(cv2.dilate(thick_h, cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7)))),
+    )
+    distinct_cols, _ = _distinct_axis_bins(
+        thin_v,
+        axis=1,
+        min_span=v_span,
+        bin_step=max(12, w // 60),
+    )
+    should_strip = distinct_cols >= 3 or (has_tinted_rules and distinct_cols >= 2)
+    if not should_strip:
+        return ink, clean_gray, is_lined_paper, False
+    ink = cv2.bitwise_and(ink, cv2.bitwise_not(thin_v))
+    clean_gray[thin_v > 0] = 255
+    return ink, clean_gray, True, True
+
+
 def _normalize_illumination_and_binarize(bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray, bool]:
     """Normalize lighting, suppress colored/thin ruled notebook lines, and extract dark ink."""
     h, w = bgr.shape[:2]
@@ -162,7 +229,8 @@ def _normalize_illumination_and_binarize(bgr: np.ndarray) -> tuple[np.ndarray, n
         C=14,
     )
 
-    is_lined_paper = ruled_ratio > 0.015
+    has_tinted_rules = ruled_ratio > 0.015
+    is_lined_paper = has_tinted_rules
     if is_lined_paper:
         # Notebook photo: keep dark pen/pencil ink strictly below Otsu/160 ceiling
         dark_thr = min(int(otsu_t), 160)
@@ -171,7 +239,7 @@ def _normalize_illumination_and_binarize(bgr: np.ndarray) -> tuple[np.ndarray, n
         dark_gate = (clean_gray < 215).astype(np.uint8) * 255
         ink = cv2.bitwise_and(adapt, dark_gate)
 
-    # Subtract purely thin horizontal ruled lines (long horizontal runs with thin vertical span)
+    # Subtract purely thin horizontal ruled lines (only when periodic ruling exists, never a 2-edge box)
     h_span = max(80, int(w * 0.07))
     h_lines = cv2.morphologyEx(ink, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (h_span, 1)))
     if np.count_nonzero(h_lines) > 0:
@@ -180,12 +248,23 @@ def _normalize_illumination_and_binarize(bgr: np.ndarray) -> tuple[np.ndarray, n
             h_lines,
             cv2.bitwise_not(cv2.dilate(thick_v, cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7)))),
         )
-        ink = cv2.bitwise_and(ink, cv2.bitwise_not(thin_h))
-        clean_gray[thin_h > 0] = 255
-        if np.count_nonzero(thin_h) > 0.004 * h * w:
-            is_lined_paper = True
+        distinct_rows, _ = _distinct_axis_bins(
+            thin_h,
+            axis=0,
+            min_span=h_span,
+            bin_step=max(12, h // 60),
+        )
+        if distinct_rows >= 3 or (has_tinted_rules and distinct_rows >= 2):
+            ink = cv2.bitwise_and(ink, cv2.bitwise_not(thin_h))
+            clean_gray[thin_h > 0] = 255
+            if np.count_nonzero(thin_h) > 0.004 * h * w or distinct_rows >= 3:
+                is_lined_paper = True
 
-    # Remove tiny specks and residual tilted thin horizontal ruled-line dashes
+    ink, clean_gray, is_lined_paper, has_vertical_rules = _strip_vertical_ruled_lines(
+        ink, clean_gray, is_lined_paper=is_lined_paper, has_tinted_rules=has_tinted_rules
+    )
+
+    # Remove tiny specks and residual tilted thin horizontal (and vertical) ruled-line dashes
     min_speck = 16 if min(h, w) > 800 else 12
     n_labels, labels, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
     cleaned = np.zeros_like(ink)
@@ -198,9 +277,216 @@ def _normalize_illumination_and_binarize(bgr: np.ndarray) -> tuple[np.ndarray, n
         if is_lined_paper and ch <= 6 and cw >= 18 and (cw / max(ch, 1)) >= 6.0:
             clean_gray[labels == lbl] = 255
             continue
+        if has_vertical_rules and cw <= 6 and ch >= 18 and (ch / max(cw, 1)) >= 6.0:
+            clean_gray[labels == lbl] = 255
+            continue
         cleaned[labels == lbl] = 255
 
     return clean_gray, cleaned, is_lined_paper
+
+
+def detect_ruled_orientation_deg(bgr_or_gray: np.ndarray) -> int:
+    """Detect whether periodic ruled notebook lines run vertically (returns ``90``) or horizontally (``0``)."""
+    arr = np.asarray(bgr_or_gray)
+    if arr.size == 0:
+        return 0
+    h0, w0 = arr.shape[:2]
+    max_side = max(h0, w0)
+    if max_side > 1000:
+        scale = 1000.0 / float(max_side)
+        work = cv2.resize(
+            arr,
+            (max(1, int(round(w0 * scale))), max(1, int(round(h0 * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+    else:
+        work = arr
+
+    h, w = work.shape[:2]
+    ksize = max(19, min(49, int(round(min(h, w) * 0.05)) | 1))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize))
+    if work.ndim == 3:
+        norm_bgr = np.empty_like(work)
+        for ch in range(3):
+            bg = cv2.morphologyEx(work[:, :, ch], cv2.MORPH_CLOSE, kernel)
+            norm_bgr[:, :, ch] = cv2.divide(work[:, :, ch], np.maximum(bg, 1), scale=255)
+        gray = cv2.cvtColor(norm_bgr, cv2.COLOR_BGR2GRAY)
+        b_ch, g_ch, r_ch = cv2.split(norm_bgr)
+        blue_excess = b_ch.astype(np.int16) - r_ch.astype(np.int16)
+        max_ch = np.maximum(np.maximum(b_ch, g_ch), r_ch)
+        min_ch = np.minimum(np.minimum(b_ch, g_ch), r_ch)
+        chroma = max_ch.astype(np.int16) - min_ch.astype(np.int16)
+        tint = (((blue_excess > 12) | (chroma > 22)) & (gray > 110)).astype(np.uint8) * 255
+    else:
+        bg = cv2.morphologyEx(work, cv2.MORPH_CLOSE, kernel)
+        gray = cv2.divide(work, np.maximum(bg, 1), scale=255)
+        tint = np.zeros_like(gray)
+
+    block = max(15, (int(round(min(h, w) * 0.035)) | 1))
+    adapt = cv2.adaptiveThreshold(
+        cv2.GaussianBlur(gray, (3, 3), 0),
+        255,
+        cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+        cv2.THRESH_BINARY_INV,
+        blockSize=block,
+        C=10,
+    )
+    cand = cv2.bitwise_or(adapt, tint)
+
+    h_span = max(50, int(w * 0.14))
+    v_span = max(50, int(h * 0.14))
+    h_open = cv2.morphologyEx(cand, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (h_span, 1)))
+    v_open = cv2.morphologyEx(cand, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, v_span)))
+
+    thick_v = cv2.morphologyEx(cand, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (1, 5)))
+    thick_h = cv2.morphologyEx(cand, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_RECT, (5, 1)))
+    thin_h = cv2.bitwise_and(h_open, cv2.bitwise_not(cv2.dilate(thick_v, cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7)))))
+    thin_v = cv2.bitwise_and(v_open, cv2.bitwise_not(cv2.dilate(thick_h, cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7)))))
+
+    h_rows, h_long = _distinct_axis_bins(
+        thin_h,
+        axis=0,
+        min_span=int(w * 0.20),
+        bin_step=max(10, h // 60),
+        min_aspect=8.0,
+    )
+    v_cols, v_long = _distinct_axis_bins(
+        thin_v,
+        axis=1,
+        min_span=int(h * 0.20),
+        bin_step=max(10, w // 60),
+        min_aspect=8.0,
+    )
+    h_score = float(np.count_nonzero(h_long))
+    v_score = float(np.count_nonzero(v_long))
+    if v_cols >= 3 and v_score >= 2.2 * max(h_score, 1.0):
+        return 90
+    if h_rows >= 3 and h_score >= 2.2 * max(v_score, 1.0):
+        return 0
+    return 0
+
+
+def rotate_image_cw(img: np.ndarray, degrees_cw: int) -> np.ndarray:
+    """Losslessly rotate an image clockwise by a multiple of 90 degrees."""
+    deg = int(degrees_cw) % 360
+    if deg == 0:
+        return img.copy()
+    if deg == 90:
+        return cv2.rotate(img, cv2.ROTATE_90_CLOCKWISE)
+    if deg == 180:
+        return cv2.rotate(img, cv2.ROTATE_180)
+    if deg == 270:
+        return cv2.rotate(img, cv2.ROTATE_90_COUNTERCLOCKWISE)
+    raise ValueError(f"degrees_cw must be a multiple of 90, got {degrees_cw!r}")
+
+
+def _merge_overlapping_boxes(boxes: list[tuple[int, int, int, int]]) -> list[tuple[int, int, int, int]]:
+    merged = list(boxes)
+    changed = True
+    while changed:
+        changed = False
+        out: list[tuple[int, int, int, int]] = []
+        used = [False] * len(merged)
+        for i, (ax, ay, aw, ah) in enumerate(merged):
+            if used[i]:
+                continue
+            x0, y0, x1, y1 = ax, ay, ax + aw, ay + ah
+            used[i] = True
+            for j in range(i + 1, len(merged)):
+                if used[j]:
+                    continue
+                bx, by, bw, bh = merged[j]
+                bx1, by1 = bx + bw, by + bh
+                if x0 < bx1 and bx < x1 and y0 < by1 and by < y1:
+                    x0, y0 = min(x0, bx), min(y0, by)
+                    x1, y1 = max(x1, bx1), max(y1, by1)
+                    used[j] = True
+                    changed = True
+            out.append((x0, y0, x1 - x0, y1 - y0))
+        merged = out
+    return merged
+
+
+def segment_candidate_views(
+    binary_ink: np.ndarray,
+    *,
+    min_area_frac: float = 0.015,
+    max_views: int = 4,
+) -> list[tuple[int, int, int, int]]:
+    """Segment separate drawing views (e.g. Top / Front / Right) on a single sheet into ``(x, y, w, h)`` boxes."""
+    ink = (np.asarray(binary_ink) > 0).astype(np.uint8) * 255
+    if ink.size == 0:
+        return []
+    h, w = ink.shape[:2]
+
+    # Drop tiny isolated specks so they don't bridge separate orthographic views
+    n_cc, labels, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    clean_ink = np.zeros_like(ink)
+    for lbl in range(1, n_cc):
+        x = int(stats[lbl, cv2.CC_STAT_LEFT])
+        y = int(stats[lbl, cv2.CC_STAT_TOP])
+        cw = int(stats[lbl, cv2.CC_STAT_WIDTH])
+        ch = int(stats[lbl, cv2.CC_STAT_HEIGHT])
+        area = int(stats[lbl, cv2.CC_STAT_AREA])
+        if area < 12:
+            continue
+        if (x <= 1 or y <= 1 or x + cw >= w - 1 or y + ch >= h - 1) and min(cw, ch) <= 6:
+            continue
+        clean_ink[labels == lbl] = 255
+
+    if np.count_nonzero(clean_ink) == 0:
+        return [(0, 0, w, h)]
+
+    k_size = max(15, int(round(0.03 * min(h, w)))) | 1
+    dil = cv2.dilate(clean_ink, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_size, k_size)))
+    n_grp, _, g_stats, _ = cv2.connectedComponentsWithStats(dil, connectivity=8)
+
+    pad = max(12, int(round(0.015 * min(h, w))))
+    min_bbox_area = float(min_area_frac) * float(h * w)
+    boxes: list[tuple[int, int, int, int]] = []
+    for lbl in range(1, n_grp):
+        bx = int(g_stats[lbl, cv2.CC_STAT_LEFT])
+        by = int(g_stats[lbl, cv2.CC_STAT_TOP])
+        bw = int(g_stats[lbl, cv2.CC_STAT_WIDTH])
+        bh = int(g_stats[lbl, cv2.CC_STAT_HEIGHT])
+        if float(bw * bh) < min_bbox_area:
+            continue
+        if int(np.count_nonzero(clean_ink[by : by + bh, bx : bx + bw])) < 80:
+            continue
+        x0 = max(0, bx - pad)
+        y0 = max(0, by - pad)
+        x1 = min(w, bx + bw + pad)
+        y1 = min(h, by + bh + pad)
+        boxes.append((x0, y0, x1 - x0, y1 - y0))
+
+    if not boxes:
+        return [(0, 0, w, h)]
+
+    merged = _merge_overlapping_boxes(boxes)
+    merged.sort(key=lambda b: b[2] * b[3], reverse=True)
+    kept = merged[: max(1, int(max_views))]
+
+    # Sort top-to-bottom in horizontal bands, then left-to-right within each band
+    kept.sort(key=lambda b: b[1] + 0.5 * b[3])
+    rows: list[list[tuple[int, int, int, int]]] = []
+    for box in kept:
+        cy = box[1] + 0.5 * box[3]
+        placed = False
+        for row in rows:
+            ref_cy = sum(r[1] + 0.5 * r[3] for r in row) / len(row)
+            ref_h = min(r[3] for r in row)
+            if abs(cy - ref_cy) <= 0.5 * min(box[3], ref_h):
+                row.append(box)
+                placed = True
+                break
+        if not placed:
+            rows.append([box])
+
+    ordered: list[tuple[int, int, int, int]] = []
+    for row in rows:
+        row.sort(key=lambda b: b[0])
+        ordered.extend(row)
+    return ordered
 
 
 def _prune_narrow_spikes(poly_pts: list[list[int]]) -> list[list[int]]:
