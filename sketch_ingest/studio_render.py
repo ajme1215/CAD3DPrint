@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import html
 import math
+import zlib
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -518,7 +519,7 @@ def render_view_svg(
 ) -> str:
     """Render a single ``BlueprintView`` as a crisp self-contained SVG string."""
     pal = _theme_palette(theme)
-    pat_id = f"g_{abs(hash((view.id, theme))) % 100000}"
+    pat_id = f"g_{zlib.crc32(repr((view.id, theme)).encode("utf-8")) % 100000}"
     body, _, _, _ = _render_view_group(
         view,
         8.0,
@@ -545,7 +546,7 @@ def render_blueprint_sheet_svg(
 ) -> str:
     """Render a complete 2.5D or multi-view ``DrawingBlueprint`` engineering sheet as SVG."""
     pal = _theme_palette(theme)
-    pat_id = f"s_{abs(hash((blueprint.name, len(blueprint.views), theme))) % 100000}"
+    pat_id = f"s_{zlib.crc32(repr((blueprint.name, len(blueprint.views), theme)).encode("utf-8")) % 100000}"
     title_h = 46.0
     usable_h = max(120.0, float(height_px) - title_h - 16.0)
     usable_w = max(200.0, float(width_px) - 16.0)

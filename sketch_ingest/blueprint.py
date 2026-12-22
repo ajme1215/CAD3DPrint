@@ -9,6 +9,7 @@ from __future__ import annotations
 import copy
 import json
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -70,6 +71,8 @@ PROFILE_SHAPES: tuple[str, ...] = (
     "polygon",
     "custom",
 )
+
+_MISSING_THICKNESS_NOTE = "Part thickness / extrusion depth was not found on the drawing."
 
 _AUTHORITATIVE_PROVENANCE = frozenset({"written", "user_edited"})
 
@@ -756,13 +759,94 @@ def verify_blueprint_geometry(
                 )
                 _append_unique(blueprint.missing_dimensions, msg)
 
-    if blueprint.part_thickness_mm is None:
+    thickness = blueprint.part_thickness_mm
+    if thickness is None:
         _append_unique(
             blueprint.missing_dimensions,
-            "Part thickness / extrusion depth was not found on the drawing.",
+            _MISSING_THICKNESS_NOTE,
         )
+    elif len(blueprint.views) > 1:
+        # The 3D build extrudes by the part thickness, so say so when a side view states another height.
+        for view in blueprint.views:
+            mapping = _ORTHO_AXIS_MAP.get(view.role)
+            if mapping is None or mapping[1] != "overall_height":
+                continue
+            stated = next(
+                (
+                    d
+                    for d in view.dimensions
+                    if d.provenance in _AUTHORITATIVE_PROVENANCE and _dim_matches_local_axis(view.role, "y", d)
+                ),
+                None,
+            )
+            if stated is None or abs(stated.value_mm - thickness) <= max(0.5, 0.02 * max(stated.value_mm, thickness)):
+                continue
+            findings.append(
+                BlueprintConflict(
+                    code="thickness_height_mismatch",
+                    severity="warning",
+                    message=(
+                        f"Part thickness ({thickness:g} mm) differs from the height written in view "
+                        f"'{view.id}' ({stated.value_mm:g} mm). The 3D build uses the part thickness."
+                    ),
+                    view_ids=[view.id],
+                    dimension_ids=[stated.id],
+                )
+            )
 
     return findings
+
+
+# Conflict codes that flag their dimensions with ``check_value`` when they are raised.
+_DIMENSION_FLAGGING_CODES = frozenset({"cross_view_mismatch", "aspect_ratio_mismatch"})
+
+
+def recheck_blueprint_after_edit(
+    blueprint: DrawingBlueprint,
+    edited_dimension_ids: Sequence[str] = (),
+) -> DrawingBlueprint:
+    """Return a copy of ``blueprint`` with every check re-run after the user edited a value.
+
+    A cross-view mismatch flags its dimensions ``check_value=True``, and ``reconcile_multiview_dimensions``
+    ignores flagged dimensions. Those flags are therefore lifted first, so that a disagreement which is
+    still there is found again (instead of being hidden or overwritten) and a repaired one goes away.
+    An ``aspect_ratio_mismatch`` needs the photo to be re-measured, so it is kept until the user edits one
+    of the dimensions it names.
+    """
+    bp = copy.deepcopy(blueprint)
+    edited = set(edited_dimension_ids)
+    kept_aspect = [
+        c for c in bp.conflicts if c.code == "aspect_ratio_mismatch" and edited.isdisjoint(c.dimension_ids)
+    ]
+    flagged_ids = {did for c in bp.conflicts if c.code in _DIMENSION_FLAGGING_CODES for did in c.dimension_ids}
+    for view in bp.views:
+        for dim in view.dimensions:
+            if dim.id in flagged_ids:
+                dim.check_value = False
+                dim.needs_review = dim.provenance != "user_edited" and dim.confidence < 0.80
+
+    if len(bp.views) > 1:
+        bp = reconcile_multiview_dimensions(bp)
+    cross = [c for c in bp.conflicts if c.code == "cross_view_mismatch"]
+
+    aspect_ids = {did for c in kept_aspect for did in c.dimension_ids}
+    for view in bp.views:
+        for dim in view.dimensions:
+            if dim.id in aspect_ids:
+                dim.check_value = True
+                dim.needs_review = True
+
+    if bp.part_thickness_mm is not None:
+        bp.missing_dimensions = [m for m in bp.missing_dimensions if m != _MISSING_THICKNESS_NOTE]
+    bp.conflicts = cross + kept_aspect + verify_blueprint_geometry(bp)
+    return bp
+
+
+def set_view_overall_size(view: BlueprintView, local_axis: str, target_mm: float) -> None:
+    """Resize a view along ``"x"`` or ``"y"``; the outline and the feature centers scale together."""
+    if local_axis not in ("x", "y"):
+        raise ValueError(f"local_axis must be 'x' or 'y', got {local_axis!r}")
+    _scale_view_axis(view, local_axis, target_mm)
 
 
 # ---------------------------------------------------------------------------

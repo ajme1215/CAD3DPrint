@@ -482,6 +482,51 @@ def test_download_artifact_full_cached_resume_fallback_mismatch_and_cancel(tmp_p
         srv2.server_close()
 
 
+def test_dropped_connection_keeps_the_partial_file_and_the_next_try_resumes(tmp_path: Path):
+    data = b"MULTI-GB-MODEL-" * 4096
+    cut = 20_000
+
+    class _DropsOnce(http.server.BaseHTTPRequestHandler):
+        ranges: list[str | None] = []
+
+        def do_GET(self):
+            rng = self.headers.get("Range")
+            self.ranges.append(rng)
+            start = int(rng[6:-1]) if rng else 0
+            self.send_response(206 if rng else 200)
+            if rng:
+                self.send_header("Content-Range", f"bytes {start}-{len(data) - 1}/{len(data)}")
+            self.send_header("Content-Length", str(len(data) - start))
+            self.end_headers()
+            self.wfile.write(data[start:] if rng else data[:cut])
+
+        def log_message(self, _fmt, *_args):
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _DropsOnce)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/model.gguf"
+        spec = ArtifactSpec("model.gguf", url, _sha256_bytes(data), len(data))
+        with pytest.raises(DownloadError, match="Click Download again"):
+            download_artifact(spec, tmp_path, allow_loopback_for_tests=True)
+        assert (tmp_path / "model.gguf.part").stat().st_size == cut
+        assert download_artifact(spec, tmp_path, allow_loopback_for_tests=True).read_bytes() == data
+        assert _DropsOnce.ranges == [None, f"bytes={cut}-"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_hugging_face_storage_hosts_are_allowed_but_lookalikes_are_not():
+    validate = local_ai_catalog.validate_download_url
+    assert validate("https://cas-bridge.xethub.hf.co/x")
+    assert validate("https://us.aws.cdn.hf.co/x")
+    for bad in ("https://evilhf.co/x", "https://hf.co.evil.com/x", "http://us.aws.cdn.hf.co/x"):
+        with pytest.raises(ValueError):
+            validate(bad)
+
+
 def test_extract_engine_archive_zip_targz_and_zip_slip_rejection(tmp_path: Path):
     # Safe zip with nested folder
     zip_path = tmp_path / "engine.zip"
@@ -627,7 +672,7 @@ def _write_mock_llama_server(path: Path) -> Path:
                 length = int(self.headers.get("Content-Length", "0"))
                 req = json.loads(self.rfile.read(length).decode("utf-8"))
                 user_content = req["messages"][1]["content"]
-                mode = user_content[0]["text"]
+                mode = next(item["text"] for item in user_content if item.get("type") == "text")
                 has_img = any(item.get("type") == "image_url" for item in user_content)
                 schema_type = req.get("response_format", {{}}).get("type")
                 if mode == "bad_json":

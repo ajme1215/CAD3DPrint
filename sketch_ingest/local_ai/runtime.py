@@ -194,9 +194,12 @@ class LlamaServerManager:
 
         health_url = assert_loopback_url(f"{base_url}/health")
         deadline = time.monotonic() + float(self.config.startup_timeout_s)
+        proc = self._proc
         while time.monotonic() < deadline:
-            if self._proc.poll() is not None:
-                code = self._proc.returncode
+            if self._proc is not proc:
+                raise LocalAiRuntimeError("llama-server was stopped while it was starting.")
+            if proc.poll() is not None:
+                code = proc.returncode
                 tail = self._read_log_tail()
                 self.stop()
                 detail = f"\n{tail}" if tail else ""
@@ -333,7 +336,9 @@ class LocalVlmClient:
     ) -> dict[str, object]:
         """Send a multimodal chat completion constrained by ``json_schema`` and validate top-level keys."""
         url = assert_loopback_url(f"{self.base_url}/v1/chat/completions")
-        user_content: list[dict[str, object]] = [{"type": "text", "text": user_prompt}]
+        # Images go first: a follow-up question about the same picture then reuses the server's cached reading of
+        # it, which is most of the time on a CPU.
+        user_content: list[dict[str, object]] = []
         for img in images:
             user_content.append(
                 {
@@ -341,6 +346,7 @@ class LocalVlmClient:
                     "image_url": {"url": encode_image_data_url(img, max_side_px=max_side_px)},
                 }
             )
+        user_content.append({"type": "text", "text": user_prompt})
 
         body = {
             "messages": [

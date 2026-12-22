@@ -206,6 +206,13 @@ def download_artifact(
                     fh.write(chunk)
                     downloaded += len(chunk)
                     _emit(progress_cb, artifact.filename, downloaded, max(total_expected, downloaded), "downloading")
+        if downloaded < total_expected:
+            # A dropped connection ends the stream early without an error: keep the .part file, so the next
+            # try resumes instead of failing the checksum and starting a multi-GB download again.
+            raise DownloadError(
+                f"The connection ended before {artifact.filename} was complete. "
+                "Click Download again to continue where it stopped."
+            )
         break
 
     if cancel_check is not None and cancel_check():

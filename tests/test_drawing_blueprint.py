@@ -26,7 +26,6 @@ from sketch_ingest import (
     assemble_blueprint_from_vlm,
     blueprint_view_to_ingest_result,
     detect_ruled_orientation_deg,
-    extract_raw_with_vlm,
     ingest_to_blueprint_non_ai,
     prepare_harness_image,
     reconcile_multiview_dimensions,
@@ -98,7 +97,7 @@ def test_phase_b_modules_have_no_gui_cad_or_ml_imports():
         "anthropic",
         "sklearn",
     }
-    for rel in ("sketch_ingest/blueprint.py", "sketch_ingest/vlm_harness.py"):
+    for rel in ("sketch_ingest/blueprint.py", "sketch_ingest/vlm_harness.py", "sketch_ingest/sketch_reader.py"):
         py_file = ROOT / rel
         tree = ast.parse(py_file.read_text(encoding="utf-8"))
         for node in ast.walk(tree):
@@ -356,39 +355,46 @@ def _meas(value: float | None, unit: str = "mm", raw: str = "", conf: float = 0.
     return {"value": value, "unit": unit, "raw_text": raw, "confidence": conf, "anchor_label": anchor}
 
 
+def _said(*labels: tuple[str, float, str]) -> dict[str, object]:
+    """Model answer to "what is written": ``(handwriting, value, measures)`` in mm."""
+    return {"labels": [{"handwriting": t, "value": v, "unit": "mm", "measures": m} for t, v, m in labels]}
+
+
+def _seen(outline: list[int], *holes: list[int]) -> dict[str, object]:
+    """Model answer to "where are the holes" (0..1000 boxes)."""
+    return {
+        "objects": [{"bbox_2d": outline, "label": "plate outline"}]
+        + [{"bbox_2d": h, "label": "hole"} for h in holes]
+    }
+
+
 def test_vlm_harness_real_photos_2_5d_and_group_propagation():
     # IMG_5988 (rotated notebook rules -> auto_orient detects 90 deg)
     prep_5988 = prepare_harness_image(IMG_5988, auto_orient=True)
     assert prep_5988.overlay_bgr.shape == prep_5988.oriented_bgr.shape
     assert prep_5988.anchors
 
-    mock_5988 = _MockVlmClient(
-        [
+    payload_5988: dict[str, object] = {
+        "drawing_mode": "single_2_5d",
+        "part_thickness": _meas(20.0, "mm", "20MM", 0.92),
+        "views": [
             {
-                "drawing_mode": "single_2_5d",
-                "part_thickness": _meas(20.0, "mm", "20MM", 0.92),
-                "views": [
-                    {
-                        "role": "single_2_5d",
-                        "bbox_norm": [180, 180, 820, 620],
-                        "profile_shape": "rectangle",
-                        "width": _meas(80.0, "mm", "80 mm", 0.95),
-                        "height": _meas(50.0, "mm", "50 mm", 0.93),
-                        "implied_symmetry": ["bilateral_x", "bilateral_y"],
-                        "features": [
-                            {"id": "h1", "kind": "hole", "center_norm": [250, 260], "diameter": _meas(10.0, "mm", "10mm DIA", 0.94), "group_id": "corners"},
-                            {"id": "h2", "kind": "hole", "center_norm": [750, 260], "diameter": _meas(None, "mm", "", 0.0), "group_id": "corners"},
-                            {"id": "h3", "kind": "hole", "center_norm": [250, 540], "diameter": _meas(None, "mm", "", 0.0), "group_id": "corners"},
-                            {"id": "h4", "kind": "hole", "center_norm": [750, 540], "diameter": _meas(None, "mm", "", 0.0), "group_id": "corners"},
-                        ],
-                    }
+                "role": "single_2_5d",
+                "bbox_norm": [180, 180, 820, 620],
+                "profile_shape": "rectangle",
+                "width": _meas(80.0, "mm", "80 mm", 0.95),
+                "height": _meas(50.0, "mm", "50 mm", 0.93),
+                "implied_symmetry": ["bilateral_x", "bilateral_y"],
+                "features": [
+                    {"id": "h1", "kind": "hole", "center_norm": [250, 260], "diameter": _meas(10.0, "mm", "10mm DIA", 0.94), "group_id": "corners"},
+                    {"id": "h2", "kind": "hole", "center_norm": [750, 260], "diameter": _meas(None, "mm", "", 0.0), "group_id": "corners"},
+                    {"id": "h3", "kind": "hole", "center_norm": [250, 540], "diameter": _meas(None, "mm", "", 0.0), "group_id": "corners"},
+                    {"id": "h4", "kind": "hole", "center_norm": [750, 540], "diameter": _meas(None, "mm", "", 0.0), "group_id": "corners"},
                 ],
             }
-        ]
-    )
-    harness = DrawingIngestHarness(vlm_client=mock_5988)
-    bp = harness.ingest(IMG_5988, name="Plate 5988")
-    assert mock_5988.calls[0]["n_images"] == 2  # clean + Set-of-Mark overlay
+        ],
+    }
+    bp = assemble_blueprint_from_vlm([(payload_5988, prep_5988)], name="Plate 5988")
     assert bp.ingest_engine == "local_ai"
     assert bp.drawing_mode == "single_2_5d"
     assert bp.part_thickness_mm == pytest.approx(20.0)
@@ -415,29 +421,24 @@ def test_stage_2b_zoomed_crop_verification_corrects_low_confidence_read():
     assert prep.label_crops
     lbl = next(iter(prep.label_crops))
 
-    mock = _MockVlmClient(
-        [
+    raw: dict[str, object] = {
+        "drawing_mode": "single_2_5d",
+        "part_thickness": _meas(None, "mm", "", 0.0),
+        "views": [
             {
-                "drawing_mode": "single_2_5d",
-                "part_thickness": _meas(None, "mm", "", 0.0),
-                "views": [
-                    {
-                        "role": "single_2_5d",
-                        "bbox_norm": [225, 250, 775, 700],
-                        "profile_shape": "rectangle",
-                        "width": _meas(60.0, "mm", "60 mm", 0.55, anchor=lbl),
-                        "height": _meas(50.0, "mm", "50 mm", 0.94),
-                        "features": [],
-                    }
-                ],
-            },
-            {"value": 80.0, "unit": "mm", "raw_text": "80 mm", "confidence": 0.94},
-        ]
-    )
-    raw = extract_raw_with_vlm(prep, mock)
+                "role": "single_2_5d",
+                "bbox_norm": [225, 250, 775, 700],
+                "profile_shape": "rectangle",
+                "width": _meas(60.0, "mm", "60 mm", 0.55, anchor=lbl),
+                "height": _meas(50.0, "mm", "50 mm", 0.94),
+                "features": [],
+            }
+        ],
+    }
+    mock = _MockVlmClient([{"value": 80.0, "unit": "mm", "raw_text": "80 mm", "confidence": 0.94}])
     verified = verify_low_confidence_crops(raw, prep, mock, confidence_threshold=0.80)
-    assert len(mock.calls) == 2
-    assert mock.calls[1]["n_images"] == 1  # single zoomed crop image
+    assert len(mock.calls) == 1
+    assert mock.calls[0]["n_images"] == 1  # single zoomed crop image
     bp = assemble_blueprint_from_vlm([(verified, prep)], name="Verified")
     assert bp.views[0].profile.width_mm == pytest.approx(80.0)
     w_dim = next(d for d in bp.views[0].dimensions if d.kind == "width")
@@ -454,28 +455,10 @@ def test_multiview_single_page_and_multi_photo_harness_ingestion(tmp_path: Path)
 
     mock_single_page = _MockVlmClient(
         [
-            {
-                "drawing_mode": "multi_view",
-                "part_thickness": _meas(None, "mm", "", 0.0),
-                "views": [
-                    {
-                        "role": "top",
-                        "bbox_norm": [80, 125, 460, 450],
-                        "profile_shape": "rectangle",
-                        "width": _meas(80.0, "mm", "80 mm", 0.95),
-                        "height": _meas(50.0, "mm", "50 mm", 0.95),
-                        "features": [],
-                    },
-                    {
-                        "role": "front",
-                        "bbox_norm": [80, 600, 460, 850],
-                        "profile_shape": "rectangle",
-                        "width": _meas(None, "mm", "", 0.0),
-                        "height": _meas(20.0, "mm", "20 mm", 0.95),
-                        "features": [],
-                    },
-                ],
-            }
+            _said(("80 mm", 80, "overall_width"), ("50 mm", 50, "overall_height")),
+            _seen([0, 0, 1000, 1000]),
+            _said(("20 mm", 20, "overall_height")),
+            _seen([0, 0, 1000, 1000]),
         ]
     )
     bp1 = DrawingIngestHarness(vlm_client=mock_single_page).ingest(p_sheet)
@@ -491,34 +474,10 @@ def test_multiview_single_page_and_multi_photo_harness_ingestion(tmp_path: Path)
     cv2.imwrite(str(p_right), np.full((400, 600, 3), 255, dtype=np.uint8))
     mock_multi = _MockVlmClient(
         [
-            {
-                "drawing_mode": "single_2_5d",
-                "part_thickness": _meas(None, "mm", "", 0.0),
-                "views": [
-                    {
-                        "role": "top",
-                        "bbox_norm": [100, 100, 900, 900],
-                        "profile_shape": "rectangle",
-                        "width": _meas(100.0, "mm", "100 mm", 0.96),
-                        "height": _meas(60.0, "mm", "60 mm", 0.96),
-                        "features": [],
-                    }
-                ],
-            },
-            {
-                "drawing_mode": "single_2_5d",
-                "part_thickness": _meas(None, "mm", "", 0.0),
-                "views": [
-                    {
-                        "role": "right",
-                        "bbox_norm": [100, 100, 900, 900],
-                        "profile_shape": "rectangle",
-                        "width": _meas(None, "mm", "", 0.0),
-                        "height": _meas(25.0, "mm", "25 mm", 0.95),
-                        "features": [],
-                    }
-                ],
-            },
+            _said(("100 mm", 100, "overall_width"), ("60 mm", 60, "overall_height")),
+            _seen([100, 100, 900, 900]),
+            _said(("25 mm", 25, "overall_height")),
+            _seen([100, 100, 900, 900]),
         ]
     )
     bp2 = DrawingIngestHarness(vlm_client=mock_multi).ingest([p_top, p_right], view_role_hints=["top", "right"])
@@ -569,20 +528,10 @@ def test_harness_settings_routing_and_non_ai_fallback(tmp_path: Path):
     # Injected VLM client runs local_ai path cleanly
     mock = _MockVlmClient(
         [
-            {
-                "drawing_mode": "single_2_5d",
-                "part_thickness": _meas(12.0, "mm", "12 mm", 0.9),
-                "views": [
-                    {
-                        "role": "single_2_5d",
-                        "bbox_norm": [225, 250, 725, 666],
-                        "profile_shape": "rectangle",
-                        "width": _meas(80.0, "mm", "80 mm", 0.95),
-                        "height": _meas(50.0, "mm", "50 mm", 0.95),
-                        "features": [],
-                    }
-                ],
-            }
+            _said(
+                ("80 mm", 80, "overall_width"), ("50 mm", 50, "overall_height"), ("12 mm", 12, "part_thickness")
+            ),
+            _seen([225, 250, 725, 666]),
         ]
     )
     bp_ai = DrawingIngestHarness(settings_manager=mgr, vlm_client=mock).ingest(p_plate)

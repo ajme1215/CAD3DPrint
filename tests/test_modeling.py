@@ -28,7 +28,9 @@ from cad_core import (
 
 def test_cad_core_has_zero_ui_or_ai_imports():
     forbidden = {"PySide6", "PyQt5", "PyQt6", "vtk", "vtkmodules", "ui_desktop", "print_export", "sketch_ingest",
-                 "openai", "anthropic", "torch", "tensorflow", "sklearn", "transformers"}
+                 "openai", "anthropic", "torch", "tensorflow", "sklearn", "transformers",
+                 # AI may assist on top of the kernel, but the kernel itself never calls it, local or not
+                 "onnxruntime", "llama_cpp", "keras", "jax"}
     core_dir = Path(__file__).resolve().parent.parent / "cad_core"
     for py_file in core_dir.rglob("*.py"):
         tree = ast.parse(py_file.read_text(encoding="utf-8"))

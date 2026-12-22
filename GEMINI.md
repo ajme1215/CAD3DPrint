@@ -1,11 +1,22 @@
 # CAD3DPrint — Standing Project Rules & Architecture
 
-## 1. Zero AI / ML in Core CAD; Managed Local-Only AI for Drawing Ingest
-- **Core CAD & export (`cad_core/`, `print_export/`) stay 100% deterministic:** **NEVER** add AI, neural network, deep learning, machine learning, or external LLM packages to `cad_core/`, `pyproject.toml`, or `.venv` (no `torch`, `tensorflow`, `keras`, `onnx`, `openai`, `anthropic`, `transformers`, `langchain`, `llama`, `scikit-learn`/`sklearn`, `xgboost`, `lightgbm`, `jax`, `diffusers`).
-- Enforced automatically for the core install by `test_zero_ai_dependencies_installed` in `tests/test_ui_smoke.py` and `test_cad_core_has_zero_ui_or_ai_imports` in `tests/test_modeling.py`.
-- **Managed Local-Only AI Drawing Ingest (`sketch_ingest/local_ai/`):** runs a standalone local `llama.cpp` `llama-server` binary (Windows Vulkan x64 with CPU fallback) and quantized `Qwen3-VL` GGUF model stored under `%LOCALAPPDATA%\CAD3DPrint\local_ai\` (outside `.venv` and git), communicating **strictly over `127.0.0.1` loopback**.
-- **Privacy rule:** **Never upload user photos, drawings, or CAD files online** (no cloud OCR / AI services). Network access is limited strictly to user-initiated download/update of SHA-256-verified open-weight runtime and model files.
-- **Consent & persistent toggle rule:** Local AI Drawing Ingest starts **off** by default, displays an **AI Disclosure & Accuracy Warning** before enabling, persists the user's `use_local_ai` choice across sessions (`QSettings`) once enabled until toggled off in Settings, falls back to the deterministic OpenCV + Tesseract pipeline when toggled off, and passes all AI reads through deterministic geometric/sanity checks.
+## 1. Local AI Everywhere, Cloud AI Never
+Owner's decision, 2026-12-22. It replaces the old "zero AI / ML" rule.
+- **Local AI is allowed across the whole program:** drawing ingest today, and assistance in the CAD section.
+- **It must run on the user's own computer.** Never send the user's photos, drawings, parts or CAD files to the cloud (no
+  cloud OCR or AI services, no cloud AI packages). The internet is only for runtime and model downloads that the user
+  starts, checked against a pinned SHA-256. Enforced by `test_no_cloud_ai_packages_or_imports` in `tests/test_ui_smoke.py`
+  and by the loopback guard in `sketch_ingest/local_ai/runtime.py`.
+- **The geometry kernel stays deterministic** (`cad_core/`, `print_export/`): the same input always gives the same part. AI
+  assistance sits on top: it proposes edits, the user accepts them, and they run as normal feature operations. The kernel
+  never imports AI code (`test_cad_core_has_zero_ui_or_ai_imports` in `tests/test_modeling.py`).
+- **How it runs today (`sketch_ingest/local_ai/`):** a standalone `llama.cpp` `llama-server` (Windows Vulkan x64, CPU
+  fallback) and quantized `Qwen3-VL` GGUF files under `%LOCALAPPDATA%\CAD3DPrint\local_ai\` (outside `.venv` and git),
+  reached **only over `127.0.0.1`**. Prefer this shared runtime over adding a Python ML package to `pyproject.toml`; ask the
+  owner before adding one, because it makes the install much larger.
+- **Drawing ingest toggle:** AI is **off** by default, shows an **AI Disclosure & Accuracy Warning** before it is first
+  enabled, then stays on (`QSettings`) until the user turns it off in Settings. The non-AI OpenCV + Tesseract reader stays
+  available, and every AI read goes through deterministic geometry checks.
 
 ## 2. Environment & Deterministic Stack (Windows 11, Python 3.12)
 - **Python virtualenv:** `.\.venv\Scripts\python.exe`
@@ -40,11 +51,13 @@
   - `ocr_dimensions.py`: dimension parsing (`split_label_text` / `parse_dimension_text`: number vs. unit / DIA / Ø / R, letter→digit fixes only inside the number, merged digit gaps), read consolidation per label, placement-driven binding (`bind_labels`: beside a vertical edge = vertical distance, under / over a horizontal edge = horizontal distance, DIA near a circle = diameter, inherited by similar unlabeled holes), `sanity_check_callouts` (reads vs. drawn proportions and vs. similar holes → `check_value` + `suggested_value`), outlier-filtered calibration
   - `editing.py`: GUI-free review-dialog editing helpers: px↔mm mapping (`PxMmMapper`), draw-tool shape builders (line / rectangle / circle / 3-point arc / slot), `delete_primitives`, per-hole `convert_selection_grouped`, and the deep-copy snapshot `EditHistory` (undo/redo, 100 steps; `UndoHistory[EditSnapshot]`). Snapping / preview / H/V helpers are re-exported from `cad_core/sketch/draw_tools.py`.
   - `pipeline.py`: `SketchIngestPipeline`, `SketchToCadBinder` (proportional X/Y pre-scaling, `(0,0)` origin normalization, interior hole clearance guard, named parameters, divergence fallback), `ingest_to_part_document`
+  - `vlm_harness.py` + `sketch_reader.py`: local-model drawing reader (two short questions per view; outline, holes and width / height are checked against the ink), `blueprint.py` (`DrawingBlueprint`, view reconciliation, checks), `design_variants.py` (V1 to V4), `studio_render.py` (SVG)
   - `local_ai/`: GUI-free managed local-only VLM engine (`catalog.py`, `hardware.py`, `downloader.py`, `runtime.py`, `settings.py`) — Windows Vulkan/CPU `llama-server` + quantized `Qwen3-VL` GGUFs strictly on `127.0.0.1` loopback, SHA-256-verified resumable downloads, persistent `QSettings` opt-in with AI Disclosure & Accuracy Warning
 - **`ui_desktop/`** — Qt 6 desktop GUI:
   - `app.py`, `main_window.py` (`CadMainWindow`: sketch mode state machine, Sketch menu/toolbars, document undo/redo), `viewport.py`, `feature_tree.py`, `inspector.py`
   - `sketch_mode.py`: sketch-mode presentation only (`SketchOverlay` VTK actors on an overlay renderer layer, `SketchPanel` with the "DOF remaining" readout and dimension table)
   - `solid_panel.py` (Phase 3B): the Extrude / Revolve Feature panel (typed values, live preview, depth arrow wiring lives in `main_window.py` / `viewport.py`)
+  - `drawing_studio_dialog.py`, `local_ai_settings_dialog.py`, `worker_utils.py`: Base Drawing Studio, AI settings and downloads, safe background-thread shutdown
   - `sketch_import_dialog.py`: background `QThread` import & review dialog with ~14 px picking, hover/selection halos, left-drag rubber-band box selection, Shapes conversion toolbar, Draw toolbar (Select / Line / Rectangle / Circle / Arc / Slot), Undo / Redo (`Ctrl+Z`, `Ctrl+Y` / `Ctrl+Shift+Z`), Delete Selected, and batch hole/dimension assignment; editing logic lives in `sketch_ingest/editing.py`
 - **`tests/`** & **`tests/fixtures/`** — `pytest` suite (`test_units.py`, `test_sketch_solver.py`, `test_modeling.py`, `test_print_export.py`, `test_sketch_ingest.py`, `test_sketch_editing.py`, `test_ui_smoke.py`, `test_sketch_mode_core.py`, `test_ui_sketch_mode.py`, Phase 3B: `test_solid_ops.py`, `test_face_refs.py`, `test_rebuild_3b.py`, `test_feature_edit.py`, `test_ui_solids.py`, `test_solids_integration.py`).
 

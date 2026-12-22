@@ -4,8 +4,9 @@ Pipeline:
 1. Stage 1 (``prepare_harness_image``): deterministic orientation normalization (90° vertical ruled
    notebook pages), illumination & ruled-line cleanup, multi-view segmentation, Set-of-Mark anchor
    overlay (``V#`` views, ``F#`` candidate holes/features, ``L#`` label crops), and 2x padded crops.
-2. Stage 2 (``extract_raw_with_vlm`` + ``verify_low_confidence_crops``): schema-constrained local VLM
-   extraction over ``127.0.0.1`` loopback plus zoomed-crop re-read on low-confidence digits.
+2. Stage 2 (``extract_raw_with_vlm`` + ``verify_low_confidence_crops``): each view is read by
+   ``sketch_reader`` (two short schema-constrained questions over ``127.0.0.1`` loopback, hole positions from the
+   ink itself), plus a zoomed-crop re-read on low-confidence digits.
 3. Stage 3 (``assemble_blueprint_from_vlm``): converts normalized 0..1000 VLM coordinates into a
    millimeter ``DrawingBlueprint``, propagates group hole diameters, reconciles multi-view axes, and
    runs deterministic geometry verification.
@@ -19,6 +20,7 @@ from __future__ import annotations
 
 import copy
 import math
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,7 +30,6 @@ import numpy as np
 
 from cad_core.units import Length, Unit
 from sketch_ingest.blueprint import (
-    BlueprintConflict,
     BlueprintDimension,
     BlueprintFeature,
     BlueprintProfile,
@@ -42,6 +43,7 @@ from sketch_ingest.contracts import VectorizationConfig
 from sketch_ingest.local_ai import (
     LlamaServerConfig,
     LlamaServerManager,
+    LocalAiRuntimeError,
     LocalAiSettingsManager,
     LocalVlmClient,
     detect_hardware_profile,
@@ -49,6 +51,7 @@ from sketch_ingest.local_ai import (
     recommend_model_tier,
 )
 from sketch_ingest.pipeline import SketchIngestPipeline
+from sketch_ingest.sketch_reader import find_loops, find_outlines, read_view
 from sketch_ingest.preprocess import (
     _normalize_illumination_and_binarize,
     _separate_structural_and_text,
@@ -58,8 +61,18 @@ from sketch_ingest.preprocess import (
 )
 
 
+# One model reply. Without a GPU, reading the two photo images alone takes over five minutes on a 4-core CPU
+# (measured with Qwen3-VL 4B), so the CPU limit is generous; the user can cancel at any time.
+REPLY_TIMEOUT_GPU_S = 600.0
+REPLY_TIMEOUT_CPU_S = 3600.0
+
+
 class LocalAiSetupRequiredError(RuntimeError):
     """Raised when Local AI is enabled in settings, not yet downloaded, and fallback is disabled."""
+
+
+class IngestCancelledError(RuntimeError):
+    """Raised by ``DrawingIngestHarness.ingest`` after ``request_cancel()``."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,115 +105,6 @@ class PreparedHarnessImage:
 # Stage 2 JSON Schemas & Prompts
 # ---------------------------------------------------------------------------
 
-_MEASUREMENT_SCHEMA: dict[str, object] = {
-    "type": "object",
-    "properties": {
-        "value": {"type": ["number", "null"]},
-        "unit": {"type": "string", "enum": ["mm", "in"]},
-        "raw_text": {"type": "string"},
-        "confidence": {"type": "number"},
-        "anchor_label": {"type": "string"},
-    },
-    "required": ["value", "unit", "raw_text", "confidence", "anchor_label"],
-}
-
-DRAWING_EXTRACTION_JSON_SCHEMA: dict[str, object] = {
-    "type": "object",
-    "properties": {
-        "drawing_mode": {"type": "string", "enum": ["single_2_5d", "multi_view"]},
-        "part_thickness": _MEASUREMENT_SCHEMA,
-        "views": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "role": {
-                        "type": "string",
-                        "enum": [
-                            "single_2_5d",
-                            "top",
-                            "front",
-                            "right",
-                            "left",
-                            "bottom",
-                            "back",
-                            "isometric",
-                        ],
-                    },
-                    "bbox_norm": {
-                        "type": "array",
-                        "items": {"type": "number"},
-                        "minItems": 4,
-                        "maxItems": 4,
-                    },
-                    "profile_shape": {
-                        "type": "string",
-                        "enum": [
-                            "rectangle",
-                            "l_shape",
-                            "rounded_rectangle",
-                            "circle",
-                            "polygon",
-                            "custom",
-                        ],
-                    },
-                    "outline_points_norm": {
-                        "type": "array",
-                        "items": {
-                            "type": "array",
-                            "items": {"type": "number"},
-                            "minItems": 2,
-                            "maxItems": 2,
-                        },
-                    },
-                    "width": _MEASUREMENT_SCHEMA,
-                    "height": _MEASUREMENT_SCHEMA,
-                    "implied_symmetry": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                    },
-                    "features": {
-                        "type": "array",
-                        "items": {
-                            "type": "object",
-                            "properties": {
-                                "id": {"type": "string"},
-                                "kind": {
-                                    "type": "string",
-                                    "enum": [
-                                        "hole",
-                                        "slot",
-                                        "rect_cutout",
-                                        "circle_boss",
-                                        "polygon_cutout",
-                                    ],
-                                },
-                                "center_norm": {
-                                    "type": "array",
-                                    "items": {"type": "number"},
-                                    "minItems": 2,
-                                    "maxItems": 2,
-                                },
-                                "diameter": _MEASUREMENT_SCHEMA,
-                                "width": _MEASUREMENT_SCHEMA,
-                                "height": _MEASUREMENT_SCHEMA,
-                                "through": {"type": "boolean"},
-                                "group_id": {"type": "string"},
-                                "anchor_label": {"type": "string"},
-                            },
-                            "required": ["id", "kind", "center_norm", "diameter"],
-                        },
-                    },
-                    "notes": {"type": "array", "items": {"type": "string"}},
-                },
-                "required": ["role", "bbox_norm", "profile_shape", "width", "height", "features"],
-            },
-        },
-        "warnings": {"type": "array", "items": {"type": "string"}},
-    },
-    "required": ["drawing_mode", "part_thickness", "views"],
-}
-
 CROP_VERIFY_JSON_SCHEMA: dict[str, object] = {
     "type": "object",
     "properties": {
@@ -211,18 +115,6 @@ CROP_VERIFY_JSON_SCHEMA: dict[str, object] = {
     },
     "required": ["value", "unit", "raw_text", "confidence"],
 }
-
-DRAWING_SYSTEM_PROMPT = (
-    "You are a precision mechanical-drafting reader for 3D-printed parts. "
-    "You are given two images of the same human sketch: (1) the clean oriented photo, "
-    "and (2) a Set-of-Mark overlay with a 0..1000 normalized coordinate grid and numbered "
-    "anchors (V#=candidate views, F#=candidate holes/features, L#=handwritten label crops). "
-    "Read every handwritten number, unit (mm or in), diameter (DIA/Ø), arrow leader, and "
-    "2.5D thickness/extrusion note accurately. If a dimension is not written on the page, "
-    "return value=null and confidence=0.0 rather than inventing it. "
-    "If one label with arrows points to multiple identical holes, assign the same group_id "
-    "to those holes. Respond strictly with JSON matching the provided schema."
-)
 
 CROP_VERIFY_SYSTEM_PROMPT = (
     "Read this zoomed handwritten mechanical drawing measurement carefully. "
@@ -242,43 +134,38 @@ def _norm_pt(x_px: float, y_px: float, w: int, h: int) -> tuple[int, int]:
     return (max(0, min(1000, nx)), max(0, min(1000, ny)))
 
 
-def _detect_feature_anchor_boxes(structural_mask: np.ndarray) -> list[tuple[int, int, int, int]]:
-    """Find compact interior hole/feature loops inside ``structural_mask`` as anchor candidates."""
-    h, w = structural_mask.shape[:2]
-    if np.count_nonzero(structural_mask) == 0:
-        return []
-    cnts, hier = cv2.findContours(structural_mask, cv2.RETR_TREE, cv2.CHAIN_APPROX_SIMPLE)
-    if hier is None or not cnts:
-        return []
-    hr = hier[0]
-    img_area = float(h * w)
-    boxes: list[tuple[int, int, int, int]] = []
-    for idx, cnt in enumerate(cnts):
-        if hr[idx][3] == -1:
+def _drawing_region(
+    view_boxes: Sequence[tuple[int, int, int, int]], ink: np.ndarray
+) -> tuple[int, int, int, int]:
+    """The part of the photo that holds the drawing and its labels, without empty paper or the table at the edge."""
+    h, w = ink.shape[:2]
+    kept = []
+    for x, y, bw, bh in view_boxes:
+        on_border = x <= 2 or y <= 2 or x + bw >= w - 2 or y + bh >= h - 2
+        if on_border and ((bw > 0.8 * w and bh < 0.1 * h) or (bh > 0.8 * h and bw < 0.1 * w)):
             continue
-        area = float(cv2.contourArea(cnt))
-        if area < max(120.0, 0.0002 * img_area) or area > 0.12 * img_area:
+        kept.append((x, y, bw, bh))
+    if not kept:
+        return (0, 0, w, h)
+    x0, y0 = min(b[0] for b in kept), min(b[1] for b in kept)
+    x1, y1 = max(b[0] + b[2] for b in kept), max(b[1] + b[3] for b in kept)
+
+    # Handwriting beside the drawing belongs to it: a label written a little away from the outline must stay in.
+    # Letters are about as tall as wide; long thin marks are ruled lines or the edge of a shadow.
+    reach = 0.2 * max(x1 - x0, y1 - y0)
+    speck = 0.008 * max(w, h)
+    near = []
+    for x, y, bw, bh, _area in cv2.connectedComponentsWithStats(ink)[2][1:]:
+        if min(bw, bh) < speck or max(bw, bh) > min(reach, 5 * min(bw, bh)) or x <= 2 or y <= 2 or x + bw >= w - 2 or y + bh >= h - 2:
             continue
-        bx, by, bw, bh = cv2.boundingRect(cnt)
-        if min(bw, bh) < 12 or max(bw, bh) > 0.35 * max(h, w):
-            continue
-        aspect = float(bw) / max(float(bh), 1.0)
-        if not (0.4 <= aspect <= 2.5):
-            continue
-        peri = float(cv2.arcLength(cnt, True))
-        circ = 4.0 * math.pi * area / (peri * peri + 1e-6)
-        if circ < 0.35:
-            continue
-        cx, cy = bx + 0.5 * bw, by + 0.5 * bh
-        dup = False
-        for ox, oy, ow, oh in boxes:
-            if math.hypot(cx - (ox + 0.5 * ow), cy - (oy + 0.5 * oh)) < 0.5 * max(bw, bh, ow, oh):
-                dup = True
-                break
-        if not dup:
-            boxes.append((bx, by, bw, bh))
-    boxes.sort(key=lambda b: (b[1], b[0]))
-    return boxes[:16]
+        if x + bw > x0 - reach and x < x1 + reach and y + bh > y0 - reach and y < y1 + reach:
+            near.append((x, y, x + bw, y + bh))
+    pad = int(round(0.03 * max(w, h)))
+    x0 = max(0, int(min([x0, *(b[0] for b in near)])) - pad)
+    y0 = max(0, int(min([y0, *(b[1] for b in near)])) - pad)
+    x1 = min(w, int(max([x1, *(b[2] for b in near)])) + pad)
+    y1 = min(h, int(max([y1, *(b[3] for b in near)])) + pad)
+    return (x0, y0, x1 - x0, y1 - y0)
 
 
 def build_anchor_overlay_image(
@@ -323,10 +210,20 @@ def build_anchor_overlay_image(
     return canvas
 
 
+def _fit_side(bgr: np.ndarray, max_side_px: int) -> np.ndarray:
+    h, w = bgr.shape[:2]
+    if max_side_px <= 0 or max(h, w) <= max_side_px:
+        return bgr
+    scale = float(max_side_px) / float(max(h, w))
+    size = (max(1, int(round(w * scale))), max(1, int(round(h * scale))))
+    return cv2.resize(bgr, size, interpolation=cv2.INTER_AREA)
+
+
 def prepare_harness_image(
     image: Path | str | np.ndarray,
     *,
     auto_orient: bool = True,
+    auto_crop: bool = True,
     max_side_px: int = 1600,
 ) -> PreparedHarnessImage:
     """Run Stage 1 deterministic preprocessing, anchor discovery, label crops, and overlay rendering."""
@@ -340,20 +237,24 @@ def prepare_harness_image(
         arr = np.asarray(image)
         bgr = cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR) if arr.ndim == 2 else arr.copy()
 
-    h0, w0 = bgr.shape[:2]
-    max_dim = max(h0, w0)
-    if max_side_px > 0 and max_dim > max_side_px:
-        scale = float(max_side_px) / float(max_dim)
-        bgr = cv2.resize(
-            bgr,
-            (max(1, int(round(w0 * scale))), max(1, int(round(h0 * scale)))),
-            interpolation=cv2.INTER_AREA,
-        )
+    full = bgr
+    bgr = _fit_side(full, max_side_px)
 
     rotation_deg = 0
     if auto_orient and detect_ruled_orientation_deg(bgr) == 90:
+        full = rotate_image_cw(full, 90)
         bgr = rotate_image_cw(bgr, 90)
         rotation_deg = 90
+
+    if auto_crop:
+        # A small drawing on a big sheet: cut it out of the full-size photo, so handwriting keeps its detail
+        h, w = bgr.shape[:2]
+        _, ink, _ = _normalize_illumination_and_binarize(bgr)
+        rx, ry, rw, rh = _drawing_region(segment_candidate_views(ink), ink)
+        if rw * rh < 0.8 * w * h:
+            k = full.shape[1] / float(w)
+            cut = full[int(ry * k) : int((ry + rh) * k), int(rx * k) : int((rx + rw) * k)]
+            bgr = _fit_side(cut, max_side_px)
 
     clean_gray, binary_ink, is_lined = _normalize_illumination_and_binarize(bgr)
     structural_mask, text_regions = _separate_structural_and_text(
@@ -376,7 +277,8 @@ def prepare_harness_image(
                 )
             )
 
-    for i, (fx, fy, fw, fh) in enumerate(_detect_feature_anchor_boxes(structural_mask), start=1):
+    loops = [box for out in find_outlines(binary_ink) for box in find_loops(binary_ink, out.box, out)]
+    for i, (fx, fy, fw, fh) in enumerate(loops[:24], start=1):
         anchors.append(
             AnchorItem(
                 label=f"F{i}",
@@ -431,29 +333,80 @@ def prepare_harness_image(
 # ---------------------------------------------------------------------------
 
 
-def build_extraction_user_prompt(
-    prepared: PreparedHarnessImage,
-    *,
-    view_role_hint: str | None = None,
-) -> str:
-    """Build the structured user prompt listing detected anchors and optional view-role hint."""
+def _view_regions(prepared: PreparedHarnessImage) -> list[tuple[int, int, int, int]]:
+    """One ``(x, y, w, h)`` region per drawn view, each with the labels around it, in reading order."""
     h, w = prepared.oriented_bgr.shape[:2]
-    lines = [
-        f"Image aspect: {w}x{h} px (coordinates normalized 0..1000, origin top-left).",
-        f"Detected candidate views: {len(prepared.view_boxes_px)}.",
-    ]
-    if view_role_hint:
-        lines.append(f"Expected primary view role hint: '{view_role_hint}'.")
-    if prepared.anchors:
-        desc = ", ".join(f"{a.label}({a.kind}@{a.center_norm[0]},{a.center_norm[1]})" for a in prepared.anchors[:30])
-        lines.append(f"Overlay anchors: {desc}")
-    lines.append(
-        "Extract drawing_mode, part_thickness (if a 2.5D thickness/depth note exists), and all views "
-        "with profile_shape, width, height, outline_points_norm (if non-rectangular), implied_symmetry, "
-        "and features (holes/slots/cutouts with diameter/width/height, center_norm, and shared group_id "
-        "when one note labels multiple identical features)."
+    outlines = find_outlines(prepared.binary_ink)
+    if len(outlines) < 2:
+        return [(0, 0, w, h)]
+    regions: list[tuple[int, int, int, int]] = []
+    for out in outlines:
+        x, y, bw, bh = out.box
+        x0, y0, x1, y1 = 0.0, 0.0, float(w), float(h)
+        for other in outlines:
+            if other is out:
+                continue
+            ox, oy, ow, oh = other.box
+            gap_x, gap_y = max(ox - (x + bw), x - (ox + ow)), max(oy - (y + bh), y - (oy + oh))
+            # Split the space between two views in the middle, along the direction that separates them more
+            if gap_x >= gap_y:
+                if ox > x:
+                    x1 = min(x1, 0.5 * (x + bw + ox))
+                else:
+                    x0 = max(x0, 0.5 * (ox + ow + x))
+            elif oy > y:
+                y1 = min(y1, 0.5 * (y + bh + oy))
+            else:
+                y0 = max(y0, 0.5 * (oy + oh + y))
+        reach = 0.6 * max(bw, bh)
+        x0, y0 = max(x0, x - reach), max(y0, y - reach)
+        x1, y1 = min(x1, x + bw + reach), min(y1, y + bh + reach)
+        regions.append((int(x0), int(y0), int(x1 - x0), int(y1 - y0)))
+    order = sorted(range(len(outlines)), key=lambda i: outlines[i].box[1] + 0.5 * outlines[i].box[3])
+    rows: list[list[int]] = []
+    for i in order:
+        cy = outlines[i].box[1] + 0.5 * outlines[i].box[3]
+        if rows and cy < outlines[rows[-1][0]].box[1] + outlines[rows[-1][0]].box[3]:
+            rows[-1].append(i)
+        else:
+            rows.append([i])
+    return [regions[i] for row in rows for i in sorted(row, key=lambda k: outlines[k].box[0])]
+
+
+def _sheet_roles(count: int) -> list[str]:
+    """Usual places of the views on a sheet: Top above Front, Right beside Front."""
+    return ["top", "front", "right", "left"][:count] if count > 1 else ["single_2_5d"]
+
+
+def _place_lone_sizes(views: Sequence[dict[str, object]], w: int, h: int) -> list[str]:
+    """Views on one sheet share a scale, so it tells if the only size written on a view is its width or its height."""
+
+    def drawn(view: dict[str, object], key: str) -> float:
+        x0, y0, x1, y1 = (float(v) for v in view["bbox_norm"])  # type: ignore[attr-defined]
+        return (x1 - x0) * w / 1000.0 if key == "width" else (y1 - y0) * h / 1000.0
+
+    def written_mm(view: dict[str, object], key: str) -> float:
+        meas: dict[str, object] = view[key]  # type: ignore[assignment]
+        return float(meas.get("value") or 0.0) * (25.4 if meas.get("unit") == "in" else 1.0)  # type: ignore[arg-type]
+
+    full = next((v for v in views if written_mm(v, "width") > 0.0 and written_mm(v, "height") > 0.0), None)
+    if full is None:
+        return []
+    scale = math.sqrt(
+        drawn(full, "width") / written_mm(full, "width") * drawn(full, "height") / written_mm(full, "height")
     )
-    return "\n".join(lines)
+    notes: list[str] = []
+    for view in views:
+        known = [key for key in ("width", "height") if written_mm(view, key) > 0.0]
+        if len(known) != 1:
+            continue
+        key, other = known[0], "height" if known[0] == "width" else "width"
+        size = written_mm(view, key)
+        off_key, off_other = (abs(math.log(max(drawn(view, k), 1.0) / size / scale)) for k in (key, other))
+        if off_key > off_other + math.log(1.5):
+            view[key], view[other] = view[other], view[key]
+            notes.append(f"{size:g} mm was taken as the {other} of the {view['role']} view, because it is drawn that size.")
+    return notes
 
 
 def extract_raw_with_vlm(
@@ -461,17 +414,48 @@ def extract_raw_with_vlm(
     client: LocalVlmClient,
     *,
     view_role_hint: str | None = None,
+    default_unit: Unit = Unit.MM,
 ) -> dict[str, object]:
-    """Run Stage 2 schema-constrained extraction sending both clean image and Set-of-Mark overlay."""
-    prompt = build_extraction_user_prompt(prepared, view_role_hint=view_role_hint)
-    return client.chat_json(
-        DRAWING_SYSTEM_PROMPT,
-        prompt,
-        images=[prepared.oriented_bgr, prepared.overlay_bgr],
-        json_schema=DRAWING_EXTRACTION_JSON_SCHEMA,
-        temperature=0.0,
-        max_tokens=2048,
-    )
+    """Run Stage 2: read every view of the sheet (see ``sketch_reader``) into one normalized payload."""
+    h, w = prepared.oriented_bgr.shape[:2]
+    regions = _view_regions(prepared)
+    roles = [view_role_hint] if (view_role_hint and len(regions) == 1) else _sheet_roles(len(regions))
+    views: list[dict[str, object]] = []
+    warnings: list[str] = []
+    thickness: dict[str, object] | None = None
+    for role, (rx, ry, rw, rh) in zip(roles, regions):
+        view, thick, notes = read_view(
+            prepared.oriented_bgr[ry : ry + rh, rx : rx + rw],
+            prepared.binary_ink[ry : ry + rh, rx : rx + rw],
+            client,
+            role=role,
+            default_unit=default_unit,
+        )
+
+        def to_sheet(pt: Sequence[float], region: tuple[int, int, int, int] = (rx, ry, rw, rh)) -> list[float]:
+            return [(region[0] + float(pt[0]) * region[2] / 1000.0) * 1000.0 / w,
+                    (region[1] + float(pt[1]) * region[3] / 1000.0) * 1000.0 / h]
+
+        bx = view["bbox_norm"]
+        view["bbox_norm"] = [*to_sheet(bx[:2]), *to_sheet(bx[2:])]  # type: ignore[index]
+        for feat in view["features"]:  # type: ignore[attr-defined]
+            feat["center_norm"] = to_sheet(feat["center_norm"])
+        if "outline_points_norm" in view:
+            view["outline_points_norm"] = [to_sheet(pt) for pt in view["outline_points_norm"]]  # type: ignore[attr-defined]
+        views.append(view)
+        if thickness is None and thick.get("value") is not None:
+            thickness = thick
+        prefix = f"{role.title()} view: " if len(regions) > 1 else ""
+        warnings.extend(prefix + note for note in notes)
+    if len(regions) > 1:
+        warnings.extend(_place_lone_sizes(views, w, h))
+        warnings.append("The views were taken as " + ", ".join(roles) + " from their places on the sheet.")
+    return {
+        "drawing_mode": "multi_view" if len(views) > 1 else "single_2_5d",
+        "part_thickness": thickness or {"value": None, "unit": "mm", "raw_text": "", "confidence": 0.0, "anchor_label": ""},
+        "views": views,
+        "warnings": warnings,
+    }
 
 
 def _closest_label_anchor(
@@ -502,7 +486,7 @@ def _maybe_verify_measurement(
         return
     val = meas.get("value")
     conf = float(meas.get("confidence", 0.0) or 0.0)
-    if val is None or conf >= confidence_threshold:
+    if val is None or conf >= confidence_threshold or meas.get("estimated"):
         return
     anchor_lbl = str(meas.get("anchor_label", "") or "").strip()
     if anchor_lbl not in prepared.label_crops:
@@ -646,6 +630,8 @@ def _make_dimension(
     unit = _meas_unit(meas, default_unit)
     conf = float(meas.get("confidence", 0.0) or 0.0)
     note = "Verified on zoomed crop" if meas.get("verified_from_crop") else ""
+    if meas.get("estimated"):
+        note = "Not written on the sketch: estimated from the drawn circle"
     return BlueprintDimension(
         id=dim_id,
         view_id=view_id,
@@ -814,7 +800,7 @@ def assemble_blueprint_from_vlm(
                             [feat.id],
                             default_unit,
                             prepared,
-                            provenance="written",
+                            provenance="inferred" if diam_meas.get("estimated") else "written",
                         )
                     )
                 elif feat.group_id and feat.group_id in group_dia_mm:
@@ -1081,6 +1067,26 @@ class DrawingIngestHarness:
     ) -> None:
         self._settings = settings_manager or LocalAiSettingsManager()
         self._injected_client = vlm_client
+        self._cancel_event = threading.Event()
+        self._active_server: LlamaServerManager | None = None
+
+    def request_cancel(self) -> None:
+        """Stop a running ``ingest`` from another thread; it then raises ``IngestCancelledError``.
+
+        Stopping the local server is what ends a model reply that is still being generated.
+        """
+        self._cancel_event.set()
+        server = self._active_server
+        if server is not None:
+            server.stop(timeout_s=2.0)
+
+    def reset_cancel(self) -> None:
+        """Forget an earlier ``request_cancel()``; call before queuing a new ``ingest``."""
+        self._cancel_event.clear()
+
+    def _check_cancelled(self) -> None:
+        if self._cancel_event.is_set():
+            raise IngestCancelledError("Analysis cancelled.")
 
     def _run_with_client(
         self,
@@ -1094,9 +1100,13 @@ class DrawingIngestHarness:
     ) -> DrawingBlueprint:
         raw_payloads: list[tuple[dict[str, object], PreparedHarnessImage]] = []
         for idx, path in enumerate(paths):
+            self._check_cancelled()
             prepared = prepare_harness_image(path, auto_orient=auto_orient)
             hint = view_role_hints[idx] if (view_role_hints and idx < len(view_role_hints)) else None
-            raw = extract_raw_with_vlm(prepared, client, view_role_hint=hint)
+            raw = extract_raw_with_vlm(
+                prepared, client, view_role_hint=hint, default_unit=default_unit
+            )
+            self._check_cancelled()
             raw = verify_low_confidence_crops(raw, prepared, client)
             raw_payloads.append((raw, prepared))
         return assemble_blueprint_from_vlm(raw_payloads, name=name, default_unit=default_unit)
@@ -1110,6 +1120,35 @@ class DrawingIngestHarness:
         force_mode: str | None = None,
         fallback_if_not_setup: bool = False,
         config: VectorizationConfig | None = None,
+    ) -> DrawingBlueprint:
+        """Ingest photo(s) into a ``DrawingBlueprint`` (see ``_ingest``); can be cancelled."""
+        try:
+            self._check_cancelled()
+            return self._ingest(
+                images,
+                name=name,
+                view_role_hints=view_role_hints,
+                force_mode=force_mode,
+                fallback_if_not_setup=fallback_if_not_setup,
+                config=config,
+            )
+        except LocalAiRuntimeError as exc:
+            if self._cancel_event.is_set():
+                raise IngestCancelledError("Analysis cancelled.") from exc
+            raise
+        finally:
+            self._active_server = None
+            self._cancel_event.clear()
+
+    def _ingest(
+        self,
+        images: str | Path | Sequence[str | Path],
+        *,
+        name: str | None,
+        view_role_hints: Sequence[str] | None,
+        force_mode: str | None,
+        fallback_if_not_setup: bool,
+        config: VectorizationConfig | None,
     ) -> DrawingBlueprint:
         """Ingest one photo (2.5D or multi-view sheet) or multiple view photos into a ``DrawingBlueprint``."""
         paths = [Path(images)] if isinstance(images, (str, Path)) else [Path(p) for p in images]
@@ -1170,8 +1209,14 @@ class DrawingIngestHarness:
             n_gpu_layers=-1 if hw.has_dedicated_gpu else 0,
             threads=max(1, hw.cpu_logical_cores // 2) if not hw.has_dedicated_gpu else None,
         )
-        with LlamaServerManager(server_cfg) as mgr:
-            client = LocalVlmClient(mgr.base_url)
+        manager = LlamaServerManager(server_cfg)
+        self._active_server = manager
+        self._check_cancelled()
+        with manager as mgr:
+            client = LocalVlmClient(
+                mgr.base_url,
+                timeout_s=REPLY_TIMEOUT_GPU_S if hw.has_dedicated_gpu else REPLY_TIMEOUT_CPU_S,
+            )
             return self._run_with_client(
                 paths,
                 client,

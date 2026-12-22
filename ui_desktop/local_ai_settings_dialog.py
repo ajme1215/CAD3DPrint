@@ -13,7 +13,7 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import QCoreApplication, QSettings, QThread, Qt, Signal
+from PySide6.QtCore import QCoreApplication, QSettings, QThread, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -49,6 +49,7 @@ from sketch_ingest.local_ai import (
     list_model_tiers,
     recommend_model_tier,
 )
+from ui_desktop.worker_utils import release_worker
 
 _LOG = logging.getLogger("cad3dprint.local_ai_settings")
 
@@ -160,7 +161,7 @@ class LocalAiSettingsDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Drawing Ingest & Local AI Settings")
-        self.resize(700, 560)
+        self.resize(760, 680)
 
         self.settings_manager = (
             settings_manager if settings_manager is not None else LocalAiSettingsManager(QtSettingsAdapter(QSettings()))
@@ -205,7 +206,7 @@ class LocalAiSettingsDialog(QDialog):
         root.addWidget(consent_box)
 
         # Hardware Card
-        hw_box = QGroupBox("Detected Hardware & Recommendation", self)
+        hw_box = QGroupBox("Detected Hardware && Recommendation", self)
         hw_vbox = QVBoxLayout(hw_box)
         self.lbl_hw_summary = QLabel(self._format_hardware_summary(), hw_box)
         self.lbl_hw_summary.setWordWrap(True)
@@ -213,7 +214,7 @@ class LocalAiSettingsDialog(QDialog):
         root.addWidget(hw_box)
 
         # Model Tier & Runtime Selection
-        model_box = QGroupBox("Runtime Engine & Model Tier", self)
+        model_box = QGroupBox("Runtime Engine && Model Tier", self)
         form = QFormLayout(model_box)
         self.cmb_tier = QComboBox(model_box)
         self.cmb_tier.currentIndexChanged.connect(self._on_selection_changed)
@@ -239,7 +240,7 @@ class LocalAiSettingsDialog(QDialog):
         root.addWidget(model_box)
 
         # Download & Verification Box
-        dl_box = QGroupBox("Setup & SHA-256 Verification", self)
+        dl_box = QGroupBox("Setup && SHA-256 Verification", self)
         dl_vbox = QVBoxLayout(dl_box)
         btn_row = QHBoxLayout()
         self.btn_download = QPushButton("Download / Setup Selected Model", dl_box)
@@ -454,8 +455,8 @@ class LocalAiSettingsDialog(QDialog):
         worker.cancelled.connect(self._on_download_cancelled)
         worker.failed.connect(self._on_download_failed)
         self._worker = worker
-        self._set_busy(True)
         worker.start()
+        self._set_busy(True)
         return True
 
     def cancel_download(self) -> None:
@@ -473,8 +474,8 @@ class LocalAiSettingsDialog(QDialog):
         worker = _VerifyInstallWorker(tier_id, engine_id, data_dir, self)
         worker.finished_verify.connect(self._on_verify_finished)
         self._verify_worker = worker
-        self._set_busy(True)
         worker.start()
+        self._set_busy(True)
         return True
 
     def _on_download_progress(self, prog: object) -> None:
@@ -532,9 +533,9 @@ class LocalAiSettingsDialog(QDialog):
     def _shutdown_workers(self) -> None:
         if self._worker is not None and self._worker.isRunning():
             self._worker.request_cancel()
-            self._worker.wait(5000)
-        if self._verify_worker is not None and self._verify_worker.isRunning():
-            self._verify_worker.wait(5000)
+        # A stalled connection or a 5 GB checksum can outlast the wait: the thread then ends on its own
+        release_worker(self._worker, 5000)
+        release_worker(self._verify_worker, 1000)
         self._worker = None
         self._verify_worker = None
 

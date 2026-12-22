@@ -28,6 +28,10 @@ ALLOWED_DOWNLOAD_HOSTS: frozenset[str] = frozenset(
     }
 )
 
+# Hugging Face sends model downloads to storage hosts under this domain and changes their names from time
+# to time. Every file is still checked against its pinned SHA-256.
+ALLOWED_DOWNLOAD_HOST_SUFFIXES: tuple[str, ...] = (".hf.co",)
+
 _SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 _VALID_ARCHIVES = frozenset({"none", "zip", "tar.gz"})
 
@@ -239,7 +243,7 @@ def validate_download_url(url: str, *, allowed_hosts: frozenset[str] = ALLOWED_D
     if parsed.username or parsed.password:
         raise ValueError(f"Download URL must not contain credentials: {url!r}")
     host = (parsed.hostname or "").lower()
-    if host not in allowed_hosts:
+    if host not in allowed_hosts and not host.endswith(ALLOWED_DOWNLOAD_HOST_SUFFIXES):
         raise ValueError(f"Download host {host!r} is not in ALLOWED_DOWNLOAD_HOSTS.")
     return url
 

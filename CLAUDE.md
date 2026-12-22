@@ -4,7 +4,18 @@ Start by reading **`GEMINI.md`** (standing rules, stack, architecture) and **`HA
 how to run, known issues, roadmap / next task). They are the source of truth; this file only repeats the hard rules.
 
 ## Hard rules
-- **Zero AI/ML in core CAD; managed local-only AI for drawing ingest.** Never add AI, ML, neural-network or LLM packages to `cad_core/`, `pyproject.toml`, or `.venv` (no torch, tensorflow, onnx, sklearn, openai, anthropic, transformers, llama, ...); enforced by `test_zero_ai_dependencies_installed` and `test_cad_core_has_zero_ui_or_ai_imports`. Drawing ingest supports a managed local-only `llama-server` + quantized `Qwen3-VL` GGUF engine (`sketch_ingest/local_ai/`, stored under `%LOCALAPPDATA%\CAD3DPrint\local_ai\`, strictly `127.0.0.1` loopback). It starts **off** by default, shows an AI Disclosure & Accuracy Warning before enabling, persists via `QSettings` until toggled off in Settings, falls back to OpenCV + Tesseract when off, and validates all reads deterministically. **Never upload user photos, drawings, or CAD files online.**
+- **Local AI is allowed across the whole program, cloud AI never** (owner's decision, 2026-12-22; replaces the old
+  "zero AI" rule). Drawing ingest uses it today and assistance in the CAD section may use it too.
+  - AI runs **only on the user's own computer** (`llama-server` on `127.0.0.1`, files under
+    `%LOCALAPPDATA%\CAD3DPrint\local_ai\`). **Never send user photos, drawings, parts or CAD files online.** The
+    internet is only for runtime and model downloads the user starts. No cloud AI packages
+    (`test_no_cloud_ai_packages_or_imports`).
+  - The geometry kernel (`cad_core/`, `print_export/`) stays deterministic: AI sits on top of it and proposes edits
+    through the normal feature operations; it is never imported by the kernel
+    (`test_cad_core_has_zero_ui_or_ai_imports`).
+  - Drawing-ingest AI is a toggle: **off** by default, a warning about AI use before it is first enabled, then on until
+    the user turns it off in Settings. The non-AI OpenCV + Tesseract reader stays available, and every AI read goes
+    through the deterministic checks.
 - **Use the venv Python** for everything: `.\.venv\Scripts\python.exe` (app: `.\.venv\Scripts\python.exe -m ui_desktop.app`).
 - **`.\.venv\Scripts\python.exe -m pytest -v` must pass** after every change and before any commit. Never disable or
   weaken a failing assertion; keep existing comments and docstrings.

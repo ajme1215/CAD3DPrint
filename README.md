@@ -1,6 +1,6 @@
 # CAD3DPrint
 
-Standalone Windows desktop parametric CAD application whose core modeling and export stack (`cad_core/`, `print_export/`) is **100% deterministic with zero cloud AI or Python ML dependencies**, plus an opt-in, **100% offline local-only VLM engine** (`127.0.0.1` loopback) for paper-sketch ingestion.
+Standalone Windows desktop parametric CAD application for 3D printing. The modeling and export stack (`cad_core/`, `print_export/`) is deterministic. AI assistance is optional and **runs only on your own computer** (`127.0.0.1`): photos, drawings and parts are never sent to the cloud. Today it reads paper sketches; the CAD section may use it later.
 
 ## Architecture
 

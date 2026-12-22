@@ -2,18 +2,21 @@
 
 A standalone, deterministic Windows parametric CAD app for 3D printing: Python 3.12, OpenCascade (OCP) B-Rep kernel,
 SciPy 2D constraint solver, PySide6 (Qt 6) + VTK desktop GUI, and an OpenCV + Tesseract paper-sketch importer.
-**Zero AI/ML in core CAD (`cad_core/`, `print_export/`, `pyproject.toml`, `.venv`). Drawing ingest supports a managed, opt-in local-only `llama-server` + quantized `Qwen3-VL` GGUF engine (`sketch_ingest/local_ai/`, strictly `127.0.0.1` loopback, stored under `%LOCALAPPDATA%\CAD3DPrint\local_ai\`), off by default until enabled after an AI Disclosure & Accuracy Warning (persisted via `QSettings`), with OpenCV + Tesseract as the non-AI fallback. Never upload user photos online.** Standing rules are in `GEMINI.md` (summarized in `CLAUDE.md`); this file is the current
+**Local AI is allowed across the whole program, cloud AI never** (owner's decision, 2026-12-22; replaces the old "zero AI" rule). AI runs only on the user's computer (`llama-server` on `127.0.0.1`), the internet is only for model / runtime downloads, and the geometry kernel (`cad_core/`, `print_export/`) stays deterministic with AI assisting on top. Drawing-ingest AI is off until enabled after a warning, then stays on until turned off in Settings; OpenCV + Tesseract is the non-AI fallback. Standing rules are in `GEMINI.md` (summarized in `CLAUDE.md`); this file is the current
 state, the code map, known issues and the roadmap.
 
 ## 0. Cold-start checklist
 1. Read `GEMINI.md` (hard rules) and this file.
-2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`8182 passed`** (~7.7k of them are the generated click matrix).
+2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`8288 passed`** expected (~7.7k of them are the generated click matrix).
    The generated sets (`test_sketch_click_matrix`, `test_sketch_random_actions`) carry the `slow` marker:
-   `-m "not slow"` gives a quick check while iterating (495 tests, 7687 deselected), but the full `pytest -v` is what must pass before a commit.
-3. **Current state:** Phase 3B run 1 (Extrude, Revolve, face sketches following their face) is **hand-tested and
-   approved by the owner on 2026-12-07, pushed to `origin/main`** (`17d8e9c`). **Next task:** Phase 3B run 2 — hole
-   wizard + fillet / chamfer on picked edges (§6 "NEXT"), run as "team mode". Propose a design to the owner before
-   building, and **never commit or push without the owner's approval.**
+   `-m "not slow"` gives a quick check while iterating (601 tests, 7687 deselected), but the full `pytest -v` is what must pass before a commit.
+   On Linux two `test_label_reading` photo tests (`5988`, `5991`) fail, as they did before this work; everything else passes (2026-12-22).
+3. **Current state:** the **Base Drawing Studio** (local AI drawing ingest, phases A to D) is finished and tested on
+   the branch `claude/project-thread-rojqvr` and waits for the owner's **hand test on Windows** (real download, real GPU
+   speed). Phase 3B run 1 is approved and on `origin/main` (`17d8e9c`).
+   **Next task after the hand test:** Phase 3B run 2 — hole wizard + fillet / chamfer on picked edges (§6 "NEXT").
+   Local AI help in the CAD section is allowed now but not designed yet: propose a design to the owner first.
+   **Never commit to `main` or push it without the owner's approval.**
 
 ## 1. Current Status
 - **Workspace:** `C:\Projects\CAD3DPrint` · **Remote:** `https://github.com/ajme1215/CAD3DPrint.git` (public) · branch `main`.
@@ -29,8 +32,21 @@ state, the code map, known issues and the roadmap.
 - **Base Drawing Phase A (committed & pushed to `origin/main` as `2ccd345`):** updated project rules (`GEMINI.md`, `CLAUDE.md`, `README.md`, `HANDOFF.md`, `.gitignore`) and added GUI-free `sketch_ingest/local_ai/` (`catalog.py`, `hardware.py`, `downloader.py`, `runtime.py`, `settings.py`, `__init__.py`) plus offline tests in `tests/test_local_ai.py`. Zero new pip dependencies; `pyproject.toml` untouched.
 - **Base Drawing Phase B (committed & pushed to `origin/main` as `f330f5b`):** enhanced `sketch_ingest/preprocess.py` (vertical ruled-line suppression, `detect_ruled_orientation_deg`, `rotate_image_cw`, `segment_candidate_views`), added `sketch_ingest/blueprint.py` (unified 2.5D + multi-view `DrawingBlueprint`, orthographic reconciliation, deterministic verifier, `IngestResult` adapter), added `sketch_ingest/vlm_harness.py` (4-stage Set-of-Mark VLM harness + zoomed-crop re-read + non-AI fallback adapter), exported via `sketch_ingest/__init__.py`, and added offline tests in `tests/test_drawing_blueprint.py`.
 - **Base Drawing Phase C (committed & pushed to `origin/main` as `baf4ec4`):** added optional `corner_styles` + `_emit_profile_loop` fillet/chamfer arc/bevel rendering in `sketch_ingest/blueprint.py`, created GUI-free `sketch_ingest/design_variants.py` (V1–V4 variants, fastener clearance table, symmetry/wall-margin/thickness/fillet/chamfer suggestions, metrics, `VariantStudioBundle`), exported Phase C symbols in `sketch_ingest/__init__.py`, and added unit tests in `tests/test_design_variants.py`.
-- **Base Drawing Phase D (WIP, committed & pushed to `origin/main` as `c17cb03` — untested beyond import check):** created GUI-free 2D blueprint SVG renderer `sketch_ingest/studio_render.py`, `ui_desktop/local_ai_settings_dialog.py` (opt-in toggle, AI Disclosure & Accuracy Warning, hardware card, SHA-256-verified downloads), `ui_desktop/drawing_studio_dialog.py` (Base Drawing Studio: V1–V4 live versions, 3D-print suggestions, Set-of-Mark photo overlay, multi-view canvas, editable dims/thickness, `.blueprint.json` / `.svg` / 3D CAD export), and wired both into `ui_desktop/main_window.py`. **Not yet written:** `tests/test_ui_drawing_studio.py`. See `docs/SESSION_LOG.md` for full handover notes, latest verbatim test results (`71 passed in 17.68s` across `test_local_ai`, `test_drawing_blueprint`, `test_design_variants`, `test_modeling`), known caveats, and exact next steps.
-- **Tests:** **`8182 passed`** after Phase 3B run 1 (`test_solid_ops`, `test_face_refs`, `test_rebuild_3b`,
+- **Base Drawing Phase D (finished 2026-12-22, waiting for the Windows hand test):** `studio_render.py`,
+  `local_ai_settings_dialog.py`, `drawing_studio_dialog.py` and their wiring in `main_window.py` (started as `c17cb03`) are
+  now tested (`tests/test_ui_drawing_studio.py`). Fixed on the way: editing a size no longer hides view conflicts
+  (`recheck_blueprint_after_edit`), an analysis can be cancelled, a dropped model download resumes, and the thickness box
+  says when the thickness is not on the drawing.
+- **Real-model test of the drawing reader (2026-12-22, Linux, 4 CPU cores, no GPU, llama.cpp b13598):** the first design
+  (one big form for everything) **failed** with the real Qwen3-VL 4B: 500 x 800 instead of 80 x 50, after 10 minutes. The
+  reader was rebuilt in `sketch_ingest/sketch_reader.py` around two short questions per view, with hole positions, outline
+  and width / height checked against the ink. With 4B it now reads every written size and all 4 holes on `IMG_5988`,
+  `IMG_5991` and `IMG_5992` (1.5 to 2 minutes each on that CPU). A computer-drawn sheet with two views gave the right sizes
+  too, after two more fixes. The recorded answers are kept in
+  `tests/fixtures/qwen3vl_4b_answers.json`. **Not tested:** Windows, any GPU, the app's own Hugging Face download and exact
+  model files (the test used the same models in another 4-bit packaging), the 8B model in the final reader, and photos
+  other than these three. In a trial of the same questions 8B was not better than 4B (it misread one label).
+- **Tests:** **8288 tests** with the Base Drawing Studio (2026-12-22, Linux: 8286 passed, the 2 known `test_label_reading` ones failed; not run on Windows yet). **`8182 passed`** after Phase 3B run 1 (`test_solid_ops`, `test_face_refs`, `test_rebuild_3b`,
   `test_feature_edit`, `test_ui_solids`, `test_solids_integration`). **`8039 passed`** after the **hardening pass** (313 before it: + `test_sketch_click_matrix` ~7.7k generated cases, `test_sketch_random_actions`, `test_dimension_pick_pairs`, `test_crash_guard`, `test_review_fixes`). (286 after the fix round; the label-reading work added `test_label_reading` 27. 226 after 3A.5; the fix round added `test_handtest_fixes` 21, `test_sketch_commands`
   27, `test_ui_discoverability` 9, `test_import_drive_mode` 7, plus the ingest scoop-shim test). Usually ~15–21 s;
   during the fix round every full run took **4–5 min** (the slow process-launch state, §5 item 4).
@@ -121,6 +137,11 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
   `label_ocr.py` (label blobs, crop variants, glyph-shape digit check, batched Tesseract), `ocr_dimensions.py`
   (parsing, read consolidation, placement binding `bind_labels`, `sanity_check_callouts`), `pipeline.py`
   (`SketchIngestPipeline`, `SketchToCadBinder`), `editing.py` (review-dialog editing helpers, `EditHistory`).
+  - **Base Drawing Studio (GUI-free):** `local_ai/` (engine + model download, hardware check, `llama-server` on
+    `127.0.0.1`, the on / off setting), `vlm_harness.py` (photo preparation and crop, view splitting, answers → blueprint,
+    non-AI fallback), `sketch_reader.py` (the two questions per view and the checks against the ink: `find_outlines`,
+    `find_loops`, `match_holes`, `parse_labels`, `choose_overall_size`), `blueprint.py` (`DrawingBlueprint`, view
+    reconciliation, geometry checks, `recheck_blueprint_after_edit`), `design_variants.py` (V1 to V4), `studio_render.py` (SVG).
 - **`ui_desktop/`** — Qt 6 GUI:
   - `app.py` (entry point), `main_window.py` (`CadMainWindow`: menus / toolbars, sketch-mode state machine
     `idle` / `pick_face` / `editing`, document undo / redo), `viewport.py` (VTK viewport, picking, sketch input hooks,
@@ -135,13 +156,16 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
   - `solid_panel.py` (3B) — `SolidFeaturePanel`, the Extrude / Revolve property dock (tabbed with the Inspector);
     `main_window.py` adds the Solid menu / toolbar, `sketch_state == "feature"`, the up-to-face pick and the depth
     arrow wiring; `viewport.py` the tinted preview and the draggable arrow.
+  - `drawing_studio_dialog.py` (Base Drawing Studio, `Ctrl+Shift+I`), `local_ai_settings_dialog.py` (AI toggle, warning,
+    downloads), `worker_utils.py` (closing a window without killing its running thread).
 - **`tests/`** — `test_units`, `test_sketch_solver`, `test_modeling`, `test_print_export`, `test_sketch_ingest`,
   `test_sketch_editing`, `test_ui_smoke`, `test_sketch_mode_core` (GUI-free 3A), `test_ui_sketch_mode` (offscreen 3A),
   `test_sketch_solver_core`, `test_sketch_inference_hud`, `test_sketch_modify_tools` (GUI-free 3A.5),
   `test_ui_sketch_pro` (offscreen 3A.5), `test_handtest_fixes` (fix round A–B), `test_sketch_commands` (GUI-free C),
   `test_ui_discoverability` (offscreen C), `test_import_drive_mode` (D); 3B: `test_solid_ops` (S1),
   `test_face_refs` + `test_rebuild_3b` (S2), `test_feature_edit` + `test_ui_solids` (S3), `test_solids_integration`
-  (cross-slice, pre-3B files, STL); `conftest.py` (QSettings isolation); photos and the pre-3B project files
+  (cross-slice, pre-3B files, STL); studio: `test_local_ai`, `test_drawing_blueprint`, `test_design_variants`,
+  `test_sketch_reader`, `test_ui_drawing_studio`; `conftest.py` (QSettings isolation); photos and the pre-3B project files
   (`pre3b_*.cadproj.json` + `pre3b_expected.json`, saved by `1883db6`) in `tests/fixtures/`.
 
 ## 4. What Is Working

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "cad3dprint"
 version = "0.1.0"
-description = "Standalone zero-AI Windows desktop parametric CAD application built on OpenCascade, Qt6, and VTK."
+description = "Standalone Windows desktop parametric CAD application with optional local-only AI, built on OpenCascade, Qt6, and VTK."
 readme = "README.md"
 requires-python = ">=3.12,<3.14"
 dependencies = [
