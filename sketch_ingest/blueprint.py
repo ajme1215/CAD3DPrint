@@ -110,6 +110,7 @@ class BlueprintProfile:
     height_mm: float
     vertices_mm: list[tuple[float, float]] = field(default_factory=list)
     corner_radii_mm: list[float] = field(default_factory=list)
+    corner_styles: list[str] = field(default_factory=list)
     center_mm: tuple[float, float] | None = None
     radius_mm: float | None = None
 
@@ -120,6 +121,7 @@ class BlueprintProfile:
             "height_mm": float(self.height_mm),
             "vertices_mm": [[float(x), float(y)] for x, y in self.vertices_mm],
             "corner_radii_mm": [float(r) for r in self.corner_radii_mm],
+            "corner_styles": list(self.corner_styles),
             "center_mm": [float(self.center_mm[0]), float(self.center_mm[1])] if self.center_mm is not None else None,
             "radius_mm": float(self.radius_mm) if self.radius_mm is not None else None,
         }
@@ -134,6 +136,7 @@ class BlueprintProfile:
             height_mm=float(data.get("height_mm", 0.0)),
             vertices_mm=[_pt_tuple(p) for p in list(data.get("vertices_mm", []))],
             corner_radii_mm=[float(r) for r in list(data.get("corner_radii_mm", []))],
+            corner_styles=[str(s) for s in list(data.get("corner_styles", []))],
             center_mm=_pt_tuple(center) if center is not None else None,
             radius_mm=float(rad) if rad is not None else None,
         )
@@ -772,6 +775,143 @@ def _rotate_pt(x: float, y: float, angle_rad: float, cx: float, cy: float) -> tu
     return (cx + x * c - y * s, cy + x * s + y * c)
 
 
+def _emit_profile_loop(
+    verts: list[tuple[float, float]],
+    corner_radii_mm: list[float],
+    corner_styles: list[str],
+    lines: list[VectorLine],
+    arcs: list[VectorArc],
+    profile_line_ids: list[str],
+    l_idx: int,
+    a_idx: int,
+) -> tuple[int, int]:
+    """Emit a closed polygon loop with optional per-vertex tangent fillets or chamfers."""
+    n = len(verts)
+    has_treatments = n >= 3 and any(float(r) > 1e-6 for r in corner_radii_mm[:n])
+    if not has_treatments:
+        for i in range(n):
+            l_idx += 1
+            lid = f"line_{l_idx}"
+            lines.append(VectorLine(id=lid, start_mm=verts[i], end_mm=verts[(i + 1) % n]))
+            profile_line_ids.append(lid)
+        return l_idx, a_idx
+
+    radii = [float(corner_radii_mm[i]) if i < len(corner_radii_mm) else 0.0 for i in range(n)]
+    styles = [
+        (corner_styles[i].strip().lower() if i < len(corner_styles) and corner_styles[i] else ("fillet" if radii[i] > 1e-6 else "sharp"))
+        for i in range(n)
+    ]
+
+    edge_lens: list[float] = []
+    for i in range(n):
+        p0, p1 = verts[i], verts[(i + 1) % n]
+        edge_lens.append(math.hypot(p1[0] - p0[0], p1[1] - p0[1]))
+
+    u_in_list: list[tuple[float, float]] = []
+    u_out_list: list[tuple[float, float]] = []
+    thetas: list[float] = []
+    trims: list[float] = []
+
+    for i in range(n):
+        v = verts[i]
+        vp = verts[(i - 1) % n]
+        vn = verts[(i + 1) % n]
+        len_in = edge_lens[(i - 1) % n]
+        len_out = edge_lens[i]
+        if len_in < 1e-6 or len_out < 1e-6:
+            u_in_list.append((1.0, 0.0))
+            u_out_list.append((1.0, 0.0))
+            thetas.append(0.0)
+            trims.append(0.0)
+            continue
+        ui = ((vp[0] - v[0]) / len_in, (vp[1] - v[1]) / len_in)
+        uo = ((vn[0] - v[0]) / len_out, (vn[1] - v[1]) / len_out)
+        u_in_list.append(ui)
+        u_out_list.append(uo)
+        dot = max(-1.0, min(1.0, ui[0] * uo[0] + ui[1] * uo[1]))
+        theta = math.acos(dot)
+        thetas.append(theta)
+
+        r_i = radii[i]
+        st_i = styles[i]
+        if r_i <= 1e-6 or st_i == "sharp" or theta < 1e-3 or abs(theta - math.pi) < 1e-3:
+            trims.append(0.0)
+            continue
+        max_trim = 0.45 * min(len_in, len_out)
+        if st_i == "chamfer":
+            trims.append(min(r_i, max_trim))
+        else:
+            tan_half = math.tan(0.5 * theta)
+            trims.append(min(r_i / max(tan_half, 1e-6), max_trim))
+
+    # Clamp adjacent trims along every edge so trimmed segments never invert
+    for i in range(n):
+        j = (i + 1) % n
+        elen = edge_lens[i]
+        total = trims[i] + trims[j]
+        if elen > 1e-6 and total > 0.90 * elen:
+            scale = (0.90 * elen) / total
+            trims[i] *= scale
+            trims[j] *= scale
+
+    p_before: list[tuple[float, float]] = []
+    p_after: list[tuple[float, float]] = []
+    for i in range(n):
+        v = verts[i]
+        d = trims[i]
+        ui = u_in_list[i]
+        uo = u_out_list[i]
+        p_before.append((v[0] + ui[0] * d, v[1] + ui[1] * d))
+        p_after.append((v[0] + uo[0] * d, v[1] + uo[1] * d))
+
+    for i in range(n):
+        j = (i + 1) % n
+        seg_s = p_after[i]
+        seg_e = p_before[j]
+        if math.hypot(seg_e[0] - seg_s[0], seg_e[1] - seg_s[1]) > 1e-6:
+            l_idx += 1
+            lid = f"line_{l_idx}"
+            lines.append(VectorLine(id=lid, start_mm=seg_s, end_mm=seg_e))
+            profile_line_ids.append(lid)
+
+        dj = trims[j]
+        if dj <= 1e-6:
+            continue
+        pb = p_before[j]
+        pa = p_after[j]
+        if styles[j] == "chamfer":
+            if math.hypot(pa[0] - pb[0], pa[1] - pb[1]) > 1e-6:
+                l_idx += 1
+                lines.append(VectorLine(id=f"line_{l_idx}", start_mm=pb, end_mm=pa))
+        else:
+            theta = thetas[j]
+            half_sin = math.sin(0.5 * theta)
+            half_tan = math.tan(0.5 * theta)
+            r_eff = dj * half_tan
+            ui = u_in_list[j]
+            uo = u_out_list[j]
+            bx, by = ui[0] + uo[0], ui[1] + uo[1]
+            blen = math.hypot(bx, by)
+            if blen > 1e-9 and half_sin > 1e-6 and r_eff > 1e-6:
+                dist_c = r_eff / half_sin
+                vj = verts[j]
+                cx = vj[0] + (bx / blen) * dist_c
+                cy = vj[1] + (by / blen) * dist_c
+                cross = (pb[0] - cx) * (pa[1] - cy) - (pb[1] - cy) * (pa[0] - cx)
+                a_idx += 1
+                arcs.append(
+                    VectorArc(
+                        id=f"arc_{a_idx}",
+                        center_mm=(cx, cy),
+                        start_mm=pb,
+                        end_mm=pa,
+                        ccw=(cross > 0.0),
+                    )
+                )
+
+    return l_idx, a_idx
+
+
 def blueprint_view_to_ingest_result(
     view: BlueprintView,
     *,
@@ -797,11 +937,16 @@ def blueprint_view_to_ingest_result(
         circles.append(VectorCircle(id=f"circle_{c_idx}", center_mm=ctr, radius_mm=r))
     else:
         verts = profile.vertices_mm if len(profile.vertices_mm) >= 3 else rect_vertices_mm(profile.width_mm, profile.height_mm)
-        for i in range(len(verts)):
-            l_idx += 1
-            lid = f"line_{l_idx}"
-            lines.append(VectorLine(id=lid, start_mm=verts[i], end_mm=verts[(i + 1) % len(verts)]))
-            profile_line_ids.append(lid)
+        l_idx, a_idx = _emit_profile_loop(
+            verts,
+            profile.corner_radii_mm,
+            profile.corner_styles,
+            lines,
+            arcs,
+            profile_line_ids,
+            l_idx,
+            a_idx,
+        )
 
     feat_to_prim: dict[str, str] = {}
     for feat in view.features:
@@ -851,17 +996,40 @@ def blueprint_view_to_ingest_result(
                 lines.append(VectorLine(id=lid, start_mm=corners[ci], end_mm=corners[(ci + 1) % 4]))
             feat_to_prim[feat.id] = first_lid
 
-    # Identify bottom horizontal edge and right/left vertical edge for linear bindings
+    # Identify longest bottom horizontal edge and longest extreme vertical edge for linear bindings
     horiz_edge = None
     vert_edge = None
+    horiz_len_mm = 0.0
+    vert_len_mm = 0.0
     if profile_line_ids:
         p_lines = [ln for ln in lines if ln.id in profile_line_ids]
         horiz_candidates = [ln for ln in p_lines if abs(ln.end_mm[0] - ln.start_mm[0]) >= abs(ln.end_mm[1] - ln.start_mm[1])]
         vert_candidates = [ln for ln in p_lines if ln not in horiz_candidates]
         if horiz_candidates:
-            horiz_edge = min(horiz_candidates, key=lambda ln: 0.5 * (ln.start_mm[1] + ln.end_mm[1])).id
+            chosen_h = max(
+                horiz_candidates,
+                key=lambda ln: (
+                    round(abs(ln.end_mm[0] - ln.start_mm[0]), 3),
+                    -0.5 * (ln.start_mm[1] + ln.end_mm[1]),
+                ),
+            )
+            horiz_edge = chosen_h.id
+            horiz_len_mm = abs(chosen_h.end_mm[0] - chosen_h.start_mm[0])
         if vert_candidates:
-            vert_edge = max(vert_candidates, key=lambda ln: 0.5 * (ln.start_mm[0] + ln.end_mm[0])).id
+            chosen_v = max(
+                vert_candidates,
+                key=lambda ln: (
+                    round(abs(ln.end_mm[1] - ln.start_mm[1]), 3),
+                    0.5 * (ln.start_mm[0] + ln.end_mm[0]),
+                ),
+            )
+            vert_edge = chosen_v.id
+            vert_len_mm = abs(chosen_v.end_mm[1] - chosen_v.start_mm[1])
+
+    width_tol = max(0.05, 0.005 * max(profile.width_mm, 1.0))
+    height_tol = max(0.05, 0.005 * max(profile.height_mm, 1.0))
+    horiz_matches_full = horiz_edge is not None and abs(horiz_len_mm - float(profile.width_mm)) <= width_tol
+    vert_matches_full = vert_edge is not None and abs(vert_len_mm - float(profile.height_mm)) <= height_tol
 
     for dim in view.dimensions:
         prefix = "diameter" if dim.kind == "diameter" else "radius" if dim.kind == "radius" else ""
@@ -880,9 +1048,9 @@ def blueprint_view_to_ingest_result(
         )
         callouts.append(callout)
 
-        if dim.kind == "width" and _is_profile_dimension(dim) and horiz_edge is not None:
+        if dim.kind == "width" and _is_profile_dimension(dim) and horiz_matches_full and horiz_edge is not None:
             bindings.append(DimensionBinding(dim.id, horiz_edge, "horizontal_distance", name="width"))
-        elif dim.kind in ("height", "depth") and _is_profile_dimension(dim) and vert_edge is not None:
+        elif dim.kind in ("height", "depth") and _is_profile_dimension(dim) and vert_matches_full and vert_edge is not None:
             bindings.append(DimensionBinding(dim.id, vert_edge, "vertical_distance", name="height"))
         elif dim.kind == "diameter":
             for tid in dim.target_ids:
