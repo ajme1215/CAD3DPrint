@@ -1,10 +1,11 @@
 # CAD3DPrint — Standing Project Rules & Architecture
 
-## 1. No AI / ML in the Core Pipeline
-- **Rule:** No AI/ML in the core pipeline. A future optional LOCAL AI assist (e.g. PaddleOCR/TrOCR for handwritten labels) is allowed, off by default, with all reads still passing the sanity check. Never upload user photos online.
-- The core is a **100% deterministic engineering & CAD application**: **NEVER** add AI, neural network, deep learning, machine learning, or external LLM packages to the core code or its dependencies (e.g., no `torch`, `tensorflow`, `keras`, `onnx`, `openai`, `anthropic`, `transformers`, `langchain`, `llama`, `scikit-learn`/`sklearn`, `xgboost`, `lightgbm`, `jax`, `diffusers`).
-- Enforced automatically for the core install by `test_zero_ai_dependencies_installed` in `tests/test_ui_smoke.py`.
-- **Optional local AI assist (future):** allowed only as a separate, opt-in add-on that runs **locally** (e.g. PaddleOCR / TrOCR for handwritten labels), **off by default**; its reads go through the same parser and `sanity_check_callouts` as Tesseract reads. **Never upload user photos online** (no cloud OCR / AI services).
+## 1. Zero AI / ML in Core CAD; Managed Local-Only AI for Drawing Ingest
+- **Core CAD & export (`cad_core/`, `print_export/`) stay 100% deterministic:** **NEVER** add AI, neural network, deep learning, machine learning, or external LLM packages to `cad_core/`, `pyproject.toml`, or `.venv` (no `torch`, `tensorflow`, `keras`, `onnx`, `openai`, `anthropic`, `transformers`, `langchain`, `llama`, `scikit-learn`/`sklearn`, `xgboost`, `lightgbm`, `jax`, `diffusers`).
+- Enforced automatically for the core install by `test_zero_ai_dependencies_installed` in `tests/test_ui_smoke.py` and `test_cad_core_has_zero_ui_or_ai_imports` in `tests/test_modeling.py`.
+- **Managed Local-Only AI Drawing Ingest (`sketch_ingest/local_ai/`):** runs a standalone local `llama.cpp` `llama-server` binary (Windows Vulkan x64 with CPU fallback) and quantized `Qwen3-VL` GGUF model stored under `%LOCALAPPDATA%\CAD3DPrint\local_ai\` (outside `.venv` and git), communicating **strictly over `127.0.0.1` loopback**.
+- **Privacy rule:** **Never upload user photos, drawings, or CAD files online** (no cloud OCR / AI services). Network access is limited strictly to user-initiated download/update of SHA-256-verified open-weight runtime and model files.
+- **Consent & persistent toggle rule:** Local AI Drawing Ingest starts **off** by default, displays an **AI Disclosure & Accuracy Warning** before enabling, persists the user's `use_local_ai` choice across sessions (`QSettings`) once enabled until toggled off in Settings, falls back to the deterministic OpenCV + Tesseract pipeline when toggled off, and passes all AI reads through deterministic geometric/sanity checks.
 
 ## 2. Environment & Deterministic Stack (Windows 11, Python 3.12)
 - **Python virtualenv:** `.\.venv\Scripts\python.exe`
@@ -39,6 +40,7 @@
   - `ocr_dimensions.py`: dimension parsing (`split_label_text` / `parse_dimension_text`: number vs. unit / DIA / Ø / R, letter→digit fixes only inside the number, merged digit gaps), read consolidation per label, placement-driven binding (`bind_labels`: beside a vertical edge = vertical distance, under / over a horizontal edge = horizontal distance, DIA near a circle = diameter, inherited by similar unlabeled holes), `sanity_check_callouts` (reads vs. drawn proportions and vs. similar holes → `check_value` + `suggested_value`), outlier-filtered calibration
   - `editing.py`: GUI-free review-dialog editing helpers: px↔mm mapping (`PxMmMapper`), draw-tool shape builders (line / rectangle / circle / 3-point arc / slot), `delete_primitives`, per-hole `convert_selection_grouped`, and the deep-copy snapshot `EditHistory` (undo/redo, 100 steps; `UndoHistory[EditSnapshot]`). Snapping / preview / H/V helpers are re-exported from `cad_core/sketch/draw_tools.py`.
   - `pipeline.py`: `SketchIngestPipeline`, `SketchToCadBinder` (proportional X/Y pre-scaling, `(0,0)` origin normalization, interior hole clearance guard, named parameters, divergence fallback), `ingest_to_part_document`
+  - `local_ai/`: GUI-free managed local-only VLM engine (`catalog.py`, `hardware.py`, `downloader.py`, `runtime.py`, `settings.py`) — Windows Vulkan/CPU `llama-server` + quantized `Qwen3-VL` GGUFs strictly on `127.0.0.1` loopback, SHA-256-verified resumable downloads, persistent `QSettings` opt-in with AI Disclosure & Accuracy Warning
 - **`ui_desktop/`** — Qt 6 desktop GUI:
   - `app.py`, `main_window.py` (`CadMainWindow`: sketch mode state machine, Sketch menu/toolbars, document undo/redo), `viewport.py`, `feature_tree.py`, `inspector.py`
   - `sketch_mode.py`: sketch-mode presentation only (`SketchOverlay` VTK actors on an overlay renderer layer, `SketchPanel` with the "DOF remaining" readout and dimension table)

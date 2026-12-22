@@ -38,3 +38,7 @@ logs/
 
 # Team-mode agent worktrees (CLAUDE.md "Team workflow")
 .claude/worktrees/
+
+# Local AI model weights & runtime caches (never commit)
+*.gguf
+local_ai_cache/

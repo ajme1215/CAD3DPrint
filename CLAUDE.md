@@ -4,11 +4,7 @@ Start by reading **`GEMINI.md`** (standing rules, stack, architecture) and **`HA
 how to run, known issues, roadmap / next task). They are the source of truth; this file only repeats the hard rules.
 
 ## Hard rules
-- **No AI/ML in the core pipeline.** Never add AI, ML, neural-network or LLM packages to the core code or its
-  dependencies (no torch, tensorflow, onnx, sklearn, openai, anthropic, transformers, ...); enforced for the core
-  install by `test_zero_ai_dependencies_installed`. A future optional **LOCAL** AI assist (e.g. PaddleOCR / TrOCR for
-  handwritten labels) is allowed, **off by default**, with all reads still passing the sanity check. **Never upload
-  user photos online.**
+- **Zero AI/ML in core CAD; managed local-only AI for drawing ingest.** Never add AI, ML, neural-network or LLM packages to `cad_core/`, `pyproject.toml`, or `.venv` (no torch, tensorflow, onnx, sklearn, openai, anthropic, transformers, llama, ...); enforced by `test_zero_ai_dependencies_installed` and `test_cad_core_has_zero_ui_or_ai_imports`. Drawing ingest supports a managed local-only `llama-server` + quantized `Qwen3-VL` GGUF engine (`sketch_ingest/local_ai/`, stored under `%LOCALAPPDATA%\CAD3DPrint\local_ai\`, strictly `127.0.0.1` loopback). It starts **off** by default, shows an AI Disclosure & Accuracy Warning before enabling, persists via `QSettings` until toggled off in Settings, falls back to OpenCV + Tesseract when off, and validates all reads deterministically. **Never upload user photos, drawings, or CAD files online.**
 - **Use the venv Python** for everything: `.\.venv\Scripts\python.exe` (app: `.\.venv\Scripts\python.exe -m ui_desktop.app`).
 - **`.\.venv\Scripts\python.exe -m pytest -v` must pass** after every change and before any commit. Never disable or
   weaken a failing assertion; keep existing comments and docstrings.

@@ -1,6 +1,6 @@
 # CAD3DPrint
 
-Standalone Windows desktop parametric CAD application with **zero AI, LLM, or machine-learning dependencies** anywhere in the stack.
+Standalone Windows desktop parametric CAD application whose core modeling and export stack (`cad_core/`, `print_export/`) is **100% deterministic with zero cloud AI or Python ML dependencies**, plus an opt-in, **100% offline local-only VLM engine** (`127.0.0.1` loopback) for paper-sketch ingestion.
 
 ## Architecture
 
@@ -9,7 +9,7 @@ The repository is cleanly decoupled into four modules:
 1. **`cad_core/`** — Parametric 2D/3D B-Rep geometry kernel backed by OpenCascade Technology 7.9.3 (`cadquery-ocp`), a deterministic 2D geometric/dimensional constraint solver (`scipy.optimize.least_squares` + SVD Jacobian DOF analysis), strict unit tracking (`mm` canonical, exact `25.4 mm/in` conversion), and a parametric feature history engine (`Sketch`, `Extrude`, `Cut`, `Revolve`, `Fillet`, `Chamfer`, `Boolean`). Zero UI imports.
 2. **`print_export/`** — Mesh tessellation validation (watertightness, manifoldness, winding consistency, signed volume, degeneracy, shell count) and export to `.3mf` (3MF Core Spec v1.3.0 with `unit="millimeter"` and Bambu Studio object metadata), binary/ASCII `.stl`, and `.step` (AP214/AP242).
 3. **`ui_desktop/`** — Native Windows Qt 6 (`PySide6`) desktop application with hardware-accelerated OpenGL 3D viewport (`VTK 9.6` via `QVTKRenderWindowInteractor`), orbit/pan/zoom, analytical B-Rep face/edge picking & highlighting, feature history tree, and unit-aware property/dimension inspector.
-4. **`sketch_ingest/`** — Deterministic Phase 2 paper-sketch vectorization (`opencv-python` perspective deskew, illumination normalization, curve-preserving circle/arc/line/spline extraction, smart orthogonal/corner cleanup) and dimension OCR (`pytesseract` + local Tesseract binary) with `SketchToCadBinder` and GUI Review Dialog (`File → Import Paper Sketch...`).
+4. **`sketch_ingest/`** — Paper-sketch ingestion with both the deterministic OpenCV + Tesseract fallback (`opencv-python` perspective deskew, illumination normalization, curve-preserving circle/arc/line/spline extraction, batched local Tesseract OCR) and the managed, opt-in local-only VLM engine (`sketch_ingest/local_ai/`, standalone `llama-server` Vulkan/CPU + quantized `Qwen3-VL` GGUF over `127.0.0.1` loopback only — never uploads photos online).
 
 ## Exact Dependencies
 

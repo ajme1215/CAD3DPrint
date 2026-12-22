@@ -2,7 +2,7 @@
 
 A standalone, deterministic Windows parametric CAD app for 3D printing: Python 3.12, OpenCascade (OCP) B-Rep kernel,
 SciPy 2D constraint solver, PySide6 (Qt 6) + VTK desktop GUI, and an OpenCV + Tesseract paper-sketch importer.
-**No AI/ML in the core pipeline. A future optional LOCAL AI assist (e.g. PaddleOCR/TrOCR for handwritten labels) is allowed, off by default, with all reads still passing the sanity check. Never upload user photos online.** Standing rules are in `GEMINI.md` (summarized in `CLAUDE.md`); this file is the current
+**Zero AI/ML in core CAD (`cad_core/`, `print_export/`, `pyproject.toml`, `.venv`). Drawing ingest supports a managed, opt-in local-only `llama-server` + quantized `Qwen3-VL` GGUF engine (`sketch_ingest/local_ai/`, strictly `127.0.0.1` loopback, stored under `%LOCALAPPDATA%\CAD3DPrint\local_ai\`), off by default until enabled after an AI Disclosure & Accuracy Warning (persisted via `QSettings`), with OpenCV + Tesseract as the non-AI fallback. Never upload user photos online.** Standing rules are in `GEMINI.md` (summarized in `CLAUDE.md`); this file is the current
 state, the code map, known issues and the roadmap.
 
 ## 0. Cold-start checklist
@@ -26,6 +26,7 @@ state, the code map, known issues and the roadmap.
   (interface skeleton + pre-3B fixtures), slices S1 solid ops (`380e407`, `83ab483`), S2 face references + rebuild
   (`522e7cb`, `d81b73b`, `d1a0804`), S3 feature editing UI (`3fafff5`, `2edb190`), merge `e291c80`, then the
   integration tests + docs commit `17d8e9c`.
+- **Base Drawing Phase A (committed & pushed to `origin/main`):** updated project rules (`GEMINI.md`, `CLAUDE.md`, `README.md`, `HANDOFF.md`, `.gitignore`) and added GUI-free `sketch_ingest/local_ai/` (`catalog.py`, `hardware.py`, `downloader.py`, `runtime.py`, `settings.py`, `__init__.py`) plus offline tests in `tests/test_local_ai.py`. Zero new pip dependencies; `pyproject.toml` untouched.
 - **Tests:** **`8182 passed`** after Phase 3B run 1 (`test_solid_ops`, `test_face_refs`, `test_rebuild_3b`,
   `test_feature_edit`, `test_ui_solids`, `test_solids_integration`). **`8039 passed`** after the **hardening pass** (313 before it: + `test_sketch_click_matrix` ~7.7k generated cases, `test_sketch_random_actions`, `test_dimension_pick_pairs`, `test_crash_guard`, `test_review_fixes`). (286 after the fix round; the label-reading work added `test_label_reading` 27. 226 after 3A.5; the fix round added `test_handtest_fixes` 21, `test_sketch_commands`
   27, `test_ui_discoverability` 9, `test_import_drive_mode` 7, plus the ingest scoop-shim test). Usually ~15–21 s;
@@ -463,9 +464,9 @@ Start: `.\.venv\Scripts\python.exe -m ui_desktop.app`.
   3 points). Every feature: editable from the history tree, rebuilds downstream, a clear error, undo works. Also
   from 3A.5: **linked sketch patterns** (editable count / spacing) and rolling the model back while editing an older
   sketch (§5 item 9).
+- **Base Drawing Studio & Local AI Harness (active):**
+  - **Phase A (committed & pushed to `origin/main`):** managed local-only `llama-server` + quantized `Qwen3-VL` GGUF engine in `sketch_ingest/local_ai/` (`catalog.py`, `hardware.py`, `downloader.py`, `runtime.py`, `settings.py`), strictly `127.0.0.1` loopback, persistent opt-in with AI Disclosure & Accuracy Warning, OpenCV + Tesseract retained as non-AI fallback. Next: Phase B (`DrawingBlueprint`, preprocess 90°/V ruled-line fix, 4-stage VLM harness), Phase C (drawing versions & 3D-print suggestions), Phase D (Settings & Base Drawing Studio UI).
 - **Backlog** (not scheduled):
-  - **Local AI label assist** — optional, LOCAL only (e.g. PaddleOCR / TrOCR for handwritten labels), off by default;
-    every read still passes the parser and `sanity_check_callouts`; never upload user photos online (GEMINI.md §1).
   - **IMG_5988 gapped-outline detection** — its outline has pen gaps and is not vectorized, so its labels have nothing
     to bind to (§5 item 6).
   - **Decide on removing `pytesseract` from `pyproject.toml`** — no longer imported (Tesseract runs as a batched
