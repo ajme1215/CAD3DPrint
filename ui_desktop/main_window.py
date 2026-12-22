@@ -102,8 +102,10 @@ from cad_core.units import MM_PER_INCH, DocumentUnits, Length, Unit
 from print_export.exporters import export_3mf, export_step, export_stl
 from print_export.validator import validate_mesh
 from ui_desktop.crash_guard import log_handled_exception
+from ui_desktop.drawing_studio_dialog import BaseDrawingStudioDialog
 from ui_desktop.feature_tree import FeatureTreeWidget
 from ui_desktop.inspector import PropertyInspectorWidget
+from ui_desktop.local_ai_settings_dialog import LocalAiSettingsDialog
 from ui_desktop.sketch_import_dialog import SketchImportDialog
 from ui_desktop.sketch_mode import HudWidget, InlineValueEditor, ShortcutsDialog, SketchOverlay, SketchPanel
 from ui_desktop.sketch_ui import CommandLine, HoverTip, QuickTipsPanel, SketchRibbon, command_icon
@@ -158,7 +160,7 @@ class CadMainWindow(QMainWindow):
 
     def __init__(self, *, init_vtk: bool = True) -> None:
         super().__init__()
-        self.setWindowTitle("CAD3DPrint — Standalone Parametric CAD (Zero-AI)")
+        self.setWindowTitle("CAD3DPrint — Standalone Parametric CAD")
         self.resize(1380, 860)
 
         # Start with an empty part; the samples are in the File menu
@@ -352,6 +354,11 @@ class CadMainWindow(QMainWindow):
         act_sample_pulley.triggered.connect(lambda: self.load_document(create_flanged_pulley_document()))
         file_menu.addAction(act_sample_pulley)
 
+        self.act_drawing_studio = QAction("Base Drawing Studio...", self)
+        self.act_drawing_studio.setShortcut("Ctrl+Shift+I")
+        self.act_drawing_studio.triggered.connect(self._open_drawing_studio_dialog)
+        file_menu.addAction(self.act_drawing_studio)
+
         act_import_sketch = QAction("Import Paper Sketch...", self)
         act_import_sketch.setShortcut("Ctrl+I")
         act_import_sketch.triggered.connect(self._open_sketch_import_dialog)
@@ -398,6 +405,10 @@ class CadMainWindow(QMainWindow):
         for act in (self.act_undo, self.act_redo):
             act.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
             self.addAction(act)
+        edit_menu.addSeparator()
+        self.act_local_ai_settings = QAction("Drawing Ingest && Local AI Settings...", self)
+        self.act_local_ai_settings.triggered.connect(self._open_local_ai_settings_dialog)
+        edit_menu.addAction(self.act_local_ai_settings)
 
         # Model Menu
         model_menu = menubar.addMenu("&Model")
@@ -683,6 +694,11 @@ class CadMainWindow(QMainWindow):
         self._sketch_locked.append(self._cmb_units)
 
         tb.addSeparator()
+        self.act_tb_drawing_studio = QAction("Drawing Studio", self)
+        self.act_tb_drawing_studio.setToolTip("Open Base Drawing Studio (Ctrl+Shift+I)")
+        self.act_tb_drawing_studio.triggered.connect(self._open_drawing_studio_dialog)
+        tb.addAction(self.act_tb_drawing_studio)
+
         act_tb_import = QAction("Import Sketch", self)
         act_tb_import.triggered.connect(self._open_sketch_import_dialog)
         tb.addAction(act_tb_import)
@@ -702,7 +718,7 @@ class CadMainWindow(QMainWindow):
         act_tb_step = QAction("Export .STEP", self)
         act_tb_step.triggered.connect(lambda: self._export_dialog("step"))
         tb.addAction(act_tb_step)
-        self._sketch_locked.extend([act_tb_import, act_tb_val, act_tb_3mf, act_tb_stl, act_tb_step])
+        self._sketch_locked.extend([self.act_tb_drawing_studio, act_tb_import, act_tb_val, act_tb_3mf, act_tb_stl, act_tb_step])
         self._update_sketch_ui()
 
     def reset_layout(self) -> None:
@@ -766,6 +782,15 @@ class CadMainWindow(QMainWindow):
 
     def _new_empty_document(self) -> None:
         self.load_document(PartDocument(name="New Part", units=DocumentUnits()))
+
+    def _open_drawing_studio_dialog(self) -> None:
+        dlg = BaseDrawingStudioDialog(self)
+        if dlg.exec() and dlg.generated_document is not None:
+            self.accept_imported_document(dlg.generated_document, edit_sketch=dlg.open_in_sketch_mode)
+
+    def _open_local_ai_settings_dialog(self) -> None:
+        dlg = LocalAiSettingsDialog(self)
+        dlg.exec()
 
     def _open_sketch_import_dialog(self) -> None:
         dlg = SketchImportDialog(self)

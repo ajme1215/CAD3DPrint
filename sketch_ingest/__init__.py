@@ -74,6 +74,12 @@ from sketch_ingest.preprocess import (
     rotate_image_cw,
     segment_candidate_views,
 )
+from sketch_ingest.studio_render import (
+    export_blueprint_svg,
+    format_blueprint_summary_rows,
+    render_blueprint_sheet_svg,
+    render_view_svg,
+)
 from sketch_ingest.vectorizer import (
     OpenCvGeometryVectorizer,
     convert_selected_primitives,
@@ -177,9 +183,11 @@ __all__ = [
     "convert_selection_grouped",
     "delete_primitives",
     "detect_ruled_orientation_deg",
+    "export_blueprint_svg",
     "extract_raw_with_vlm",
     "find_tesseract_executable",
     "fit_circle_taubin",
+    "format_blueprint_summary_rows",
     "generate_drawing_variants",
     "get_tesseract_status",
     "ingest_to_blueprint_non_ai",
@@ -190,6 +198,8 @@ __all__ = [
     "prepare_harness_image",
     "reconcile_multiview_dimensions",
     "rect_vertices_mm",
+    "render_blueprint_sheet_svg",
+    "render_view_svg",
     "rotate_image_cw",
     "sanity_check_callouts",
     "segment_candidate_views",

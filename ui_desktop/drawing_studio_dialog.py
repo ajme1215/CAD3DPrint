@@ -1,0 +1,1425 @@
+"""Base Drawing Studio dialog — Phase D unified 2.5D & multi-view review workbench.
+
+Connects the Phase A managed local-only VLM engine, Phase B ``DrawingBlueprint`` +
+4-stage Set-of-Mark harness, Phase C drawing versions (V1-V4) + 3D-print suggestions,
+and Phase D blueprint SVG rendering before sending clean geometry to 3D CAD.
+"""
+
+from __future__ import annotations
+
+import copy
+import logging
+import math
+import time
+from collections.abc import Callable, Sequence
+from pathlib import Path
+
+import cv2
+import numpy as np
+from PySide6.QtCore import QCoreApplication, QPoint, QRectF, QSettings, QThread, Qt, Signal
+from PySide6.QtGui import QBrush, QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtWidgets import (
+    QButtonGroup,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDoubleSpinBox,
+    QFileDialog,
+    QFormLayout,
+    QFrame,
+    QGraphicsPathItem,
+    QGraphicsScene,
+    QGraphicsSimpleTextItem,
+    QGraphicsView,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QListWidget,
+    QListWidgetItem,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QScrollArea,
+    QSplitter,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
+    QVBoxLayout,
+    QWidget,
+)
+
+from cad_core.modeling.document import PartDocument
+from cad_core.units import Length, Unit
+from sketch_ingest import (
+    BlueprintConflict,
+    BlueprintDimension,
+    BlueprintView,
+    DrawingBlueprint,
+    DrawingIngestHarness,
+    DrawingVariant,
+    LocalAiSetupRequiredError,
+    VARIANT_IDS,
+    VariantStudioBundle,
+    VectorizationConfig,
+    apply_design_suggestions,
+    blueprint_view_to_ingest_result,
+    compute_variant_metrics,
+    export_blueprint_svg,
+    generate_drawing_variants,
+    ingest_to_part_document,
+    prepare_harness_image,
+    reconcile_multiview_dimensions,
+    verify_blueprint_geometry,
+)
+from sketch_ingest.local_ai import LocalAiSettingsManager, QtSettingsAdapter
+from ui_desktop.local_ai_settings_dialog import LocalAiSettingsDialog
+
+_LOG = logging.getLogger("cad3dprint.drawing_studio")
+
+_ROLE_HINTS: tuple[tuple[str, str], ...] = (
+    ("Auto", ""),
+    ("2.5D Single View", "single_2_5d"),
+    ("Top", "top"),
+    ("Front", "front"),
+    ("Right", "right"),
+    ("Left", "left"),
+    ("Back", "back"),
+    ("Bottom", "bottom"),
+)
+
+
+def _fmt_len_short(value_mm: float, unit: Unit) -> str:
+    val = Length.from_mm(value_mm).to(unit)
+    if unit == Unit.INCH:
+        return f"{val:.3f}".rstrip("0").rstrip(".") + '"'
+    return f"{val:.2f}".rstrip("0").rstrip(".") + " mm"
+
+
+def _bgr_to_qpixmap(bgr: np.ndarray) -> QPixmap:
+    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    h, w, ch = rgb.shape
+    bytes_per_line = ch * w
+    # Copy buffer so QImage owns its pixels cleanly after rgb goes out of scope
+    img = QImage(rgb.data, w, h, bytes_per_line, QImage.Format.Format_RGB888).copy()
+    return QPixmap.fromImage(img)
+
+
+class _StudioWorker(QThread):
+    """Background worker keeping image prep, VLM inference, and B-Rep builds off the UI thread."""
+
+    finished_ok = Signal(object)
+    setup_required = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, fn: Callable[[], object], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._fn = fn
+
+    def run(self) -> None:
+        try:
+            res = self._fn()
+            self.finished_ok.emit(res)
+        except LocalAiSetupRequiredError as exc:
+            self.setup_required.emit(str(exc))
+        except BaseException as exc:
+            _LOG.error("Drawing Studio background task failed", exc_info=True)
+            self.failed.emit(str(exc) or type(exc).__name__)
+
+
+class _BlueprintCanvasView(QGraphicsView):
+    """Zoomable, pannable 2D CAD Blueprint canvas rendered with exact QPainterPath arcs."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._scene = QGraphicsScene(self)
+        self.setScene(self._scene)
+        self.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        self.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        self.setBackgroundBrush(QColor("#11161D"))
+        self.setTransformationAnchor(QGraphicsView.ViewportAnchor.AnchorUnderMouse)
+        self.setDragMode(QGraphicsView.DragMode.NoDrag)
+        self._panning = False
+        self._pan_last: QPoint | None = None
+
+    def wheelEvent(self, event) -> None:
+        delta = event.angleDelta().y()
+        if delta == 0:
+            super().wheelEvent(event)
+            return
+        factor = 1.15 if delta > 0 else (1.0 / 1.15)
+        self.scale(factor, factor)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() in (Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton):
+            self._panning = True
+            self._pan_last = event.pos()
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
+            event.accept()
+            return
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self._panning and self._pan_last is not None:
+            delta = event.pos() - self._pan_last
+            self._pan_last = event.pos()
+            self.horizontalScrollBar().setValue(self.horizontalScrollBar().value() - delta.x())
+            self.verticalScrollBar().setValue(self.verticalScrollBar().value() - delta.y())
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if self._panning and event.button() in (Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton):
+            self._panning = False
+            self._pan_last = None
+            self.unsetCursor()
+            event.accept()
+            return
+        super().mouseReleaseEvent(event)
+
+    def _add_grid(self, rect: QRectF) -> None:
+        minor_pen = QPen(QColor("#1B2430"), 0.8)
+        minor_pen.setCosmetic(True)
+        major_pen = QPen(QColor("#283546"), 1.0)
+        major_pen.setCosmetic(True)
+
+        step = 10.0
+        span = max(rect.width(), rect.height())
+        if span > 400.0:
+            step = 25.0
+        elif span < 40.0:
+            step = 5.0
+
+        x0 = math.floor(rect.left() / step) * step
+        y0 = math.floor(rect.top() / step) * step
+        x = x0
+        idx = 0
+        while x <= rect.right() + step:
+            pen = major_pen if (idx % 5 == 0) else minor_pen
+            self._scene.addLine(x, rect.top(), x, rect.bottom(), pen)
+            x += step
+            idx += 1
+        y = y0
+        idx = 0
+        while y <= rect.bottom() + step:
+            pen = major_pen if (idx % 5 == 0) else minor_pen
+            self._scene.addLine(rect.left(), y, rect.right(), y, pen)
+            y += step
+            idx += 1
+
+    def _add_view_at(
+        self,
+        view: BlueprintView,
+        ox: float,
+        oy: float,
+        *,
+        unit: Unit,
+        show_dimensions: bool,
+        show_centerlines: bool,
+        conflicts: Sequence[BlueprintConflict],
+    ) -> QRectF:
+        """Draw one ``BlueprintView`` in mm scene coordinates with bottom-left at ``(ox, oy + h)``."""
+        w = max(1.0, float(view.profile.width_mm))
+        h = max(1.0, float(view.profile.height_mm))
+
+        def to_scene(x_mm: float, y_mm: float) -> tuple[float, float]:
+            return (ox + x_mm, oy + (h - y_mm))
+
+        res = blueprint_view_to_ingest_result(view)
+        prof_pen = QPen(QColor("#7CC0F5"), 2.2)
+        prof_pen.setCosmetic(True)
+        feat_pen = QPen(QColor("#8ED081"), 1.8)
+        feat_pen.setCosmetic(True)
+        cl_pen = QPen(QColor("#627892"), 1.0, Qt.PenStyle.DashDotLine)
+        cl_pen.setCosmetic(True)
+        dim_pen = QPen(QColor("#D8B36A"), 1.1)
+        dim_pen.setCosmetic(True)
+        dim_color = QColor("#F1D491")
+        title_color = QColor("#E6EDF5")
+
+        # Rank feature conflicts by severity
+        sev_rank = {"info": 1, "warning": 2, "error": 3}
+        feat_sev: dict[str, str] = {}
+        for c in conflicts:
+            if c.view_ids and view.id not in c.view_ids:
+                continue
+            for fid in c.feature_ids:
+                prev = feat_sev.get(fid)
+                if prev is None or sev_rank.get(c.severity, 0) > sev_rank.get(prev, 0):
+                    feat_sev[fid] = c.severity
+
+        # View title
+        role_title = "TOP / 2.5D VIEW" if view.role == "single_2_5d" else view.role.replace("_", " ").upper()
+        title_item = QGraphicsSimpleTextItem(role_title)
+        title_font = QFont("Segoe UI", 9, QFont.Weight.DemiBold)
+        title_item.setFont(title_font)
+        title_item.setBrush(QBrush(title_color))
+        title_item.setFlag(QGraphicsSimpleTextItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
+        title_item.setPos(ox, oy - max(6.0, 0.14 * h))
+        self._scene.addItem(title_item)
+
+        # Light translucent plate backdrop rect (or circle)
+        fill_brush = QBrush(QColor(66, 133, 204, 24))
+        if view.profile.shape == "circle" and res.circles:
+            c0 = res.circles[0]
+            cx_s, cy_s = to_scene(c0.center_mm[0], c0.center_mm[1])
+            r_s = float(c0.radius_mm)
+            el = self._scene.addEllipse(cx_s - r_s, cy_s - r_s, 2.0 * r_s, 2.0 * r_s, prof_pen, fill_brush)
+            el.setZValue(1)
+        else:
+            # Draw subtle bounding/polygon fill for sharp shapes
+            if len(view.profile.vertices_mm) >= 3 and not any(r > 1e-6 for r in view.profile.corner_radii_mm):
+                poly_path = QPainterPath()
+                p0x, p0y = to_scene(*view.profile.vertices_mm[0])
+                poly_path.moveTo(p0x, p0y)
+                for px, py in view.profile.vertices_mm[1:]:
+                    poly_path.lineTo(*to_scene(px, py))
+                poly_path.closeSubpath()
+                p_item = QGraphicsPathItem(poly_path)
+                p_item.setBrush(fill_brush)
+                p_item.setPen(QPen(Qt.PenStyle.NoPen))
+                p_item.setZValue(0)
+                self._scene.addItem(p_item)
+
+            for ln in res.lines:
+                x0, y0 = to_scene(*ln.start_mm)
+                x1, y1 = to_scene(*ln.end_mm)
+                self._scene.addLine(x0, y0, x1, y1, prof_pen).setZValue(2)
+
+            for arc in res.arcs:
+                cx_mm, cy_mm = arc.center_mm
+                x0_mm, y0_mm = arc.start_mm
+                x1_mm, y1_mm = arc.end_mm
+                r_mm = math.hypot(x0_mm - cx_mm, y0_mm - cy_mm)
+                if r_mm <= 1e-4:
+                    continue
+                cx_s, cy_s = to_scene(cx_mm, cy_mm)
+                # Qt arcTo angles match Y-up math angles (0 deg = +X, +90 deg = screen up)
+                start_deg = math.degrees(math.atan2(y0_mm - cy_mm, x0_mm - cx_mm))
+                end_deg = math.degrees(math.atan2(y1_mm - cy_mm, x1_mm - cx_mm))
+                sweep_deg = ((end_deg - start_deg) % 360.0) if arc.ccw else -((start_deg - end_deg) % 360.0)
+                path = QPainterPath()
+                rect = QRectF(cx_s - r_mm, cy_s - r_mm, 2.0 * r_mm, 2.0 * r_mm)
+                path.arcMoveTo(rect, start_deg)
+                path.arcTo(rect, start_deg, sweep_deg)
+                item = QGraphicsPathItem(path)
+                item.setPen(prof_pen)
+                item.setZValue(2)
+                self._scene.addItem(item)
+
+        # Symmetry centerlines
+        if show_centerlines:
+            if "bilateral_x" in view.implied_symmetry:
+                mx, y0 = to_scene(0.5 * w, 0.0)
+                _, y1 = to_scene(0.5 * w, h)
+                self._scene.addLine(mx, y1 - 3.0, mx, y0 + 3.0, cl_pen).setZValue(1)
+            if "bilateral_y" in view.implied_symmetry:
+                x0, my = to_scene(0.0, 0.5 * h)
+                x1, _ = to_scene(w, 0.5 * h)
+                self._scene.addLine(x0 - 3.0, my, x1 + 3.0, my, cl_pen).setZValue(1)
+
+        # Interior features + crosshairs + conflict highlights
+        mono_font = QFont("Consolas", 8)
+        labeled_groups: set[tuple[str, float]] = set()
+        for feat in view.features:
+            cx_s, cy_s = to_scene(*feat.center_mm)
+            sev = feat_sev.get(feat.id)
+            if feat.kind in ("hole", "circle_boss") and feat.diameter_mm and feat.diameter_mm > 0.0:
+                r = 0.5 * float(feat.diameter_mm)
+                pen = feat_pen
+                if sev == "error":
+                    pen = QPen(QColor("#F06464"), 2.0)
+                    pen.setCosmetic(True)
+                elif sev == "warning":
+                    pen = QPen(QColor("#E8B04B"), 2.0)
+                    pen.setCosmetic(True)
+                fill = QBrush(QColor(142, 208, 129, 32)) if feat.kind == "circle_boss" else QBrush(QColor("#11161D"))
+                self._scene.addEllipse(cx_s - r, cy_s - r, 2.0 * r, 2.0 * r, pen, fill).setZValue(3)
+                if sev in ("error", "warning"):
+                    ring_pen = QPen(QColor("#F06464" if sev == "error" else "#E8B04B"), 1.4, Qt.PenStyle.DashLine)
+                    ring_pen.setCosmetic(True)
+                    self._scene.addEllipse(cx_s - r - 2.2, cy_s - r - 2.2, 2.0 * (r + 2.2), 2.0 * (r + 2.2), ring_pen).setZValue(4)
+                if show_centerlines:
+                    ch = r + 2.0
+                    self._scene.addLine(cx_s - ch, cy_s, cx_s + ch, cy_s, cl_pen).setZValue(3)
+                    self._scene.addLine(cx_s, cy_s - ch, cx_s, cy_s + ch, cl_pen).setZValue(3)
+                if show_dimensions:
+                    gk = (feat.group_id or feat.id, round(float(feat.diameter_mm), 2))
+                    if gk not in labeled_groups:
+                        labeled_groups.add(gk)
+                        cnt = sum(1 for f in view.features if f.kind == "hole" and f.group_id == feat.group_id) if feat.group_id else 1
+                        prefix = f"{cnt}x " if cnt > 1 else ""
+                        lbl = QGraphicsSimpleTextItem(f"{prefix}Ø{_fmt_len_short(float(feat.diameter_mm), unit)}")
+                        lbl.setFont(mono_font)
+                        lbl.setBrush(QBrush(dim_color))
+                        lbl.setFlag(QGraphicsSimpleTextItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
+                        lbl.setPos(cx_s + r + 1.2, cy_s - r - 1.2)
+                        lbl.setZValue(5)
+                        self._scene.addItem(lbl)
+
+        # Overall width & height witness lines
+        if show_dimensions:
+            off = max(5.0, 0.14 * max(w, h))
+            self._scene.addLine(ox, oy + h + 1.2, ox, oy + h + off + 1.8, dim_pen)
+            self._scene.addLine(ox + w, oy + h + 1.2, ox + w, oy + h + off + 1.8, dim_pen)
+            self._scene.addLine(ox, oy + h + off, ox + w, oy + h + off, dim_pen)
+            w_lbl = QGraphicsSimpleTextItem(_fmt_len_short(w, unit))
+            w_lbl.setFont(mono_font)
+            w_lbl.setBrush(QBrush(dim_color))
+            w_lbl.setFlag(QGraphicsSimpleTextItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
+            w_lbl.setPos(ox + 0.42 * w, oy + h + off + 1.2)
+            self._scene.addItem(w_lbl)
+
+            self._scene.addLine(ox + w + 1.2, oy, ox + w + off + 1.8, oy, dim_pen)
+            self._scene.addLine(ox + w + 1.2, oy + h, ox + w + off + 1.8, oy + h, dim_pen)
+            self._scene.addLine(ox + w + off, oy, ox + w + off, oy + h, dim_pen)
+            h_lbl = QGraphicsSimpleTextItem(_fmt_len_short(h, unit))
+            h_lbl.setFont(mono_font)
+            h_lbl.setBrush(QBrush(dim_color))
+            h_lbl.setFlag(QGraphicsSimpleTextItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
+            h_lbl.setPos(ox + w + off + 1.8, oy + 0.45 * h)
+            self._scene.addItem(h_lbl)
+
+            return QRectF(ox - 6.0, oy - off - 6.0, w + off + 24.0, h + 2.0 * off + 16.0)
+        return QRectF(ox - 6.0, oy - 12.0, w + 12.0, h + 20.0)
+
+    def render_blueprint(
+        self,
+        blueprint: DrawingBlueprint | None,
+        *,
+        active_view_id: str = "all",
+        show_dimensions: bool = True,
+        show_centerlines: bool = True,
+        fit: bool = True,
+    ) -> None:
+        self._scene.clear()
+        if blueprint is None or not blueprint.views:
+            msg = QGraphicsSimpleTextItem("Load a sketch photo or blueprint (.blueprint.json) to preview.")
+            msg.setBrush(QBrush(QColor("#8B9BB0")))
+            self._scene.addItem(msg)
+            self.setSceneRect(-40, -30, 380, 100)
+            return
+
+        views = blueprint.views
+        if active_view_id != "all":
+            chosen = [v for v in views if v.id == active_view_id]
+            views = chosen or views[:1]
+
+        bounds: QRectF | None = None
+        if len(views) == 1:
+            bounds = self._add_view_at(
+                views[0],
+                0.0,
+                0.0,
+                unit=blueprint.default_unit,
+                show_dimensions=show_dimensions,
+                show_centerlines=show_centerlines,
+                conflicts=blueprint.conflicts,
+            )
+        else:
+            by_role = {v.role: v for v in views}
+            if {"top", "front", "right"}.issubset(by_role) and len(views) == 3:
+                top_v, front_v, right_v = by_role["top"], by_role["front"], by_role["right"]
+                gap = max(18.0, 0.30 * max(top_v.profile.width_mm, front_v.profile.height_mm))
+                front_y = top_v.profile.height_mm + gap
+                right_x = max(top_v.profile.width_mm, front_v.profile.width_mm) + gap
+
+                fold_pen = QPen(QColor("#3D5169"), 1.0, Qt.PenStyle.DashLine)
+                fold_pen.setCosmetic(True)
+                self._scene.addLine(0.0, top_v.profile.height_mm, 0.0, front_y, fold_pen)
+                w_align = max(top_v.profile.width_mm, front_v.profile.width_mm)
+                self._scene.addLine(w_align, top_v.profile.height_mm, w_align, front_y, fold_pen)
+                self._scene.addLine(w_align, front_y, right_x, front_y, fold_pen)
+                self._scene.addLine(w_align, front_y + front_v.profile.height_mm, right_x, front_y + front_v.profile.height_mm, fold_pen)
+
+                for v, ox, oy in ((top_v, 0.0, 0.0), (front_v, 0.0, front_y), (right_v, right_x, front_y)):
+                    vb = self._add_view_at(
+                        v,
+                        ox,
+                        oy,
+                        unit=blueprint.default_unit,
+                        show_dimensions=show_dimensions,
+                        show_centerlines=show_centerlines,
+                        conflicts=blueprint.conflicts,
+                    )
+                    bounds = vb if bounds is None else bounds.united(vb)
+            else:
+                cur_x = 0.0
+                for v in views:
+                    vb = self._add_view_at(
+                        v,
+                        cur_x,
+                        0.0,
+                        unit=blueprint.default_unit,
+                        show_dimensions=show_dimensions,
+                        show_centerlines=show_centerlines,
+                        conflicts=blueprint.conflicts,
+                    )
+                    bounds = vb if bounds is None else bounds.united(vb)
+                    cur_x += max(20.0, v.profile.width_mm) + 32.0
+
+        assert bounds is not None
+        padded = bounds.adjusted(-12.0, -12.0, 12.0, 12.0)
+        self._add_grid(padded)
+        self._scene.setSceneRect(padded)
+        if fit:
+            self.fit_all()
+
+    def fit_all(self) -> None:
+        sr = self._scene.sceneRect()
+        if sr.width() > 0 and sr.height() > 0:
+            self.fitInView(sr, Qt.AspectRatioMode.KeepAspectRatio)
+
+
+class BaseDrawingStudioDialog(QDialog):
+    """Unified 2.5D & multi-view Drawing Studio dialog (V1-V4 versions + 3D-print suggestions)."""
+
+    analysis_finished = Signal(bool)
+    generation_finished = Signal(bool)
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        initial_blueprint: DrawingBlueprint | None = None,
+        initial_image_paths: Sequence[str | Path] | None = None,
+        settings_manager: LocalAiSettingsManager | None = None,
+        harness: DrawingIngestHarness | None = None,
+        setup_prompt_fn: Callable[[str], str] | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Base Drawing Studio — 2.5D & Multi-View Workbench")
+        self.resize(1380, 840)
+
+        self.settings_manager = (
+            settings_manager if settings_manager is not None else LocalAiSettingsManager(QtSettingsAdapter(QSettings()))
+        )
+        self._harness = harness if harness is not None else DrawingIngestHarness(settings_manager=self.settings_manager)
+        self._setup_prompt_fn = setup_prompt_fn
+
+        self.source_blueprint: DrawingBlueprint | None = None
+        self.variant_bundle: VariantStudioBundle | None = None
+        self.active_variant_id: str = "v4_polished"
+        self.active_blueprint: DrawingBlueprint | None = None
+        self.active_suggestion_ids: list[str] = []
+        self.generated_document: PartDocument | None = None
+        self.open_in_sketch_mode: bool = False
+
+        self._photo_entries: list[dict[str, object]] = []
+        self._prepared_images: list[object] = []
+        self._worker: _StudioWorker | None = None
+        self._suppress_ui = False
+
+        root = QVBoxLayout(self)
+        root.setSpacing(6)
+
+        # ---- Top Bar: Engine badge, Settings, Photo controls, Analyze ----
+        top_frame = QFrame(self)
+        top_frame.setStyleSheet("background:#161B23; border:1px solid #2A3442; border-radius:4px;")
+        top_layout = QHBoxLayout(top_frame)
+        top_layout.setContentsMargins(8, 6, 8, 6)
+
+        self.lbl_engine_badge = QLabel(top_frame)
+        self.lbl_engine_badge.setStyleSheet("padding:4px 8px; border-radius:3px; font-weight:600;")
+        self.btn_local_ai_settings = QPushButton("Local AI Settings...", top_frame)
+        self.btn_local_ai_settings.clicked.connect(self.open_local_ai_settings)
+        self.btn_add_photos = QPushButton("Add Photo(s)...", top_frame)
+        self.btn_add_photos.clicked.connect(self._browse_photos)
+        self.btn_clear_photos = QPushButton("Clear", top_frame)
+        self.btn_clear_photos.clicked.connect(self.clear_photos)
+        self.btn_analyze = QPushButton("Analyze Drawing", top_frame)
+        self.btn_analyze.setStyleSheet("background:#2B6CA3; font-weight:600;")
+        self.btn_analyze.clicked.connect(self.analyze_loaded_photos)
+
+        top_layout.addWidget(self.lbl_engine_badge)
+        top_layout.addWidget(self.btn_local_ai_settings)
+        top_layout.addStretch(1)
+        top_layout.addWidget(self.btn_add_photos)
+        top_layout.addWidget(self.btn_clear_photos)
+        top_layout.addWidget(self.btn_analyze)
+        root.addWidget(top_frame)
+
+        # Compact photo strip + progress bar
+        photo_row = QHBoxLayout()
+        self.photo_list = QListWidget(self)
+        self.photo_list.setMaximumHeight(54)
+        self.photo_list.setFlow(QListWidget.Flow.LeftToRight)
+        self.photo_list.setSpacing(6)
+        self.photo_list.currentRowChanged.connect(self._on_photo_selected)
+        photo_row.addWidget(QLabel("Source Photos:", self))
+        photo_row.addWidget(self.photo_list, 1)
+        self.progress_bar = QProgressBar(self)
+        self.progress_bar.setMaximumWidth(180)
+        self.progress_bar.setRange(0, 100)
+        self.progress_bar.setValue(0)
+        self.progress_bar.hide()
+        self.lbl_status = QLabel("Ready. Add photo(s) or load a blueprint to start.", self)
+        self.lbl_status.setStyleSheet("color:#9FB0C4;")
+        photo_row.addWidget(self.progress_bar)
+        photo_row.addWidget(self.lbl_status)
+        root.addLayout(photo_row)
+
+        # ---- Live Version Bar (V1 - V4) ----
+        ver_frame = QFrame(self)
+        ver_frame.setStyleSheet("background:#181D26; border:1px solid #2A3442; border-radius:4px;")
+        ver_vbox = QVBoxLayout(ver_frame)
+        ver_vbox.setContentsMargins(8, 6, 8, 6)
+        ver_btns_row = QHBoxLayout()
+        self._variant_group = QButtonGroup(self)
+        self._variant_group.setExclusive(True)
+        self.variant_buttons: dict[str, QPushButton] = {}
+        default_labels = {
+            "v1_literal": ("V1 — Cleaned As-Drawn", "Exact written dims, snapped"),
+            "v2_symmetric": ("V2 — Symmetric", "Equalized bolt patterns & insets"),
+            "v3_print_practical": ("V3 — 3D-Print Practical", "DFM clearances, walls, inner fillets"),
+            "v4_polished": ("V4 — Polished", "DFM + concentric outer fillets"),
+        }
+        for vid in VARIANT_IDS:
+            title, sub = default_labels[vid]
+            btn = QPushButton(f"{title}\n{sub}", ver_frame)
+            btn.setCheckable(True)
+            btn.setMinimumHeight(46)
+            btn.setStyleSheet(
+                "QPushButton { text-align:left; padding:5px 10px; background:#202733; border:1px solid #354152; border-radius:4px; }"
+                "QPushButton:checked { background:#234A6E; border:1px solid #6FB2EB; font-weight:600; }"
+                "QPushButton:hover { background:#283242; }"
+            )
+            btn.clicked.connect(lambda _chk=False, v=vid: self.select_variant(v))
+            self._variant_group.addButton(btn)
+            ver_btns_row.addWidget(btn, 1)
+            self.variant_buttons[vid] = btn
+        ver_vbox.addLayout(ver_btns_row)
+
+        self.lbl_metrics_bar = QLabel("Min Wall: —  |  Holes: —  |  Fillets/Chamfers: —  |  Conflicts: —", ver_frame)
+        self.lbl_metrics_bar.setStyleSheet("color:#C4D2E0; font-family:Consolas, monospace; font-size:8.5pt; padding-top:2px;")
+        ver_vbox.addWidget(self.lbl_metrics_bar)
+        root.addWidget(ver_frame)
+
+        # ---- Main Splitter ----
+        splitter = QSplitter(Qt.Orientation.Horizontal, self)
+        root.addWidget(splitter, 1)
+
+        # Left Tabs: 2D Blueprint Canvas | Source Photo & Anchors
+        self.left_tabs = QTabWidget(splitter)
+        bp_tab = QWidget(self.left_tabs)
+        bp_vbox = QVBoxLayout(bp_tab)
+        bp_vbox.setContentsMargins(4, 4, 4, 4)
+
+        canvas_tools = QHBoxLayout()
+        canvas_tools.addWidget(QLabel("View:", bp_tab))
+        self.cmb_active_view = QComboBox(bp_tab)
+        self.cmb_active_view.currentIndexChanged.connect(self._redraw_canvas)
+        canvas_tools.addWidget(self.cmb_active_view)
+        self.chk_show_dims = QCheckBox("Dimensions", bp_tab)
+        self.chk_show_dims.setChecked(True)
+        self.chk_show_dims.toggled.connect(self._redraw_canvas)
+        self.chk_show_centerlines = QCheckBox("Centerlines", bp_tab)
+        self.chk_show_centerlines.setChecked(True)
+        self.chk_show_centerlines.toggled.connect(self._redraw_canvas)
+        btn_fit = QPushButton("Fit View", bp_tab)
+        btn_fit.clicked.connect(lambda: self.blueprint_view.fit_all())
+        canvas_tools.addWidget(self.chk_show_dims)
+        canvas_tools.addWidget(self.chk_show_centerlines)
+        canvas_tools.addStretch(1)
+        canvas_tools.addWidget(btn_fit)
+        bp_vbox.addLayout(canvas_tools)
+
+        self.blueprint_view = _BlueprintCanvasView(bp_tab)
+        bp_vbox.addWidget(self.blueprint_view, 1)
+        self.left_tabs.addTab(bp_tab, "2D Blueprint Drawing")
+
+        src_tab = QWidget(self.left_tabs)
+        src_vbox = QVBoxLayout(src_tab)
+        src_tools = QHBoxLayout()
+        self.chk_show_anchors = QCheckBox("Show Set-of-Mark Anchors Overlay (V1, H1, L1...)", src_tab)
+        self.chk_show_anchors.setChecked(True)
+        self.chk_show_anchors.toggled.connect(self._refresh_source_photo_view)
+        src_tools.addWidget(self.chk_show_anchors)
+        src_tools.addStretch(1)
+        src_vbox.addLayout(src_tools)
+        self.lbl_source_photo = QLabel("No photo loaded.", src_tab)
+        self.lbl_source_photo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.lbl_source_photo.setStyleSheet("background:#11161D; border:1px solid #2A3442;")
+        self.lbl_source_photo.setMinimumSize(320, 240)
+        src_vbox.addWidget(self.lbl_source_photo, 1)
+        self.left_tabs.addTab(src_tab, "Source Photo & Anchors")
+
+        # Right Tabs: Suggestions | Dimensions & Thickness | Checks & Conflicts
+        self.right_tabs = QTabWidget(splitter)
+
+        # Tab 0: Practical Suggestions
+        sug_tab = QWidget(self.right_tabs)
+        sug_vbox = QVBoxLayout(sug_tab)
+        scroll = QScrollArea(sug_tab)
+        scroll.setWidgetResizable(True)
+        self._sug_container = QWidget(scroll)
+        self._sug_layout = QVBoxLayout(self._sug_container)
+        self._sug_layout.setSpacing(6)
+        self._sug_layout.addStretch(1)
+        scroll.setWidget(self._sug_container)
+        sug_vbox.addWidget(scroll, 2)
+
+        changes_box = QGroupBox("Applied Changes Summary", sug_tab)
+        ch_vbox = QVBoxLayout(changes_box)
+        self.changes_list = QListWidget(changes_box)
+        ch_vbox.addWidget(self.changes_list)
+        sug_vbox.addWidget(changes_box, 1)
+        self.suggestion_checkboxes: dict[str, QCheckBox] = {}
+        self.right_tabs.addTab(sug_tab, "Practical Suggestions")
+
+        # Tab 1: Dimensions & Thickness
+        dim_tab = QWidget(self.right_tabs)
+        dim_vbox = QVBoxLayout(dim_tab)
+        thick_form = QFormLayout()
+        thick_row = QHBoxLayout()
+        self.spin_thickness = QDoubleSpinBox(dim_tab)
+        self.spin_thickness.setRange(0.1, 2000.0)
+        self.spin_thickness.setDecimals(2)
+        self.spin_thickness.setSuffix(" mm")
+        self.spin_thickness.valueChanged.connect(self._on_thickness_edited)
+        self.cmb_unit = QComboBox(dim_tab)
+        self.cmb_unit.addItem("mm", Unit.MM.value)
+        self.cmb_unit.addItem("in", Unit.INCH.value)
+        self.cmb_unit.currentIndexChanged.connect(self._on_unit_changed)
+        thick_row.addWidget(self.spin_thickness, 1)
+        thick_row.addWidget(QLabel("Units:", dim_tab))
+        thick_row.addWidget(self.cmb_unit)
+        thick_form.addRow("Part Thickness:", thick_row)
+        dim_vbox.addLayout(thick_form)
+
+        self.dim_table = QTableWidget(0, 7, dim_tab)
+        self.dim_table.setHorizontalHeaderLabels(["View", "Kind", "Value", "Unit", "Target", "Provenance", "Status"])
+        self.dim_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.dim_table.itemChanged.connect(self._on_dim_table_edited)
+        dim_vbox.addWidget(self.dim_table, 1)
+        self.right_tabs.addTab(dim_tab, "Dimensions & Thickness")
+
+        # Tab 2: Checks & Conflicts
+        chk_tab = QWidget(self.right_tabs)
+        chk_vbox = QVBoxLayout(chk_tab)
+        self.conflicts_list = QListWidget(chk_tab)
+        chk_vbox.addWidget(self.conflicts_list, 1)
+        self.right_tabs.addTab(chk_tab, "Checks & Conflicts")
+
+        splitter.setStretchFactor(0, 3)
+        splitter.setStretchFactor(1, 2)
+        splitter.setSizes([820, 520])
+
+        # ---- Bottom Action Bar ----
+        bottom = QHBoxLayout()
+        self.btn_save_bp = QPushButton("Save Blueprint...", self)
+        self.btn_save_bp.clicked.connect(self._save_blueprint_dialog)
+        self.btn_load_bp = QPushButton("Load Blueprint...", self)
+        self.btn_load_bp.clicked.connect(self._load_blueprint_dialog)
+        self.btn_export_svg = QPushButton("Export 2D SVG...", self)
+        self.btn_export_svg.clicked.connect(self._export_svg_dialog)
+        self.btn_build_3d = QPushButton("Send to 3D CAD (Build Part)", self)
+        self.btn_build_3d.setStyleSheet("background:#23754C; border-color:#34A36C; font-weight:600;")
+        self.btn_build_3d.clicked.connect(lambda: self.build_3d_part(open_in_sketch_mode=False))
+        self.btn_build_edit = QPushButton("Send & Edit in Sketch Mode", self)
+        self.btn_build_edit.clicked.connect(lambda: self.build_3d_part(open_in_sketch_mode=True))
+        self.btn_close = QPushButton("Close", self)
+        self.btn_close.clicked.connect(self.reject)
+
+        bottom.addWidget(self.btn_save_bp)
+        bottom.addWidget(self.btn_load_bp)
+        bottom.addWidget(self.btn_export_svg)
+        bottom.addStretch(1)
+        bottom.addWidget(self.btn_build_3d)
+        bottom.addWidget(self.btn_build_edit)
+        bottom.addWidget(self.btn_close)
+        root.addLayout(bottom)
+
+        self.refresh_engine_badge()
+        if initial_image_paths:
+            self.load_image_paths(initial_image_paths)
+        if initial_blueprint is not None:
+            self.load_blueprint(initial_blueprint)
+        self._update_action_states()
+
+    # ------------------------------------------------------------------
+    # Engine Status & Settings
+    # ------------------------------------------------------------------
+
+    def refresh_engine_badge(self) -> None:
+        mode, _reason = self.settings_manager.resolve_effective_ingest_mode()
+        if mode == "local_ai":
+            self.lbl_engine_badge.setText("Engine: Local AI Ready (127.0.0.1)")
+            self.lbl_engine_badge.setStyleSheet("background:#193426; border:1px solid #2E7D52; color:#A8F0C4; padding:4px 8px; border-radius:3px; font-weight:600;")
+        elif mode == "setup_required":
+            self.lbl_engine_badge.setText("Engine: Local AI Setup Required")
+            self.lbl_engine_badge.setStyleSheet("background:#382C16; border:1px solid #9B7424; color:#FFD782; padding:4px 8px; border-radius:3px; font-weight:600;")
+        else:
+            self.lbl_engine_badge.setText("Engine: Non-AI Fallback (OpenCV + Tesseract)")
+            self.lbl_engine_badge.setStyleSheet("background:#1B2838; border:1px solid #35587D; color:#B4D4F4; padding:4px 8px; border-radius:3px; font-weight:600;")
+
+    def open_local_ai_settings(self) -> int:
+        dlg = LocalAiSettingsDialog(self, settings_manager=self.settings_manager)
+        res = dlg.exec()
+        self.refresh_engine_badge()
+        return res
+
+    # ------------------------------------------------------------------
+    # Photo Management & Analysis
+    # ------------------------------------------------------------------
+
+    def _browse_photos(self) -> None:
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Add Sketch Photo(s)",
+            "",
+            "Images (*.png *.jpg *.jpeg *.bmp *.tif *.tiff)",
+        )
+        if files:
+            self.load_image_paths(files)
+
+    def load_image_paths(
+        self,
+        paths: Sequence[str | Path],
+        role_hints: Sequence[str] | None = None,
+    ) -> None:
+        for idx, raw in enumerate(paths):
+            p = Path(raw)
+            hint = role_hints[idx] if (role_hints and idx < len(role_hints)) else ""
+            self._photo_entries.append({"path": p, "role_hint": hint})
+            row_widget = QWidget(self.photo_list)
+            hl = QHBoxLayout(row_widget)
+            hl.setContentsMargins(6, 2, 6, 2)
+            hl.addWidget(QLabel(p.name, row_widget))
+            cmb = QComboBox(row_widget)
+            for label, val in _ROLE_HINTS:
+                cmb.addItem(label, val)
+            hi = cmb.findData(hint)
+            if hi >= 0:
+                cmb.setCurrentIndex(hi)
+            entry_ref = self._photo_entries[-1]
+            cmb.currentIndexChanged.connect(lambda _i, er=entry_ref, c=cmb: er.__setitem__("role_hint", str(c.currentData() or "")))
+            hl.addWidget(cmb)
+            item = QListWidgetItem(self.photo_list)
+            item.setSizeHint(row_widget.sizeHint())
+            self.photo_list.addItem(item)
+            self.photo_list.setItemWidget(item, row_widget)
+        if self.photo_list.count() > 0 and self.photo_list.currentRow() < 0:
+            self.photo_list.setCurrentRow(0)
+        self._refresh_source_photo_view()
+        self._update_action_states()
+
+    def clear_photos(self) -> None:
+        self._photo_entries.clear()
+        self._prepared_images.clear()
+        self.photo_list.clear()
+        self.lbl_source_photo.setPixmap(QPixmap())
+        self.lbl_source_photo.setText("No photo loaded.")
+        self._update_action_states()
+
+    def _on_photo_selected(self, _row: int) -> None:
+        self._refresh_source_photo_view()
+
+    def _refresh_source_photo_view(self) -> None:
+        row = self.photo_list.currentRow()
+        if row < 0 or row >= len(self._photo_entries):
+            return
+        bgr = None
+        if self.chk_show_anchors.isChecked() and row < len(self._prepared_images):
+            prep = self._prepared_images[row]
+            bgr = getattr(prep, "overlay_bgr", None)
+        elif row < len(self._prepared_images):
+            prep = self._prepared_images[row]
+            bgr = getattr(prep, "oriented_bgr", None)
+        if bgr is None:
+            path = Path(self._photo_entries[row]["path"])  # type: ignore[arg-type]
+            if path.is_file():
+                bgr = cv2.imread(str(path), cv2.IMREAD_COLOR)
+        if bgr is None:
+            self.lbl_source_photo.setText(f"Could not display {self._photo_entries[row]['path']}")
+            return
+        pix = _bgr_to_qpixmap(bgr)
+        scaled = pix.scaled(
+            max(200, self.lbl_source_photo.width() - 8),
+            max(160, self.lbl_source_photo.height() - 8),
+            Qt.AspectRatioMode.KeepAspectRatio,
+            Qt.TransformationMode.SmoothTransformation,
+        )
+        self.lbl_source_photo.setPixmap(scaled)
+
+    def _prompt_setup_required(self, reason: str) -> str:
+        if self._setup_prompt_fn is not None:
+            return self._setup_prompt_fn(reason)
+        box = QMessageBox(self)
+        box.setWindowTitle("Local AI Model Setup Required")
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setText(reason)
+        btn_setup = box.addButton("Open Local AI Settings", QMessageBox.ButtonRole.AcceptRole)
+        btn_fb = box.addButton("Use Non-AI Fallback Once", QMessageBox.ButtonRole.ActionRole)
+        box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is btn_setup:
+            return "setup"
+        if clicked is btn_fb:
+            return "fallback"
+        return "cancel"
+
+    def analyze_loaded_photos(self, *, force_mode: str | None = None) -> bool:
+        if self.is_busy() or not self._photo_entries:
+            return False
+        paths = [Path(e["path"]) for e in self._photo_entries]  # type: ignore[arg-type]
+        hints = [str(e.get("role_hint") or "") for e in self._photo_entries]
+        role_hints = [h if h else None for h in hints]
+        has_any_hint = any(role_hints)
+
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.show()
+        self.lbl_status.setText("Analyzing drawing(s)...")
+
+        def _job() -> tuple[DrawingBlueprint, list[object]]:
+            preps: list[object] = []
+            for p in paths:
+                try:
+                    preps.append(prepare_harness_image(p, auto_orient=True))
+                except Exception:
+                    preps.append(None)
+            bp = self._harness.ingest(
+                paths,
+                view_role_hints=[h or "single_2_5d" for h in hints] if has_any_hint else None,
+                force_mode=force_mode,
+            )
+            return bp, preps
+
+        worker = _StudioWorker(_job, self)
+        worker.finished_ok.connect(self._on_analysis_ok)
+        worker.setup_required.connect(self._on_analysis_setup_required)
+        worker.failed.connect(self._on_analysis_failed)
+        self._worker = worker
+        self._update_action_states()
+        worker.start()
+        return True
+
+    def _on_analysis_ok(self, payload: object) -> None:
+        if self._worker is not None:
+            self._worker.wait(2000)
+        self._worker = None
+        self.progress_bar.hide()
+        bp, preps = payload  # type: ignore[misc]
+        self._prepared_images = list(preps)
+        self.load_blueprint(bp)
+        self._refresh_source_photo_view()
+        self.lbl_status.setText(f"Loaded '{bp.name}' ({len(bp.views)} view(s)).")
+        self._update_action_states()
+        self.analysis_finished.emit(True)
+
+    def _on_analysis_setup_required(self, reason: str) -> None:
+        if self._worker is not None:
+            self._worker.wait(2000)
+        self._worker = None
+        self.progress_bar.hide()
+        self.lbl_status.setText(reason)
+        self._update_action_states()
+        choice = self._prompt_setup_required(reason)
+        if choice == "setup":
+            self.open_local_ai_settings()
+            self.analysis_finished.emit(False)
+        elif choice == "fallback":
+            self.analyze_loaded_photos(force_mode="non_ai_fallback")
+        else:
+            self.analysis_finished.emit(False)
+
+    def _on_analysis_failed(self, message: str) -> None:
+        if self._worker is not None:
+            self._worker.wait(2000)
+        self._worker = None
+        self.progress_bar.hide()
+        self.lbl_status.setText(f"Analysis failed: {message}")
+        self._update_action_states()
+        self.analysis_finished.emit(False)
+
+    # ------------------------------------------------------------------
+    # Blueprint Loading, Variants (V1-V4), and Suggestions
+    # ------------------------------------------------------------------
+
+    def load_blueprint(self, blueprint: DrawingBlueprint) -> None:
+        self.source_blueprint = copy.deepcopy(blueprint)
+        self._regenerate_bundle(keep_variant=False)
+
+    def _regenerate_bundle(self, *, keep_variant: bool = True) -> None:
+        if self.source_blueprint is None:
+            return
+        bundle = generate_drawing_variants(self.source_blueprint)
+        self.variant_bundle = bundle
+
+        self._suppress_ui = True
+        try:
+            u_idx = self.cmb_unit.findData(self.source_blueprint.default_unit.value)
+            if u_idx >= 0:
+                self.cmb_unit.setCurrentIndex(u_idx)
+            if self.source_blueprint.part_thickness_mm is not None:
+                self.spin_thickness.setValue(float(self.source_blueprint.part_thickness_mm))
+        finally:
+            self._suppress_ui = False
+
+        # Update version buttons with Recommended marker
+        for variant in bundle.variants:
+            btn = self.variant_buttons.get(variant.id)
+            if btn is None:
+                continue
+            rec = "  ★ Recommended" if variant.id == bundle.recommended_variant_id else ""
+            btn.setText(f"{variant.label}{rec}\n{variant.tagline}")
+
+        self._rebuild_suggestion_cards()
+        target_vid = self.active_variant_id if (keep_variant and self.active_variant_id in VARIANT_IDS) else bundle.recommended_variant_id
+        self.select_variant(target_vid)
+
+    def _rebuild_suggestion_cards(self) -> None:
+        # Clear previous widgets cleanly
+        while self._sug_layout.count() > 0:
+            item = self._sug_layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                w.deleteLater()
+        self.suggestion_checkboxes.clear()
+
+        if self.variant_bundle is None:
+            self._sug_layout.addStretch(1)
+            return
+
+        for sug in self.variant_bundle.suggestions:
+            card = QFrame(self._sug_container)
+            card.setStyleSheet(
+                "QFrame { background:#1D2430; border:1px solid #303B4D; border-radius:4px; }"
+                if sug.applicable
+                else "QFrame { background:#181D25; border:1px solid #262E3A; border-radius:4px; }"
+            )
+            cv = QVBoxLayout(card)
+            cv.setContentsMargins(8, 6, 8, 6)
+            cv.setSpacing(2)
+            cat_tag = sug.category.upper()
+            chk = QCheckBox(f"[{cat_tag}] {sug.title}", card)
+            chk.setEnabled(sug.applicable)
+            chk.setStyleSheet("font-weight:600; color:#E4ECF5;" if sug.applicable else "color:#6F7C8C;")
+            chk.toggled.connect(lambda checked, sid=sug.id: self._on_suggestion_toggled(sid, checked))
+            cv.addWidget(chk)
+
+            desc = QLabel(sug.description, card)
+            desc.setWordWrap(True)
+            desc.setStyleSheet("color:#B0C0D2; font-size:8.5pt;" if sug.applicable else "color:#647080; font-size:8.5pt;")
+            cv.addWidget(desc)
+
+            rat = QLabel(sug.rationale, card)
+            rat.setWordWrap(True)
+            rat.setStyleSheet("color:#7E92A8; font-size:8pt; font-style:italic;")
+            cv.addWidget(rat)
+
+            self._sug_layout.addWidget(card)
+            self.suggestion_checkboxes[sug.id] = chk
+        self._sug_layout.addStretch(1)
+
+    def _current_variant(self) -> DrawingVariant | None:
+        if self.variant_bundle is None:
+            return None
+        return next((v for v in self.variant_bundle.variants if v.id == self.active_variant_id), None)
+
+    def select_variant(self, variant_id: str) -> None:
+        if self.variant_bundle is None:
+            return
+        variant = next((v for v in self.variant_bundle.variants if v.id == variant_id), None)
+        if variant is None:
+            return
+        self.active_variant_id = variant_id
+        self.active_suggestion_ids = list(variant.applied_suggestion_ids)
+        self.active_blueprint = copy.deepcopy(variant.blueprint)
+
+        self._suppress_ui = True
+        try:
+            btn = self.variant_buttons.get(variant_id)
+            if btn is not None:
+                btn.setChecked(True)
+            for sid, chk in self.suggestion_checkboxes.items():
+                chk.setChecked(sid in self.active_suggestion_ids)
+        finally:
+            self._suppress_ui = False
+
+        self._refresh_view_combo()
+        self._refresh_changes_list(variant.changes_summary)
+        self._refresh_metrics_bar()
+        self._refresh_dim_table()
+        self._refresh_conflicts_list()
+        self._redraw_canvas()
+        self._update_action_states()
+
+    def set_suggestion_checked(self, suggestion_id: str, checked: bool) -> None:
+        chk = self.suggestion_checkboxes.get(suggestion_id)
+        if chk is not None and chk.isEnabled():
+            chk.setChecked(checked)
+
+    def _on_suggestion_toggled(self, suggestion_id: str, checked: bool) -> None:
+        if self._suppress_ui or self.source_blueprint is None:
+            return
+        if checked:
+            # Enforce mutual exclusivity between outer fillets and outer chamfers
+            if suggestion_id == "aesthetic_outer_fillets":
+                self._suppress_ui = True
+                try:
+                    other = self.suggestion_checkboxes.get("aesthetic_outer_chamfers")
+                    if other is not None:
+                        other.setChecked(False)
+                finally:
+                    self._suppress_ui = False
+                if "aesthetic_outer_chamfers" in self.active_suggestion_ids:
+                    self.active_suggestion_ids.remove("aesthetic_outer_chamfers")
+            elif suggestion_id == "aesthetic_outer_chamfers":
+                self._suppress_ui = True
+                try:
+                    other = self.suggestion_checkboxes.get("aesthetic_outer_fillets")
+                    if other is not None:
+                        other.setChecked(False)
+                finally:
+                    self._suppress_ui = False
+                if "aesthetic_outer_fillets" in self.active_suggestion_ids:
+                    self.active_suggestion_ids.remove("aesthetic_outer_fillets")
+            if suggestion_id not in self.active_suggestion_ids:
+                self.active_suggestion_ids.append(suggestion_id)
+        else:
+            self.active_suggestion_ids = [sid for sid in self.active_suggestion_ids if sid != suggestion_id]
+
+        bp_out, changes = apply_design_suggestions(self.source_blueprint, self.active_suggestion_ids)
+        self.active_blueprint = bp_out
+        self._refresh_changes_list(changes)
+        self._refresh_metrics_bar()
+        self._refresh_dim_table()
+        self._refresh_conflicts_list()
+        self._redraw_canvas()
+
+    # ------------------------------------------------------------------
+    # Dimensions, Thickness, Conflicts, and Canvas Refresh
+    # ------------------------------------------------------------------
+
+    def _refresh_view_combo(self) -> None:
+        self._suppress_ui = True
+        try:
+            prev = str(self.cmb_active_view.currentData() or "all")
+            self.cmb_active_view.clear()
+            self.cmb_active_view.addItem("All Views (Sheet)", "all")
+            if self.active_blueprint is not None:
+                for v in self.active_blueprint.views:
+                    lbl = f"{v.role.replace('_', ' ').title()} ({v.id})"
+                    self.cmb_active_view.addItem(lbl, v.id)
+            idx = self.cmb_active_view.findData(prev)
+            self.cmb_active_view.setCurrentIndex(idx if idx >= 0 else 0)
+        finally:
+            self._suppress_ui = False
+
+    def _refresh_changes_list(self, changes: Sequence[str]) -> None:
+        self.changes_list.clear()
+        if not changes:
+            self.changes_list.addItem("No automatic adjustments applied.")
+            return
+        for line in changes:
+            self.changes_list.addItem(line)
+
+    def _refresh_metrics_bar(self) -> None:
+        if self.active_blueprint is None:
+            self.lbl_metrics_bar.setText("Min Wall: —  |  Holes: —  |  Fillets/Chamfers: —  |  Conflicts: —")
+            return
+        m = compute_variant_metrics(self.active_blueprint)
+        unit = self.active_blueprint.default_unit
+        wall_txt = _fmt_len_short(m.min_wall_margin_mm, unit) if m.min_wall_margin_mm is not None else "—"
+        self.lbl_metrics_bar.setText(
+            f"Min Wall: {wall_txt}  |  Holes: {m.hole_count}  |  "
+            f"Fillets: {m.filleted_corners} / Chamfers: {m.chamfered_corners}  |  "
+            f"Errors: {m.conflict_errors}  Warnings: {m.conflict_warnings}"
+        )
+
+    def _refresh_dim_table(self) -> None:
+        self._suppress_ui = True
+        try:
+            self.dim_table.setRowCount(0)
+            if self.active_blueprint is None:
+                return
+            for view in self.active_blueprint.views:
+                for dim in view.dimensions:
+                    row = self.dim_table.rowCount()
+                    self.dim_table.insertRow(row)
+
+                    it_view = QTableWidgetItem(view.id)
+                    it_view.setFlags(it_view.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    it_view.setData(Qt.ItemDataRole.UserRole, dim.id)
+
+                    it_kind = QTableWidgetItem(dim.kind)
+                    it_kind.setFlags(it_kind.flags() & ~Qt.ItemFlag.ItemIsEditable)
+
+                    it_val = QTableWidgetItem(f"{dim.value:.3f}".rstrip("0").rstrip("."))
+
+                    it_unit = QTableWidgetItem(dim.unit.value)
+                    it_unit.setFlags(it_unit.flags() & ~Qt.ItemFlag.ItemIsEditable)
+
+                    it_tgt = QTableWidgetItem(", ".join(dim.target_ids))
+                    it_tgt.setFlags(it_tgt.flags() & ~Qt.ItemFlag.ItemIsEditable)
+
+                    it_prov = QTableWidgetItem(dim.provenance)
+                    it_prov.setFlags(it_prov.flags() & ~Qt.ItemFlag.ItemIsEditable)
+
+                    status = "Check Value" if dim.check_value else ("Review" if dim.needs_review else "OK")
+                    it_stat = QTableWidgetItem(status)
+                    it_stat.setFlags(it_stat.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    if dim.check_value:
+                        it_stat.setForeground(QBrush(QColor("#F06464")))
+                    elif dim.needs_review:
+                        it_stat.setForeground(QBrush(QColor("#E8B04B")))
+                    else:
+                        it_stat.setForeground(QBrush(QColor("#8ED081")))
+
+                    for col, item in enumerate((it_view, it_kind, it_val, it_unit, it_tgt, it_prov, it_stat)):
+                        self.dim_table.setItem(row, col, item)
+        finally:
+            self._suppress_ui = False
+
+    def _refresh_conflicts_list(self) -> None:
+        self.conflicts_list.clear()
+        if self.active_blueprint is None:
+            return
+        bp = self.active_blueprint
+        for c in bp.conflicts:
+            item = QListWidgetItem(f"[{c.severity.upper()}] {c.code}: {c.message}")
+            if c.severity == "error":
+                item.setForeground(QBrush(QColor("#F06464")))
+            elif c.severity == "warning":
+                item.setForeground(QBrush(QColor("#E8B04B")))
+            else:
+                item.setForeground(QBrush(QColor("#7CC0F5")))
+            self.conflicts_list.addItem(item)
+        for m in bp.missing_dimensions:
+            item = QListWidgetItem(f"[MISSING DIM] {m}")
+            item.setForeground(QBrush(QColor("#D8B36A")))
+            self.conflicts_list.addItem(item)
+        for w in bp.warnings:
+            item = QListWidgetItem(f"[NOTE] {w}")
+            item.setForeground(QBrush(QColor("#9FB0C4")))
+            self.conflicts_list.addItem(item)
+        if self.conflicts_list.count() == 0:
+            self.conflicts_list.addItem("No conflicts or warnings.")
+
+    def _redraw_canvas(self) -> None:
+        if self._suppress_ui:
+            return
+        active_vid = str(self.cmb_active_view.currentData() or "all")
+        self.blueprint_view.render_blueprint(
+            self.active_blueprint,
+            active_view_id=active_vid,
+            show_dimensions=self.chk_show_dims.isChecked(),
+            show_centerlines=self.chk_show_centerlines.isChecked(),
+            fit=True,
+        )
+
+    def _on_thickness_edited(self, val_mm: float) -> None:
+        if self._suppress_ui or self.source_blueprint is None:
+            return
+        self.source_blueprint.part_thickness_mm = float(val_mm)
+        self.source_blueprint.thickness_provenance = "user_edited"
+        if len(self.source_blueprint.views) > 1:
+            self.source_blueprint = reconcile_multiview_dimensions(self.source_blueprint)
+        self.source_blueprint.conflicts = verify_blueprint_geometry(self.source_blueprint)
+        self._regenerate_bundle(keep_variant=True)
+
+    def _on_unit_changed(self) -> None:
+        if self._suppress_ui or self.source_blueprint is None:
+            return
+        u = Unit(str(self.cmb_unit.currentData() or Unit.MM.value))
+        self.source_blueprint.default_unit = u
+        self._regenerate_bundle(keep_variant=True)
+
+    def _on_dim_table_edited(self, item: QTableWidgetItem) -> None:
+        if self._suppress_ui or self.source_blueprint is None or item.column() != 2:
+            return
+        row = item.row()
+        view_id_item = self.dim_table.item(row, 0)
+        if view_id_item is None:
+            return
+        view_id = view_id_item.text()
+        dim_id = str(view_id_item.data(Qt.ItemDataRole.UserRole) or "")
+        try:
+            new_val = float(item.text().strip())
+        except ValueError:
+            self._refresh_dim_table()
+            return
+        if new_val <= 0.0:
+            self._refresh_dim_table()
+            return
+
+        updated = False
+        for view in self.source_blueprint.views:
+            if view.id != view_id:
+                continue
+            for dim in view.dimensions:
+                if dim.id == dim_id:
+                    new_mm = Length.from_value(new_val, dim.unit).mm
+                    dim.value = new_val
+                    dim.raw_text = f"{new_val:g} {dim.unit.value}"
+                    dim.provenance = "user_edited"
+                    dim.check_value = False
+                    dim.needs_review = False
+                    if dim.kind == "width" and (not dim.target_ids or "profile" in dim.target_ids):
+                        old_w = max(view.profile.width_mm, 1e-6)
+                        view.profile.width_mm = new_mm
+                        sx = new_mm / old_w
+                        view.profile.vertices_mm = [(x * sx, y) for x, y in view.profile.vertices_mm]
+                    elif dim.kind in ("height", "depth") and (not dim.target_ids or "profile" in dim.target_ids):
+                        old_h = max(view.profile.height_mm, 1e-6)
+                        view.profile.height_mm = new_mm
+                        sy = new_mm / old_h
+                        view.profile.vertices_mm = [(x, y * sy) for x, y in view.profile.vertices_mm]
+                    elif dim.kind == "diameter":
+                        for feat in view.features:
+                            if feat.id in dim.target_ids:
+                                feat.diameter_mm = new_mm
+                    updated = True
+                    break
+        if updated:
+            if len(self.source_blueprint.views) > 1:
+                self.source_blueprint = reconcile_multiview_dimensions(self.source_blueprint)
+            self.source_blueprint.conflicts = verify_blueprint_geometry(self.source_blueprint)
+            self._regenerate_bundle(keep_variant=True)
+        else:
+            self._refresh_dim_table()
+
+    # ------------------------------------------------------------------
+    # Save / Load / Export / Send to 3D CAD
+    # ------------------------------------------------------------------
+
+    def save_blueprint_to(self, path: str | Path) -> Path:
+        bp = self.active_blueprint or self.source_blueprint
+        if bp is None:
+            raise ValueError("No blueprint loaded to save.")
+        return bp.save(path)
+
+    def _save_blueprint_dialog(self) -> None:
+        if self.active_blueprint is None:
+            return
+        dest, _ = QFileDialog.getSaveFileName(self, "Save Blueprint JSON", f"{self.active_blueprint.name}.blueprint.json", "Blueprint JSON (*.blueprint.json *.json)")
+        if dest:
+            self.save_blueprint_to(dest)
+            self.lbl_status.setText(f"Saved blueprint to {Path(dest).name}")
+
+    def _load_blueprint_dialog(self) -> None:
+        src, _ = QFileDialog.getOpenFileName(self, "Load Blueprint JSON", "", "Blueprint JSON (*.blueprint.json *.json)")
+        if src:
+            self.load_blueprint(DrawingBlueprint.load(src))
+            self.lbl_status.setText(f"Loaded blueprint from {Path(src).name}")
+
+    def export_svg_to(self, path: str | Path, *, theme: str = "light") -> Path:
+        bp = self.active_blueprint or self.source_blueprint
+        if bp is None:
+            raise ValueError("No blueprint loaded to export.")
+        return export_blueprint_svg(bp, path, theme=theme)
+
+    def _export_svg_dialog(self) -> None:
+        if self.active_blueprint is None:
+            return
+        dest, _ = QFileDialog.getSaveFileName(self, "Export 2D Blueprint SVG", f"{self.active_blueprint.name}.svg", "SVG Drawing (*.svg)")
+        if dest:
+            self.export_svg_to(dest)
+            self.lbl_status.setText(f"Exported SVG to {Path(dest).name}")
+
+    def _primary_cad_view(self, bp: DrawingBlueprint) -> BlueprintView:
+        for role in ("single_2_5d", "top", "front"):
+            found = next((v for v in bp.views if v.role == role), None)
+            if found is not None:
+                return found
+        return bp.views[0]
+
+    def build_3d_part(self, *, open_in_sketch_mode: bool = False) -> bool:
+        bp = self.active_blueprint or self.source_blueprint
+        if bp is None or not bp.views or self.is_busy():
+            return False
+        self.open_in_sketch_mode = open_in_sketch_mode
+        bp_copy = copy.deepcopy(bp)
+        view = self._primary_cad_view(bp_copy)
+        depth_mm = float(bp_copy.part_thickness_mm) if (bp_copy.part_thickness_mm and bp_copy.part_thickness_mm > 0) else 10.0
+
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.show()
+        self.lbl_status.setText("Building 3D CAD part...")
+
+        def _build() -> PartDocument:
+            res = blueprint_view_to_ingest_result(view, part_thickness_mm=depth_mm)
+            res.config = VectorizationConfig(
+                extrude_depth_mm=depth_mm,
+                default_unit=bp_copy.default_unit,
+            )
+            doc = ingest_to_part_document(
+                res,
+                part_name=bp_copy.name or "Drawing Studio Part",
+                extrude_depth=Length.from_mm(depth_mm),
+                mode="drive",
+            )
+            doc.rebuild()
+            return doc
+
+        worker = _StudioWorker(_build, self)
+        worker.finished_ok.connect(self._on_build_ok)
+        worker.failed.connect(self._on_build_failed)
+        self._worker = worker
+        self._update_action_states()
+        worker.start()
+        return True
+
+    def _on_build_ok(self, doc: object) -> None:
+        if self._worker is not None:
+            self._worker.wait(2000)
+        self._worker = None
+        self.progress_bar.hide()
+        self.generated_document = doc  # type: ignore[assignment]
+        self.lbl_status.setText("3D CAD part built successfully.")
+        self._update_action_states()
+        self.generation_finished.emit(True)
+        self.accept()
+
+    def _on_build_failed(self, message: str) -> None:
+        if self._worker is not None:
+            self._worker.wait(2000)
+        self._worker = None
+        self.progress_bar.hide()
+        self.lbl_status.setText(f"3D build failed: {message}")
+        self._update_action_states()
+        self.generation_finished.emit(False)
+
+    # ------------------------------------------------------------------
+    # State & Worker Lifecycle
+    # ------------------------------------------------------------------
+
+    def is_busy(self) -> bool:
+        return self._worker is not None and self._worker.isRunning()
+
+    def _update_action_states(self) -> None:
+        busy = self.is_busy()
+        has_bp = self.active_blueprint is not None and bool(self.active_blueprint.views)
+        has_photos = bool(self._photo_entries)
+        self.btn_add_photos.setEnabled(not busy)
+        self.btn_clear_photos.setEnabled(not busy and has_photos)
+        self.btn_analyze.setEnabled(not busy and has_photos)
+        self.btn_save_bp.setEnabled(not busy and has_bp)
+        self.btn_load_bp.setEnabled(not busy)
+        self.btn_export_svg.setEnabled(not busy and has_bp)
+        self.btn_build_3d.setEnabled(not busy and has_bp)
+        self.btn_build_edit.setEnabled(not busy and has_bp)
+
+    def wait_for_idle(self, timeout_ms: int = 10000) -> bool:
+        deadline = time.monotonic() + (timeout_ms / 1000.0)
+        while self.is_busy() and time.monotonic() < deadline:
+            QCoreApplication.processEvents()
+            time.sleep(0.01)
+        QCoreApplication.processEvents()
+        return not self.is_busy()
+
+    def _shutdown_worker(self) -> None:
+        if self._worker is not None and self._worker.isRunning():
+            self._worker.wait(5000)
+        self._worker = None
+
+    def reject(self) -> None:
+        self._shutdown_worker()
+        super().reject()
+
+    def closeEvent(self, event) -> None:
+        self._shutdown_worker()
+        super().closeEvent(event)
