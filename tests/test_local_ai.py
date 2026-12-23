@@ -361,6 +361,23 @@ def test_detect_hardware_profile_mocked_nvidia_and_windows_amd():
     assert live.total_ram_mb >= 0
 
 
+def test_linux_amd_card_is_found_next_to_the_integrated_one(tmp_path: Path):
+    for card, vram_mb in (("card0", 512), ("card1", 24560)):
+        device = tmp_path / card / "device"
+        device.mkdir(parents=True)
+        (device / "mem_info_vram_total").write_text(f"{vram_mb * 1024 * 1024}\n", encoding="utf-8")
+    found = detect_hardware_profile(
+        run_cmd=lambda _cmd: None, platform_override="linux", ram_mb_override=61943, cores_override=16, drm_root=tmp_path
+    )
+    assert (found.gpu_vendor, found.gpu_vram_mb, found.has_dedicated_gpu) == ("amd", 24560, True)
+    assert recommend_model_tier(found)[1].id == "linux-vulkan-x64"
+
+    none = detect_hardware_profile(
+        run_cmd=lambda _cmd: None, platform_override="linux", ram_mb_override=16384, cores_override=8, drm_root=tmp_path / "x"
+    )
+    assert none.gpu_name is None and not none.has_dedicated_gpu
+
+
 # ---------------------------------------------------------------------------
 # 4. Resumable SHA-256 downloader & safe archive extraction
 # ---------------------------------------------------------------------------

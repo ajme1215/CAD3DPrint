@@ -47,6 +47,7 @@ from sketch_ingest.local_ai import (
     LocalAiSettingsManager,
     LocalVlmClient,
     detect_hardware_profile,
+    get_engine_entry,
     get_installed_paths,
     recommend_model_tier,
 )
@@ -1202,12 +1203,14 @@ class DrawingIngestHarness:
             raise LocalAiSetupRequiredError(f"Local AI runtime/model files not found for {tier_id}.")
 
         srv_bin, model_path, mmproj_path = installed
+        # The engine decides, not the detection: a card the app does not recognize still works if the user picks Vulkan
+        use_gpu = get_engine_entry(engine_id).backend == "vulkan"
         server_cfg = LlamaServerConfig(
             server_binary=srv_bin,
             model_path=model_path,
             mmproj_path=mmproj_path,
-            n_gpu_layers=-1 if hw.has_dedicated_gpu else 0,
-            threads=max(1, hw.cpu_logical_cores // 2) if not hw.has_dedicated_gpu else None,
+            n_gpu_layers=-1 if use_gpu else 0,
+            threads=max(1, hw.cpu_logical_cores // 2) if not use_gpu else None,
         )
         manager = LlamaServerManager(server_cfg)
         self._active_server = manager

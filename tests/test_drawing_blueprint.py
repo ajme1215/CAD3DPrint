@@ -35,7 +35,7 @@ from sketch_ingest import (
     verify_blueprint_geometry,
     verify_low_confidence_crops,
 )
-from sketch_ingest.local_ai import JsonFileSettingsStore, LocalAiSettingsManager
+from sketch_ingest.local_ai import HardwareProfile, JsonFileSettingsStore, LocalAiSettingsManager
 from sketch_ingest.preprocess import _normalize_illumination_and_binarize
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -537,3 +537,31 @@ def test_harness_settings_routing_and_non_ai_fallback(tmp_path: Path):
     bp_ai = DrawingIngestHarness(settings_manager=mgr, vlm_client=mock).ingest(p_plate)
     assert bp_ai.ingest_engine == "local_ai"
     assert bp_ai.part_thickness_mm == pytest.approx(12.0)
+
+
+@pytest.mark.parametrize("engine, layers", [("linux-vulkan-x64", -1), ("linux-cpu-x64", 0)])
+def test_chosen_engine_decides_if_the_graphics_card_is_used(engine, layers, tmp_path, monkeypatch):
+    """Even when the card was not detected, picking the Vulkan engine must put the model on it."""
+    import sketch_ingest.vlm_harness as harness
+
+    seen = []
+
+    class _Stop(Exception):
+        pass
+
+    def fake_manager(config):
+        seen.append(config)
+        raise _Stop
+
+    mgr = LocalAiSettingsManager(JsonFileSettingsStore(tmp_path / "prefs.json"))
+    mgr.enable_local_ai(warning_acknowledged=True)
+    mgr.set_selected_tier("qwen3-vl-4b-q4", engine)
+    monkeypatch.setattr(mgr, "resolve_effective_ingest_mode", lambda **_kw: ("local_ai", ""))
+    no_gpu = HardwareProfile("linux", 16, 61943, None, 0, None, False)
+    monkeypatch.setattr(harness, "detect_hardware_profile", lambda: no_gpu)
+    monkeypatch.setattr(harness, "get_installed_paths", lambda *_a, **_kw: (tmp_path, tmp_path, tmp_path))
+    monkeypatch.setattr(harness, "LlamaServerManager", fake_manager)
+    with pytest.raises(_Stop):
+        DrawingIngestHarness(settings_manager=mgr).ingest(IMG_5991)
+    assert seen[0].n_gpu_layers == layers
+    assert (seen[0].threads is None) == (layers == -1)
