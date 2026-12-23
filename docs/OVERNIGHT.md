@@ -1,3 +1,43 @@
+# Hand test (start here)
+
+One round through everything new, about 20 clicks per part. I did part A and B myself in the real window on a virtual screen, with
+the mouse and keys. Close a program window that is still open first: it runs the older version.
+
+```
+cd ~/Projects/CAD3DPrint/.claude/worktrees/overnight
+../../../.venv/bin/python -m ui_desktop.app
+```
+
+**A. A plate**
+1. **Sketch XY**, **Rectangle**. Click the origin, move the mouse up and to the right, type `60`, Tab, `40`, Enter. **Finish Sketch**.
+2. **Extrude**, type `10`, OK. Zoom in with the wheel.
+3. **Hole**: click the top face, then click near the left front corner. OK.
+4. Solid > **Linear Pattern**: "Hole 1" is ticked. Count `3`, Spacing `15`, OK. *You see 3 holes in a row, and before OK a yellow line for the direction.*
+5. Solid > **Measure**: click the rim of the first hole, then of the second. *"Between centres: 15.000 mm" and a yellow line between them.* OK.
+6. Solid > **Mirror**: click the right side face. *The plate is twice as long.* OK, then Ctrl+Z.
+7. **Fillet**: click the top face, Radius `2`, OK.
+8. Solid > **Shell**: click the top face, thickness `1.5`. *A tray with a rounded edge and a tube round every hole.* Type `30`: *a red message
+   says to type a thinner wall, and OK is off.* Type `1.5` again, OK.
+9. Double-click "Linear Pattern 1" in Feature History, Count `2`, OK. *One hole and its tube are gone; a warning says that the fillet misses one
+   edge, which is right.* Ctrl+Z.
+10. File > Save Project, close the program, start it again, File > Open Project. *Everything is still there.*
+
+**B. A disc** (File > New Empty Part)
+1. **Sketch XY**, **Circle**. Click the origin, type `40`, Enter. **Finish Sketch**. **Extrude** `5`, OK.
+2. **Hole**: click the top face, then click near the rim. OK.
+3. Solid > **Circular Pattern**: Count `6`, OK. *Six holes evenly round.*
+4. Solid > **Offset Plane**: click the top face, Offset `15`, OK. *An outline floats above the disc.*
+5. Sketch > **New Sketch on Offset Plane**. **Circle** at the middle, `10`, Enter. **Finish Sketch**. **Extrude** `5`, OK.
+6. Double-click "Plane 1", Offset `5`, OK. *The small cylinder moves down with it.* Ctrl+Z.
+
+**C. Your sketches** (Drawing Studio (AI) > Add Photo(s) > Analyze Drawing; number = end of the photo name)
+1. **64**: the two kinds of leg board and the front view. The leg's length and the front view's overall width say "Review".
+2. **63**: the small frame, every size "Review". Type the real width and height.
+3. **68**: only a note that it is drawn in 3D.
+4. **65, 66, 67**: the same as before.
+
+---
+
 # Overnight run, 2026-12-22
 
 Each goal is on its own branch, built on the one before. Nothing is pushed and `main` is untouched.
@@ -7,17 +47,11 @@ Each goal is on its own branch, built on the one before. Nothing is pushed and `
 | 1. Merge of holes and edges | `holes-and-edges` | committed |
 | 2. Fix the 3 failing text-reading tests | `text-reading-fixes` | done, all tests pass |
 | 3. Stage 2 CAD tools | `cad-stage-2` | done, all tests pass |
+| Next day: tools tried in the window, Shell with fillets | `tools-hand-test-fixes` | done, all tests pass |
 | 4. Small frame, leg and front view sketches | `sketch-reading-frame-leg-front` | leg and front view read; small frame has no sizes to read; the 3D sheet is only listed |
 
 ## How to test
-Start the program from the overnight folder. It has the newest branch open:
-
-```
-cd ~/Projects/CAD3DPrint/.claude/worktrees/overnight
-../../../.venv/bin/python -m ui_desktop.app
-```
-
-To try an older branch, run `git switch <branch>` in that folder first (your project folder is not touched by that).
+See "Hand test" at the top. The overnight folder has the newest branch open. To try an older branch, run `git switch <branch>` in that folder first (your project folder is not touched by that).
 
 ## Goal 1: the merge
 - **The merge was not committed when I started** (git was still in the middle of it). While I was running the tests, your
@@ -63,8 +97,8 @@ Choices:
 
 Click test:
 1. File > Load Sample: Mounting Bracket.
-2. Solid > Measure..., then click the inside of a hole: the panel shows its diameter.
-3. Click the inside of a second hole: "Between centres" and "Closest distance", and a line between them in the view.
+2. Zoom in. Solid > Measure..., then click the rim of a hole: the panel shows its diameter.
+3. Click the rim of a second hole: "Between centres" and "Closest distance", and a line between them in the view.
 4. OK. Feature History has "[Measure] Measure 1" with the two values under it.
 5. Double-click it, press Clear, click one straight edge, OK: it now shows the edge's length.
 6. Ctrl+Z: the two hole values are back. Save, open the file again: the measurement is still there.
@@ -73,7 +107,8 @@ Click test:
 Choices:
 - It copies the whole part, or only the features you tick (extrudes, revolves, holes, and mirrors of those). Fillets and
   chamfers cannot be copied on their own: use Whole body for those.
-- The mirror plane is XY, XZ, YZ or a flat face you click. The copy follows that face when the part changes.
+- The mirror plane is XY, XZ, YZ or a flat face you click. The copy follows that face when the part changes. If the list says only
+  "Clicked face", the face was made by several features (like the bracket's sides) and the plane stays where it was.
 - A feature selected in Feature History when you start is ticked for you; otherwise Whole body is.
 - It warns when a copied hole misses the part, or when the part falls into separate pieces.
 
@@ -81,7 +116,8 @@ Click test:
 1. File > Load Sample: Mounting Bracket.
 2. Solid > Mirror..., then click a flat side face of the bracket: the preview shows it doubled, with the mirror plane as a
    rectangle. OK.
-3. Double-click "[Mirror] Mirror 1" in Feature History. Under Copy, tick only a hole and choose the YZ plane. OK.
+3. Double-click "[Mirror] Mirror 1" in Feature History. Under Copy, tick only "Counterbore Cut" and choose the YZ plane: a warning
+   says that the copy misses the body. OK.
 4. Ctrl+Z: the doubled bracket is back. Ctrl+Z again: the plain bracket.
 
 ### Linear Pattern
@@ -121,10 +157,10 @@ Choices:
 - Holes keep a wall round them, like in other CAD programs.
 - The result is checked: every wall is as thick as asked, and no lump is left inside. If the CAD kernel cannot do it, you get an
   error and the part stays as it was.
-- When the wall is exactly as thick as a rounded corner, the kernel needs 0.002 mm more. You will not see that in a print.
+- Next to a rounded edge the opening keeps a whole wall, so it is a bit smaller than the inside, with a small lip all round.
 
-Known limit: on parts with many fillets or crossing details (the sample bracket, or a box with all edges rounded) it often says it
-cannot be done. Shell first and add the fillets afterwards.
+Known limit: free-form parts (the sample pulley) and the back of the sample bracket often still fail. The message then says what
+to do. On the sample bracket the first preview can take about 6 seconds; after that it is remembered.
 
 Click test:
 1. Sketch a rectangle on XY, Extrude 20 mm.
@@ -150,8 +186,7 @@ Click test:
 5. Right-click the plane > Hide Plane: the outline is gone.
 
 ### Checked for all tools
-- The real window with its 3D view was run on a virtual screen (Xvfb) with a made-up part for Circular Pattern, Shell and Offset
-  Plane: preview, picked face, axis line and plane outline are drawn. The other three were only tested without the 3D view.
+- All six were run in the real window with its 3D view on a virtual screen (Xvfb).
 - Not checked: Windows, and your own hands on the mouse.
 
 ## Goal 4: small frame, leg and front view
@@ -199,3 +234,19 @@ Click test:
 3. Choose photo ...63: a frame with openings, all sizes "Review". Type the real width and height.
 4. Choose photo ...68: a note says that it is drawn in 3D.
 5. Choose ...65, ...66 and ...67: the same as before.
+
+## Next day: the tools in the real window, and Shell with fillets
+Branch `tools-hand-test-fixes`. **Tests: 8594 tests, all pass.** Measure, Mirror and Linear Pattern were run with real mouse clicks.
+
+What was wrong in the 3D view, and is fixed:
+- **Faces could hardly be clicked.** An edge within 13 pixels won over the face under the mouse: 477 of 507 points on the bracket gave an
+  edge. Now it is 6 pixels.
+- **Edges and faces behind the part were picked.** Now only what you can see is picked (in Wireframe also what is behind). This is also
+  better for Hole, Fillet, Chamfer and Sketch on Face.
+- **The line of a measurement and of a pattern's direction was hidden inside the part.** They are now drawn over it, in yellow.
+- Copies that land on holes that are already there said "they miss the body". They now say that there is no material there.
+
+Shell with fillets (`cad_core/modeling/shell_ops.py`): the CAD kernel cannot end a wall at an open face that runs smoothly into a
+rounded edge. In that case the hollow is now made as a body of its own and cut away. All results still go through the same checks.
+I tried 11 parts with 4 open faces and 6 wall thicknesses each. Boxes with rounded edges and holes: 214 of 216 work (before: 63),
+and in the other 2 there is no room for an opening. The bracket: 19 of 24 (before: 1 of 24).
