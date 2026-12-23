@@ -6,7 +6,7 @@ Each goal is on its own branch, built on the one before. Nothing is pushed and `
 |---|---|---|
 | 1. Merge of holes and edges | `holes-and-edges` | committed |
 | 2. Fix the 3 failing text-reading tests | `text-reading-fixes` | done, all tests pass |
-| 3. Stage 2 CAD tools | `cad-stage-2` | in progress: Measure done |
+| 3. Stage 2 CAD tools | `cad-stage-2` | in progress: Measure, Mirror done |
 | 4. Small frame, leg and front view sketches | | not started |
 
 ## How to test
@@ -68,3 +68,18 @@ Click test:
 4. OK. Feature History has "[Measure] Measure 1" with the two values under it.
 5. Double-click it, press Clear, click one straight edge, OK: it now shows the edge's length.
 6. Ctrl+Z: the two hole values are back. Save, open the file again: the measurement is still there.
+
+### Mirror
+Choices:
+- It copies the whole part, or only the features you tick (extrudes, revolves, holes, and mirrors of those). Fillets and
+  chamfers cannot be copied on their own: use Whole body for those.
+- The mirror plane is XY, XZ, YZ or a flat face you click. The copy follows that face when the part changes.
+- A feature selected in Feature History when you start is ticked for you; otherwise Whole body is.
+- It warns when a copied hole misses the part, or when the part falls into separate pieces.
+
+Click test:
+1. File > Load Sample: Mounting Bracket.
+2. Solid > Mirror..., then click a flat side face of the bracket: the preview shows it doubled, with the mirror plane as a
+   rectangle. OK.
+3. Double-click "[Mirror] Mirror 1" in Feature History. Under Copy, tick only a hole and choose the YZ plane. OK.
+4. Ctrl+Z: the doubled bracket is back. Ctrl+Z again: the plain bracket.

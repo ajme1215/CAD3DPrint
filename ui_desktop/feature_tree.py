@@ -25,7 +25,7 @@ from cad_core.modeling.tool_edit import TOOL_KINDS
 EDITABLE_KINDS = ("extrude", "revolve", "hole", "fillet", "chamfer", *TOOL_KINDS)
 
 #: Tree prefix of the stage 2 tools
-TOOL_PREFIXES = {"measure": "[Measure]"}
+TOOL_PREFIXES = {"measure": "[Measure]", "mirror": "[Mirror]"}
 
 
 class FeatureTreeWidget(QWidget):

@@ -7,7 +7,9 @@ of ``pick_shape()`` (the body as it is just before the feature); what a click me
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Sequence
+
+import numpy as np
 
 from cad_core.modeling.document import PartDocument
 from cad_core.modeling.edge_refs import EdgeRef, describe_edge_ref, face_edge_indices
@@ -21,10 +23,24 @@ from cad_core.modeling.feature_edit import (
     kind_of,
     next_feature_id,
 )
-from cad_core.modeling.features import MeasureFeature
+from cad_core.modeling.features import (
+    ExtrudeFeature,
+    Feature,
+    HoleFeature,
+    MeasureFeature,
+    MirrorFeature,
+    RevolveFeature,
+)
 from cad_core.modeling.measure import Measurement
+from cad_core.modeling.operations import analyze_shape
+from cad_core.modeling.planes import SketchPlane
+from cad_core.modeling.references import FaceRef
 
-TOOL_KINDS = ("measure",)
+TOOL_KINDS = ("measure", "mirror")
+#: Tools that copy features or the whole body
+COPY_KINDS = ("mirror",)
+#: The origin planes offered by the tools that need a plane
+ORIGIN_PLANES = (("XY plane", SketchPlane.XY()), ("XZ plane", SketchPlane.XZ()), ("YZ plane", SketchPlane.YZ()))
 
 #: What to do next while a tool still misses its input
 MSG_TOOL_INPUT = {
@@ -32,10 +48,35 @@ MSG_TOOL_INPUT = {
 }
 
 
+def can_be_copied(feat: Feature | None) -> bool:
+    """Mirrors and patterns can repeat this feature: it adds / cuts a shape of its own."""
+    if isinstance(feat, (ExtrudeFeature, RevolveFeature, HoleFeature)):
+        return True
+    return kind_of(feat) in COPY_KINDS and bool(getattr(feat, "sources", None))
+
+
+def plane_outline(plane: SketchPlane, shape: Any) -> np.ndarray:
+    """A closed rectangle on ``plane`` a bit larger than ``shape`` seen along its normal (40 mm square without a
+    shape), to draw the plane in the view."""
+    if shape is None:
+        lo, hi = np.array([-20.0, -20.0]), np.array([20.0, 20.0])
+    else:
+        m = analyze_shape(shape)
+        a, b = m.bbox_min_mm, m.bbox_max_mm
+        uv = plane.to_local([[x, y, z] for x in (a[0], b[0]) for y in (a[1], b[1]) for z in (a[2], b[2])])
+        lo, hi = uv.min(axis=0), uv.max(axis=0)
+        margin = 0.1 * max(10.0, float(max(hi - lo)))
+        lo, hi = lo - margin, hi + margin
+    return plane.to_world([(lo[0], lo[1]), (hi[0], lo[1]), (hi[0], hi[1]), (lo[0], hi[1]), (lo[0], lo[1])])
+
+
 class ToolSession(SolidFeatureSession):
     """Create (no ``feature_id``) or edit (``feature_id``) a stage 2 tool feature on a copy of ``doc``."""
 
-    def __init__(self, doc: PartDocument, kind: str, *, feature_id: str | None = None) -> None:
+    def __init__(
+        self, doc: PartDocument, kind: str, *, feature_id: str | None = None, source_ids: Sequence[str] = ()
+    ) -> None:
+        """``source_ids``: what a new mirror / pattern copies (features that cannot be copied are left out)."""
         if kind not in TOOL_KINDS:
             raise ValueError(f"Unknown tool {kind!r} (expected one of {TOOL_KINDS})")
         self.kind = kind
@@ -66,10 +107,14 @@ class ToolSession(SolidFeatureSession):
         self.baseline = {}
         fid, name = next_feature_id(base_doc, kind)
         self.feature = self._new_feature(fid, name)
+        if kind in COPY_KINDS:
+            self.feature.sources = [f.id for f in base_doc.features if f.id in source_ids and can_be_copied(f)]
         if hasattr(self.feature, "body_name"):
             self.feature.body_name = self._active_body_name()
 
     def _new_feature(self, fid: str, name: str) -> Any:
+        if self.kind == "mirror":
+            return MirrorFeature(fid, name, FaceRef.fixed(SketchPlane.YZ()))
         return MeasureFeature(fid, name)
 
     # -- what the panel shows ---------------------------------------------------------------------------------------
@@ -93,10 +138,54 @@ class ToolSession(SolidFeatureSession):
         res = self.last_preview
         return res.build.measurements.get(self.feature.id) if res is not None and res.build is not None else None
 
+    # -- what a mirror / pattern copies -----------------------------------------------------------------------------
+
+    def source_choices(self) -> list[tuple[str, str, bool]]:
+        """(feature id, name, chosen) of every feature before this one that can be copied, and of the chosen ones
+        that cannot any more. No chosen feature means the whole body."""
+        doc = self.base_document()
+        chosen = self.feature.sources
+        out = [
+            (f.id, f.name, f.id in chosen)
+            for f in doc.features[: self.index]
+            if f.id in chosen or (can_be_copied(f) and not f.suppressed)
+        ]
+        known = {fid for fid, _, _ in out}
+        return out + [(fid, f"{fid} (missing)", True) for fid in chosen if fid not in known]
+
+    # -- the plane of a mirror ------------------------------------------------------------------------------------
+
+    def plane_choices(self) -> list[tuple[str, FaceRef]]:
+        """The planes to choose from; a face that was clicked comes last."""
+        out = [(name, FaceRef.fixed(plane)) for name, plane in ORIGIN_PLANES]
+        ref = self.feature.plane
+        if all(ref != r for _, r in out):
+            text = "Clicked face" if not ref.is_linked else "Face: " + describe_face_ref(
+                self.base_document(), ref
+            ).removesuffix(" (linked)")
+            out.append((text, ref))
+        return out
+
+    def _plane_from_face(self, index: int) -> FaceRef:
+        shape = self.pick_shape()
+        if shape is None:
+            raise IndexError("There is no model to pick on")
+        try:
+            plane = SketchPlane.from_shape_face(shape, index)
+        except ValueError:
+            raise FeatureError("that face is not flat: click a flat face") from None
+        ref = self.pick_face_refs().get(index)
+        return FaceRef.fixed(plane) if ref is None else FaceRef(ref.feature_id, ref.role, plane, ref.entity_id)
+
+    def used_plane(self) -> SketchPlane | None:
+        """The plane the last ``update`` used (mirror)."""
+        res = self.last_preview
+        return res.build.tool_planes.get(self.feature.id) if res is not None and res.build is not None else None
+
     # -- picks ------------------------------------------------------------------------------------------------------
 
     def _picks(self) -> list[Any]:
-        return self.feature.picks
+        return getattr(self.feature, "picks", [])
 
     def _pick_indices(self, pick: Any) -> tuple[str, list[int]]:
         """("edge" | "face", indices on the pick model) of a pick; no indices when it is not found."""
@@ -135,6 +224,9 @@ class ToolSession(SolidFeatureSession):
 
     def click_face(self, index: int) -> bool:
         """A click on face ``index`` of the pick model (see ``click_edge``)."""
+        if self.kind == "mirror":
+            self.feature.plane = self._plane_from_face(index)
+            return True
         return self._toggle_pick("face", index, self._face_pick(index), limit=2)
 
     def remove_pick(self, i: int) -> None:
@@ -171,6 +263,6 @@ class ToolSession(SolidFeatureSession):
 
     def set_fields(self, **fields: Any) -> None:
         for key, value in fields.items():
-            if key not in ("name", "suppressed"):
+            if key not in ("name", "suppressed", "sources", "plane") or not hasattr(self.feature, key):
                 raise AttributeError(f"{type(self.feature).__name__} has no editable field {key!r}")
-            setattr(self.feature, key, value)
+            setattr(self.feature, key, list(value) if key == "sources" else value)

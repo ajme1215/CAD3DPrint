@@ -107,3 +107,37 @@ def test_tool_cancel_escape_and_enter(win):
 def test_measure_needs_a_body(win):
     win.load_document(PartDocument())
     assert not win.start_tool("measure") and "no solid" in win._status_label.text() and win.sketch_state == "idle"
+
+
+def test_mirror_body_then_edit_to_one_hole(win, tmp_path):
+    vol = volume(win)
+    win.feature_tree.tree.setCurrentItem(None)
+    win.tool_actions["mirror"].trigger()
+    p = win.tool_panel
+    assert [i.text() for i in p._source_items()] == ["Whole body", "Extrude 1", "Hole 1"] and p.sources() == []
+    assert p.cmb_plane.currentText() == "YZ plane" and win.viewport.preview_active
+    click(win, "face", face_at(win.tool_session.pick_shape(), x=40))
+    assert p.cmb_plane.currentText().startswith("Face: Extrude 1") and p.btn_ok.isEnabled()
+    assert len(win.tool_guide_lines()) == 1
+    p.btn_ok.click()
+    assert volume(win) == pytest.approx(2 * vol) and win.feature_tree.item_for_feature("mir_1").text(0) == "[Mirror] Mirror 1"
+    check_undo_redo_reload(win, "mir_1", tmp_path)
+
+    open_from_history(win, "mir_1")
+    p._source_items()[2].setCheckState(Qt.CheckState.Checked)
+    assert p._source_items()[0].checkState() == Qt.CheckState.Unchecked  # not the whole body any more
+    p.cmb_plane.setCurrentIndex(0)
+    res = win.update_tool_preview()
+    assert res.ok and win.document.get_feature("mir_1").sources == []  # nothing is written before OK
+    assert win.commit_tool() == "mir_1"
+    feat = win.document.get_feature("mir_1")
+    assert feat.sources == ["hole_1"] and feat.plane.fallback_plane.name == "XY"
+    assert win.undo() and volume(win) == pytest.approx(2 * vol)
+
+
+def test_mirror_copies_the_feature_selected_in_the_history(win):
+    win.feature_tree.tree.setCurrentItem(win.feature_tree.item_for_feature("hole_1"))
+    win.start_tool("mirror")
+    assert win.tool_panel.sources() == ["hole_1"]
+    click(win, "face", round_face_at(win.tool_session.pick_shape(), 10, 10))
+    assert "not flat" in win._status_label.text()

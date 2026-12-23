@@ -7,8 +7,9 @@ import pytest
 
 from cad_core import Length, PartDocument, Sketch, SketchFeature, SketchPlane
 from cad_core.modeling.errors import FeatureError
-from cad_core.modeling.features import ExtrudeExtent, ExtrudeFeature, HoleFeature, MeasureFeature
+from cad_core.modeling.features import ExtrudeExtent, ExtrudeFeature, HoleFeature, MeasureFeature, OperationType
 from cad_core.modeling.operations import get_indexed_edges, get_indexed_faces, inspect_edge, inspect_face
+from cad_core.modeling.references import FaceRef
 from cad_core.modeling.tool_edit import ToolSession
 
 
@@ -170,3 +171,116 @@ def test_measure_refuses_a_seam():
     seams = set(range(len(get_indexed_edges(s.pick_shape())))) - set(s.pickable_edge_indices())
     with pytest.raises(FeatureError):
         s.click_edge(seams.pop())
+
+
+# -- Mirror ------------------------------------------------------------------------------------------------------------
+
+
+def _bbox(doc: PartDocument) -> tuple:
+    m = doc.last_build.metrics
+    return (*m.bbox_min_mm, *m.bbox_max_mm)
+
+
+PLATE = 40.0 * 20.0 * 10.0
+HOLE = math.pi * 4.0 * 10.0  # a 4 mm hole through the plate
+
+
+def _round_faces(doc: PartDocument) -> set[tuple[float, float]]:
+    shape = doc.last_build.shape
+    infos = [inspect_face(shape, i) for i in range(len(get_indexed_faces(shape)))]
+    return {tuple(round(c, 6) for c in i.centroid_mm[:2]) for i in infos if i.surface_type == "Cylinder"}
+
+
+def test_mirror_whole_body_about_an_origin_plane_and_about_a_face():
+    doc = plate()
+    s = ToolSession(doc, "mirror")  # YZ, whole body
+    assert s.update().ok and not s.last_preview.warnings
+    s.commit(doc)
+    m = doc.rebuild().metrics
+    assert m.is_valid and m.volume_mm3 == pytest.approx(2 * (PLATE - 2 * HOLE))
+    assert _bbox(doc) == pytest.approx((-40, 0, 0, 40, 20, 10), abs=1e-6)
+    assert _round_faces(doc) == {(10.0, 10.0), (30.0, 10.0), (-10.0, 10.0), (-30.0, 10.0)}
+
+    doc = plate()
+    s = ToolSession(doc, "mirror")
+    s.click_face(face_at(s.pick_shape(), x=40))
+    assert s.plane_choices()[-1][0].startswith("Face: Extrude 1 side face")
+    s.commit(doc)
+    assert doc.rebuild().success and _bbox(doc) == pytest.approx((0, 0, 0, 80, 20, 10), abs=1e-6)
+
+
+def test_mirror_follows_the_face_it_was_made_about():
+    doc = plate()
+    s = ToolSession(doc, "mirror")
+    s.click_face(face_at(s.pick_shape(), z=10))
+    s.commit(doc)
+    assert doc.rebuild().success and _bbox(doc)[5] == pytest.approx(20.0, abs=1e-6)
+    doc.get_feature("ext_1").distance = Length.from_mm(13.0)
+    doc.rebuild()
+    assert _bbox(doc)[5] == pytest.approx(26.0, abs=1e-6)
+
+
+def test_mirror_a_hole_only():
+    doc = plate(holes=((10.0, 10.0),))
+    s = ToolSession(doc, "mirror", source_ids=["hole_1"])
+    assert s.source_choices() == [("ext_1", "Extrude 1", False), ("hole_1", "Hole 1", True)]
+    s.set_fields(plane=FaceRef.fixed(SketchPlane.YZ(20.0)))
+    assert s.update().ok and s.last_preview.feature_status.message == "Mirrored Hole 1"
+    s.commit(doc)
+    m = doc.rebuild().metrics
+    assert m.is_valid and m.volume_mm3 == pytest.approx(PLATE - 2 * HOLE)
+    assert _round_faces(doc) == {(10.0, 10.0), (30.0, 10.0)}
+    # the copy changes with the hole
+    doc.get_feature("hole_1").diameter = Length.from_mm(6.0)
+    assert doc.rebuild().metrics.volume_mm3 == pytest.approx(PLATE - 2 * math.pi * 9 * 10)
+
+
+def test_mirror_warns_when_the_copy_misses_or_falls_apart():
+    doc = plate(holes=((10.0, 10.0),))
+    s = ToolSession(doc, "mirror", source_ids=["hole_1"])  # about YZ: the copy is at X = -10, outside
+    assert s.update().warnings == ["the copies cut nothing (they miss the body)"]
+    s = ToolSession(doc, "mirror")
+    s.set_fields(plane=FaceRef.fixed(SketchPlane.YZ(-5.0)))
+    assert s.update().warnings == ["the part is 2 separate pieces now"]
+
+
+def test_mirror_says_why_a_source_cannot_be_copied():
+    doc = plate()
+    s = ToolSession(doc, "mirror", source_ids=["hole_1"])
+    fid, _ = s.commit(doc)
+    doc.set_suppressed("hole_1", True)
+    doc.rebuild()
+    assert status(doc, fid).message == "Nothing to copy: Hole 1 is suppressed"
+    doc.remove_feature("hole_1")
+    doc.rebuild()
+    assert status(doc, fid).message == "Nothing to copy: hole_1 was deleted"
+    assert ToolSession(doc, "mirror", feature_id=fid).source_choices()[-1] == ("hole_1", "hole_1 (missing)", True)
+
+
+def test_mirror_of_a_through_all_cut_goes_through_the_longer_side_too():
+    """The cut goes 40 mm along +X. Its copy goes along -X, where the body is 80 mm long."""
+    doc = plate(holes=())
+    sk = Sketch(id="sk_c", name="Cut")
+    sk.add_circle(sk.add_point(10.0, 5.0), 2.0)
+    doc.add_feature(SketchFeature("sk_c", "Cut", SketchPlane.YZ(), sk))
+    doc.add_feature(ExtrudeFeature("ext_c", "Cut", "sk_c", Length.from_mm(1.0), operation=OperationType.CUT,
+                                   extent=ExtrudeExtent.THROUGH_ALL))
+    block = Sketch(id="sk_b", name="Block")
+    block.add_rectangle(-80.0, 0.0, 80.0, 20.0)
+    doc.add_feature(SketchFeature("sk_b", "Block", SketchPlane.XY(), block))
+    doc.add_feature(ExtrudeFeature("ext_b", "Block", "sk_b", Length.from_mm(10.0), operation=OperationType.ADD))
+    assert doc.rebuild().success
+    assert doc.last_build.metrics.volume_mm3 == pytest.approx(3 * PLATE - HOLE * 4)
+    ToolSession(doc, "mirror", source_ids=["ext_c"]).commit(doc)
+    assert doc.rebuild().metrics.volume_mm3 == pytest.approx(3 * PLATE - HOLE * 12)
+
+
+def test_mirror_survives_save_and_reload(tmp_path):
+    doc = plate()
+    s = ToolSession(doc, "mirror", source_ids=["ext_1", "hole_1"])
+    s.click_face(face_at(s.pick_shape(), x=0))
+    s.commit(doc)
+    vol = doc.rebuild().metrics.volume_mm3
+    assert vol == pytest.approx(2 * (PLATE - 2 * HOLE))
+    again = PartDocument.load_json(doc.save_json(tmp_path / "m.cadproj.json"))
+    assert again.to_dict() == doc.to_dict() and again.rebuild().metrics.volume_mm3 == pytest.approx(vol)

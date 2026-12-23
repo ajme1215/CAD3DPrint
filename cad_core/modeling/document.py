@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import time
@@ -22,6 +23,7 @@ from cad_core.modeling.features import (
     FilletFeature,
     HoleFeature,
     MeasureFeature,
+    MirrorFeature,
     OperationType,
     RevolveFeature,
     SketchFeature,
@@ -37,6 +39,15 @@ from cad_core.modeling.operations import (
     boolean_fuse,
     get_indexed_faces,
     select_edges,
+)
+from cad_core.modeling.copy_ops import (
+    CopyResult,
+    ToolStep,
+    copy_body,
+    copy_steps,
+    mirror_move,
+    reach_box,
+    reach_mm,
 )
 from cad_core.modeling.edge_refs import EdgeRef, describe_edge_ref, resolve_edge_refs
 from cad_core.modeling.errors import FeatureError
@@ -68,6 +79,7 @@ _FEATURE_KINDS: dict[type, str] = {
     BooleanFeature: "boolean",
     HoleFeature: "hole",
     MeasureFeature: "measurement",
+    MirrorFeature: "mirror",
 }
 
 
@@ -121,6 +133,8 @@ class BuildResult:
     face_matchers: dict[str, list[FaceMatcher]] = field(default_factory=dict, repr=False, compare=False)
     # Stage 2: measure feature id -> its result (only the ones that could be measured)
     measurements: dict[str, Measurement] = field(default_factory=dict, repr=False, compare=False)
+    # Stage 2: feature id -> the plane it uses (mirror)
+    tool_planes: dict[str, SketchPlane] = field(default_factory=dict, repr=False, compare=False)
     _face_refs: dict[int, FaceRef] | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self, face_refs: dict[int, FaceRef] | None) -> None:
@@ -214,6 +228,9 @@ class PartDocument:
         # extrude / revolve id -> descriptors of its faces (only features that built), in history order
         descriptors: dict[str, list[FaceMatcher]] = {}
         measurements: dict[str, Measurement] = {}
+        tool_planes: dict[str, SketchPlane] = {}
+        # what each feature that built added / cut, for mirrors and patterns of it
+        steps: dict[str, list[ToolStep]] = {}
 
         for idx, feat in enumerate(self.features):
             ft0 = time.perf_counter()
@@ -288,6 +305,7 @@ class PartDocument:
                             cut=feat.operation == OperationType.CUT,
                         ),
                     )
+                    steps[feat.id] = [self._extrude_step(feat, sk_feat.plane, faces, tool_shape, bodies[feat.body_name])]
                     if feat.extent == ExtrudeExtent.THROUGH_ALL:
                         msg = f"Extruded through all ({feat.operation.value})"
                     elif feat.extent == ExtrudeExtent.UP_TO_FACE:
@@ -325,6 +343,7 @@ class PartDocument:
                             cut=feat.operation == OperationType.CUT,
                         ),
                     )
+                    steps[feat.id] = [ToolStep(feat.operation == OperationType.CUT, tool_shape)]
                     msg = f"Revolved {feat.angle.degrees:.2f} deg ({feat.operation.value})"
 
                 elif isinstance(feat, FilletFeature):
@@ -357,6 +376,7 @@ class PartDocument:
                     bodies[feat.body_name] = result
                     active_body_name = feat.body_name
                     warning = hole.warning
+                    steps[feat.id] = [self._hole_step(feat, sk_feat, hole.tool, target)]
                     msg = f"Cut {len(hole.centers_2d)} hole(s), diameter {feat.diameter.mm:.3f} mm"
 
                 elif isinstance(feat, BooleanFeature):
@@ -390,6 +410,19 @@ class PartDocument:
                     result = measure([self._find_pick(p, target, face_refs, descriptors) for p in feat.picks])
                     measurements[feat.id] = result
                     msg = result.format(self.units)
+
+                elif isinstance(feat, MirrorFeature):
+                    target = self._tool_body(feat, bodies)
+                    plane, warning = self._follow_face_ref(
+                        feat.plane, idx, index_of, built_ok, descriptors, feat.plane.fallback_plane,
+                        "the place it was picked at",
+                    )
+                    tool_planes[feat.id] = plane
+                    copied = self._copy(feat, target, [mirror_move(plane)], steps)
+                    bodies[feat.body_name] = copied.shape
+                    active_body_name = feat.body_name
+                    warning = "; ".join(w for w in (warning, copied.warning) if w)
+                    msg = f"Mirrored {self._sources_text(feat.sources)}"
 
                 else:
                     raise TypeError(f"Unsupported feature type: {type(feat)}")
@@ -465,6 +498,7 @@ class PartDocument:
             face_ref_source=source,
             face_matchers=dict(descriptors),
             measurements=measurements,
+            tool_planes=tool_planes,
         )
         self.last_build = result
         return result
@@ -566,6 +600,62 @@ class PartDocument:
         if target is None:
             raise FeatureError("There is no body to work on: extrude or revolve a solid first")
         return target
+
+    @staticmethod
+    def _extrude_step(
+        feat: ExtrudeFeature, plane: SketchPlane, faces: list[TopoDS_Face], tool: TopoDS_Shape, target: TopoDS_Shape
+    ) -> ToolStep:
+        cut = feat.operation == OperationType.CUT
+        if not cut or feat.extent != ExtrudeExtent.THROUGH_ALL or abs(feat.draft.degrees) > 1e-9:
+            return ToolStep(cut, tool)
+        direction = feat.direction
+        return ToolStep(
+            cut, tool,
+            lambda: extrude_profile(
+                faces, plane, distance_mm=0.0, direction=direction, extent=ExtrudeExtent.THROUGH_ALL,
+                target=reach_box(target),
+            ),
+        )
+
+    @staticmethod
+    def _hole_step(feat: HoleFeature, sketch: SketchFeature, tool: TopoDS_Shape, target: TopoDS_Shape) -> ToolStep:
+        if feat.extent != ExtrudeExtent.THROUGH_ALL:
+            return ToolStep(True, tool)
+        long = dataclasses.replace(
+            feat, extent=ExtrudeExtent.BLIND, depth=Length.from_mm(reach_mm(target)), drill_point=False
+        )
+        return ToolStep(True, tool, lambda: build_hole(sketch, long, target).tool)
+
+    def _sources_text(self, sources: list[str]) -> str:
+        names = [f.name for f in self.features if f.id in sources]
+        return ", ".join(names) if sources else "the whole body"
+
+    def _copy(
+        self, feat: Any, target: TopoDS_Shape, moves: list[Any], steps: dict[str, list[ToolStep]]
+    ) -> CopyResult:
+        """The copies of a mirror / pattern: of its source features, or of the whole body when it has none."""
+        if not feat.sources:
+            return copy_body(target, moves)
+        todo: list[ToolStep] = []
+        for fid in [f.id for f in self.features if f.id in feat.sources] + [
+            s for s in feat.sources if self.get_feature(s) is None
+        ]:
+            if fid not in steps:
+                source = self.get_feature(fid)
+                name = source.name if source is not None else fid
+                if source is None:
+                    reason = "was deleted"
+                elif source.suppressed:
+                    reason = "is suppressed"
+                elif self.features.index(source) >= self.features.index(feat):
+                    reason = "comes later in the history"
+                else:
+                    reason = "failed or cannot be copied (fillets and chamfers: choose Whole body)"
+                raise FeatureError(f"Nothing to copy: {name} {reason}")
+            todo.extend(steps[fid])
+        result = copy_steps(target, todo, moves)
+        steps[feat.id] = result.steps
+        return result
 
     @staticmethod
     def _find_pick(

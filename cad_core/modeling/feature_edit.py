@@ -66,6 +66,7 @@ from cad_core.modeling.features import (
     HoleFeature,
     HoleType,
     MeasureFeature,
+    MirrorFeature,
     OperationType,
     RevolveFeature,
     SketchFeature,
@@ -121,6 +122,7 @@ _KIND_NAMING: dict[str, tuple[str, str, type]] = {
     "chamfer": ("cha", "Chamfer", ChamferFeature),
     # stage 2 tools (edited by ``tool_edit.ToolSession``)
     "measure": ("mea", "Measure", MeasureFeature),
+    "mirror": ("mir", "Mirror", MirrorFeature),
 }
 
 #: Face roles in words (see cad_core/modeling/references.py)

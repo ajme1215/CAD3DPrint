@@ -13,7 +13,7 @@ from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QDockWidget, QMenu
 
 from cad_core.modeling.feature_edit import PreviewResult, kind_of
-from cad_core.modeling.tool_edit import TOOL_KINDS, ToolSession
+from cad_core.modeling.tool_edit import COPY_KINDS, TOOL_KINDS, ToolSession, plane_outline
 from cad_core.tessellation import tessellate_shape
 from ui_desktop.crash_guard import log_handled_exception
 from ui_desktop.tool_panel import ToolPanel
@@ -22,11 +22,12 @@ from ui_desktop.viewport import SelectionInfo
 #: kind -> (menu text, tooltip)
 TOOL_MENU: dict[str, tuple[str, str]] = {
     "measure": ("Measure...", "Click one or two edges / faces: length, diameter, area, distance, angle"),
+    "mirror": ("Mirror...", "Choose what to copy and the mirror plane, or click a flat face to mirror about it"),
 }
 #: What a tool picks on the model: "auto" (edges and faces), "face" or "edge"
-PICK_MODES = {"measure": "auto"}
+PICK_MODES = {"measure": "auto", "mirror": "face"}
 #: Tools that need a body to start
-NEED_BODY = ("measure",)
+NEED_BODY = ("measure", "mirror")
 
 
 class ToolModeMixin:
@@ -74,7 +75,9 @@ class ToolModeMixin:
             self._status_label.setText(f"{word}: there is no solid yet. Extrude or revolve a sketch first.")
             return False
         try:
-            session = ToolSession(self.document, kind)
+            selected = self.feature_tree.selected_feature_id()  # a mirror copies the feature selected in the history
+            sources = [selected] if kind in COPY_KINDS and selected else []
+            session = ToolSession(self.document, kind, source_ids=sources)
         except (KeyError, ValueError) as exc:
             self._status_label.setText(f"{word}: {exc}")
             return False
@@ -150,12 +153,17 @@ class ToolModeMixin:
         return f"{session.feature.name}: {TOOL_MENU[session.kind][1]}. Enter = OK, Esc = Cancel."
 
     def tool_guide_lines(self) -> list[np.ndarray]:
-        """Lines the open tool draws in the view (world mm polylines): the measured distance."""
+        """Lines the open tool draws in the view (world mm polylines): the measured distance, the
+        mirror plane."""
         session = self.tool_session
         if session is None:
             return []
         result = session.measurement()
-        return [np.asarray(result.line)] if result is not None and result.line is not None else []
+        lines = [np.asarray(result.line)] if result is not None and result.line is not None else []
+        plane = session.used_plane()
+        if plane is not None:
+            lines.append(plane_outline(plane, session.last_preview.shape))
+        return lines
 
     def update_tool_preview(self) -> PreviewResult | None:
         """Rebuild the candidate from the panel's values and show it."""
@@ -209,6 +217,7 @@ class ToolModeMixin:
         except (ValueError, IndexError) as exc:
             self._status_label.setText(f"{session.feature.name}: {exc}")
             return
+        self.tool_panel.refresh_picks(session)
         self.update_tool_preview()
 
     def remove_tool_pick(self, row: int) -> None:

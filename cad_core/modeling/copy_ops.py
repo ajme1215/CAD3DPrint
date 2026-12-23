@@ -1,0 +1,146 @@
+"""Copies of features or of the whole body (stage 2: Mirror and the patterns).
+
+While the history is rebuilt, every extrude / revolve / hole records what it added or cut (``ToolStep``). A copy moves
+those shapes and adds / cuts them again, so a copied hole is a real hole at its new place. With no source features the
+whole body is copied and joined.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Callable, Sequence
+
+from OCP.Bnd import Bnd_Box
+from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
+from OCP.BRepBndLib import BRepBndLib
+from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
+from OCP.BRepGProp import BRepGProp
+from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+from OCP.GProp import GProp_GProps
+from OCP.TopAbs import TopAbs_SOLID
+from OCP.TopExp import TopExp_Explorer
+from OCP.TopoDS import TopoDS_Shape
+from OCP.TopTools import TopTools_ListOfShape
+from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt, gp_Trsf
+
+from cad_core.modeling.errors import FeatureError
+from cad_core.modeling.operations import _run_boolean
+from cad_core.modeling.planes import SketchPlane
+
+
+@dataclass(frozen=True, slots=True)
+class ToolStep:
+    """What one feature did to the body: ``shape`` was added, or cut when ``cut``.
+
+    ``long_shape``: for a Through All cut, the same tool long enough to go through the body from any side (the
+    recorded one ends where the body ended, which is too short once it is turned)."""
+
+    cut: bool
+    shape: TopoDS_Shape
+    long_shape: Callable[[], TopoDS_Shape] | None = None
+
+    def tool(self) -> TopoDS_Shape:
+        return self.long_shape() if self.long_shape is not None else self.shape
+
+
+def _bounds(shape: TopoDS_Shape) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    box = Bnd_Box()
+    BRepBndLib.Add_s(shape, box)
+    x0, y0, z0, x1, y1, z1 = box.Get()
+    return (x0, y0, z0), (x1, y1, z1)
+
+
+def reach_mm(target: TopoDS_Shape) -> float:
+    """A length that passes through ``target`` from any plane near it."""
+    lo, hi = _bounds(target)
+    return 4.0 * sum(max(abs(a), abs(b)) for a, b in zip(lo, hi)) + 10.0
+
+
+def reach_box(target: TopoDS_Shape) -> TopoDS_Shape:
+    """A box around ``target`` whose far sides are ``reach_mm`` away (the "body" for a long Through All tool)."""
+    r = reach_mm(target)
+    return BRepPrimAPI_MakeBox(gp_Pnt(-r, -r, -r), gp_Pnt(r, r, r)).Shape()
+
+
+def mirror_move(plane: SketchPlane) -> gp_Trsf:
+    trsf = gp_Trsf()
+    trsf.SetMirror(gp_Ax2(gp_Pnt(*plane.origin_mm), gp_Dir(*plane.normal), gp_Dir(*plane.x_dir)))
+    return trsf
+
+
+def moved(shape: TopoDS_Shape, move: gp_Trsf) -> TopoDS_Shape:
+    return BRepBuilderAPI_Transform(shape, move, True).Shape()
+
+
+def solid_count(shape: TopoDS_Shape) -> int:
+    n, exp = 0, TopExp_Explorer(shape, TopAbs_SOLID)
+    while exp.More():
+        n += 1
+        exp.Next()
+    return n
+
+
+def _volume(shape: TopoDS_Shape) -> float:
+    props = GProp_GProps()
+    BRepGProp.VolumeProperties_s(shape, props)
+    return abs(float(props.Mass()))
+
+
+def _shape_list(shapes: Sequence[TopoDS_Shape]) -> TopTools_ListOfShape:
+    out = TopTools_ListOfShape()
+    for s in shapes:
+        out.Append(s)
+    return out
+
+
+def _combine(target: TopoDS_Shape, tools: Sequence[TopoDS_Shape], cut: bool) -> TopoDS_Shape:
+    """Add / cut all ``tools`` in one step (they may overlap each other)."""
+    algo = BRepAlgoAPI_Cut() if cut else BRepAlgoAPI_Fuse()
+    algo.SetArguments(_shape_list([target]))
+    algo.SetTools(_shape_list(tools))
+    return _run_boolean(algo, "Cut" if cut else "Fuse")
+
+
+@dataclass(frozen=True, slots=True)
+class CopyResult:
+    shape: TopoDS_Shape
+    warning: str
+    #: The sources and their copies, so that a pattern can be copied again
+    steps: list[ToolStep]
+
+
+def copy_steps(target: TopoDS_Shape, steps: Sequence[ToolStep], moves: Sequence[gp_Trsf]) -> CopyResult:
+    """Repeat ``steps`` on ``target`` at every one of ``moves`` (the original stays where it is)."""
+    tools = [ToolStep(s.cut, s.tool()) for s in steps]
+    copies = [ToolStep(s.cut, moved(s.shape, m)) for m in moves for s in tools]
+    kinds = {s.cut for s in copies}
+    if len(kinds) == 1:
+        result = _combine(target, [s.shape for s in copies], kinds.pop())
+    else:  # adding and cutting: one copy after the other, in the order of the history
+        result = target
+        for s in copies:
+            result = _combine(result, [s.shape], s.cut)
+    if solid_count(result) == 0:
+        raise FeatureError("The copies remove the whole body - nothing would be left")
+    warnings: list[str] = []
+    if all(s.cut for s in copies):
+        lo, hi = _bounds(target)
+        body = Bnd_Box(gp_Pnt(*lo), gp_Pnt(*hi))
+        outside = sum(1 for s in copies if body.IsOut(Bnd_Box(*(gp_Pnt(*p) for p in _bounds(s.shape)))))
+        if _volume(target) - _volume(result) <= 1e-6:
+            warnings.append("the copies cut nothing (they miss the body)")
+        elif outside:
+            warnings.append(f"{outside} of {len(copies)} copies miss the body")
+    warnings.extend(_pieces_warning(target, result))
+    return CopyResult(result, "; ".join(warnings), [*tools, *copies])
+
+
+def copy_body(target: TopoDS_Shape, moves: Sequence[gp_Trsf]) -> CopyResult:
+    """Copies of the whole body at every one of ``moves``, joined to it."""
+    result = _combine(target, [moved(target, m) for m in moves], False)
+    return CopyResult(result, "; ".join(_pieces_warning(target, result)), [])
+
+
+def _pieces_warning(before: TopoDS_Shape, after: TopoDS_Shape) -> list[str]:
+    n = solid_count(after)
+    return [f"the part is {n} separate pieces now"] if n > max(1, solid_count(before)) else []

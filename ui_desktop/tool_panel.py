@@ -9,13 +9,15 @@ from __future__ import annotations
 
 from typing import Any
 
-from PySide6.QtCore import QTimer, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
+    QComboBox,
     QDoubleSpinBox,
     QFormLayout,
     QHBoxLayout,
     QLabel,
     QListWidget,
+    QListWidgetItem,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -94,6 +96,17 @@ class ToolPanel(QWidget):
     # -- rows -------------------------------------------------------------------------------------------------------
 
     def _build_rows(self) -> None:
+        self.source_list = QListWidget(self)
+        self.source_list.setMaximumHeight(130)
+        self.source_list.setToolTip("Tick the features to copy, or Whole body")
+        self.source_list.itemChanged.connect(self._on_source_ticked)
+        self._add_row("sources", "Copy:", self.source_list)
+
+        self.cmb_plane = QComboBox(self)
+        self.cmb_plane.setToolTip("An origin plane, or click a flat face of the model")
+        self.cmb_plane.currentIndexChanged.connect(lambda *_: self._touch("plane"))
+        self._add_row("plane", "Mirror plane:", self.cmb_plane)
+
         self.result_label = QLabel("", self)
         self.result_label.setWordWrap(True)
         self.result_label.setStyleSheet("font-size:14px; font-weight:600;")
@@ -148,9 +161,67 @@ class ToolPanel(QWidget):
         finally:
             self._loading = False
 
+    def _load_mirror(self, session: ToolSession) -> None:
+        self._show_rows("sources", "plane")
+        self._load_sources(session)
+        self.show_plane(session)
+
     def _load_measure(self, session: ToolSession) -> None:
         self._show_rows("picks", "result")
         self.show_measurement(None)
+
+    def _load_sources(self, session: ToolSession) -> None:
+        self.source_list.clear()
+        choices = session.source_choices()
+        for fid, name, on in [("", "Whole body", not any(c[2] for c in choices)), *choices]:
+            item = QListWidgetItem(name, self.source_list)
+            item.setData(Qt.ItemDataRole.UserRole, fid)
+            item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(Qt.CheckState.Checked if on else Qt.CheckState.Unchecked)
+
+    def _source_items(self) -> list[QListWidgetItem]:
+        return [self.source_list.item(i) for i in range(self.source_list.count())]
+
+    def sources(self) -> list[str]:
+        """Ids of the ticked features ([] = the whole body)."""
+        return [
+            it.data(Qt.ItemDataRole.UserRole)
+            for it in self._source_items()[1:]
+            if it.checkState() == Qt.CheckState.Checked
+        ]
+
+    def _on_source_ticked(self, item: QListWidgetItem) -> None:
+        """Whole body and single features exclude each other; one of them is always ticked."""
+        if self._loading:
+            return
+        self._loading = True
+        try:
+            body, *features = self._source_items()
+            if item is body and body.checkState() == Qt.CheckState.Checked:
+                for it in features:
+                    it.setCheckState(Qt.CheckState.Unchecked)
+            body.setCheckState(Qt.CheckState.Unchecked if self.sources() else Qt.CheckState.Checked)
+        finally:
+            self._loading = False
+        self._touch("sources")
+
+    def show_plane(self, session: ToolSession) -> None:
+        """The plane list with the session's plane selected (after a click on a face)."""
+        was, self._loading = self._loading, True
+        try:
+            self._planes = session.plane_choices()
+            self.cmb_plane.clear()
+            self.cmb_plane.addItems([name for name, _ in self._planes])
+            self.cmb_plane.setCurrentIndex([ref for _, ref in self._planes].index(session.feature.plane))
+        finally:
+            self._loading = was
+
+    def refresh_picks(self, session: ToolSession) -> None:
+        """Show what the last click on the model chose."""
+        self.show_picks(session)
+        if self.kind == "mirror":
+            self._touched.discard("plane")  # the click is newer than the list
+            self.show_plane(session)
 
     def show_picks(self, session: ToolSession) -> None:
         """The pick list (after a click)."""
@@ -173,7 +244,12 @@ class ToolPanel(QWidget):
 
     def values(self) -> dict[str, Any]:
         """The fields the user changed since the panel was loaded (for ``ToolSession.set_fields``)."""
-        return {}
+        out: dict[str, Any] = {}
+        if "sources" in self._touched:
+            out["sources"] = self.sources()
+        if "plane" in self._touched:
+            out["plane"] = self._planes[self.cmb_plane.currentIndex()][1]
+        return out
 
     def set_hint(self, text: str) -> None:
         """A next step (something still has to be picked), not an error."""
