@@ -37,6 +37,7 @@ from sketch_ingest import (
     render_blueprint_sheet_svg,
     render_view_svg,
 )
+from sketch_ingest.blueprint import BlueprintSection
 from sketch_ingest.local_ai import (
     DownloadCancelledError,
     DownloadProgress,
@@ -561,3 +562,67 @@ def test_basic_reader_says_it_has_no_ai_and_hands_its_photo_to_the_studio(monkey
     win.act_drawing_studio.trigger()
     assert opened[1] is None
     win.close()
+
+
+def _two_boards() -> DrawingBlueprint:
+    def board(name: str, quantity: int) -> DrawingBlueprint:
+        inch = 25.4
+        sizes = [3.0, 20.0, 1.0]
+        starts = [0.0, 3.0, 23.0]
+        view = BlueprintView(
+            id="view_1",
+            role="single_2_5d",
+            profile=BlueprintProfile("rectangle", 24.0 * inch, 3.0 * inch, rect_vertices_mm(24.0 * inch, 3.0 * inch)),
+            dimensions=[
+                BlueprintDimension("w", "view_1", "width", 24.0, Unit.INCH, ["profile"]),
+                *[BlueprintDimension(f"s{i}", "view_1", "section", v, Unit.INCH, [f"section {i}"]) for i, v in enumerate(sizes)],
+            ],
+            sections=[BlueprintSection(a * inch, (a + v) * inch, i != 1) for i, (a, v) in enumerate(zip(starts, sizes))],
+        )
+        return DrawingBlueprint(name=name, default_unit=Unit.INCH, views=[view], quantity=quantity)
+
+    first = board("Desk part 1", 4)
+    first.other_parts = [board("Desk part 2", 2)]
+    return first
+
+
+def test_separate_parts_of_a_sheet_are_switched_edited_and_saved(manager, tmp_path):
+    dlg = _studio(manager, initial_blueprint=_two_boards())
+    assert not dlg.cmb_part.isHidden() and not dlg.spin_notch_depth.isHidden()
+    assert [dlg.cmb_part.itemText(i) for i in range(2)] == ["Part 1 (make 4)", "Part 2 (make 2)"]
+
+    dlg.cmb_part.setCurrentIndex(1)
+    dlg.spin_thickness.lineEdit().setText("1 1/2")
+    dlg.spin_thickness.interpretText()
+    dlg.spin_notch_depth.lineEdit().setText('3/4"')
+    dlg.spin_notch_depth.interpretText()
+    _edit_dimension(dlg, "s0", "3 1/2")
+    view = dlg.active_blueprint.views[0]
+    assert dlg.active_blueprint.part_thickness_mm == pytest.approx(38.1)
+    assert view.notch_depth_mm == pytest.approx(19.05)
+    assert [round(s.size_mm / 25.4, 3) for s in view.sections] == [3.5, 19.5, 1.0]
+    assert dlg.spin_thickness.text() == '1 1/2"'
+
+    dlg.cmb_part.setCurrentIndex(0)  # untouched part, and back again
+    assert dlg.active_blueprint.part_thickness_mm is None
+    assert "marked, not cut" in dlg.spin_notch_depth.text()
+    dlg.cmb_part.setCurrentIndex(1)
+    assert dlg.active_blueprint.part_thickness_mm == pytest.approx(38.1)
+
+    path = dlg.save_blueprint_to(tmp_path / "desk.blueprint.json")
+    dlg.load_blueprint(DrawingBlueprint.load(path))
+    assert dlg.cmb_part.count() == 2 and dlg.cmb_part.currentIndex() == 1
+    assert dlg.active_blueprint.quantity == 2
+
+    assert dlg.build_3d_part()
+    assert dlg.wait_for_idle(60000)
+    QCoreApplication.processEvents()
+    names = [f.name for f in dlg.generated_document.features]
+    assert names[-1] == "Notch 2"
+    assert [p.name for p in dlg.sheet_blueprint().other_parts] == ["Desk part 1"]
+
+
+def test_one_part_shows_no_part_list_and_no_notch_box(manager):
+    dlg = _studio(manager, initial_blueprint=_plate())
+    assert dlg.cmb_part.isHidden() and dlg.spin_notch_depth.isHidden()
+    dlg.reject()

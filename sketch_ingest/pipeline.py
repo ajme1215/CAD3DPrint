@@ -9,7 +9,7 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 
 from cad_core.modeling.document import PartDocument
-from cad_core.modeling.features import ExtrudeFeature, OperationType, SketchFeature
+from cad_core.modeling.features import ExtrudeDirection, ExtrudeFeature, OperationType, SketchFeature
 from cad_core.modeling.planes import SketchPlane
 from cad_core.sketch.constraints import (
     DiameterConstraint,
@@ -26,6 +26,7 @@ from cad_core.sketch.editor import entity_polyline
 from cad_core.sketch.entities import SketchCircle, SketchLine, SketchPoint
 from cad_core.sketch.solver import Sketch, SolveStatus
 from cad_core.units import Length
+from sketch_ingest.blueprint import BlueprintView
 from sketch_ingest.contracts import (
     DimensionBinding,
     DimensionCallout,
@@ -768,3 +769,30 @@ def ingest_to_part_document(
         )
     )
     return doc
+
+
+def add_notches(doc: PartDocument, view: BlueprintView, thickness_mm: float) -> None:
+    """Cut the notches of a long part into its front face, each as its own editable sketch and cut.
+
+    Without a notch depth nothing is cut: the depth is never guessed.
+    """
+    if view.notch_depth_mm is None or not view.notches:
+        return
+    if view.notch_depth_mm >= thickness_mm:
+        raise ValueError("The notch depth must be less than the part thickness. Type both under Dimensions & Thickness.")
+    for i, notch in enumerate(view.notches, start=1):
+        sketch = Sketch(id=f"sk_notch_{i}", name=f"Notch {i} Sketch")
+        sketch.add_rectangle(
+            notch.start_mm, 0.0, notch.size_mm, view.profile.height_mm, width_name=f"notch_{i}_width", height_name=f"notch_{i}_height"
+        )
+        doc.add_feature(SketchFeature(id=sketch.id, name=sketch.name, plane=SketchPlane.XY(offset_z=thickness_mm), sketch=sketch))
+        doc.add_feature(
+            ExtrudeFeature(
+                id=f"cut_notch_{i}",
+                name=f"Notch {i}",
+                sketch_id=sketch.id,
+                distance=Length.from_mm(view.notch_depth_mm),
+                operation=OperationType.CUT,
+                direction=ExtrudeDirection.REVERSE,
+            )
+        )

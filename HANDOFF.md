@@ -7,9 +7,9 @@ state, the code map, known issues and the roadmap.
 
 ## 0. Cold-start checklist
 1. Read `GEMINI.md` (hard rules) and this file.
-2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`8288 passed`** expected (~7.7k of them are the generated click matrix).
+2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`8299 passed`** expected (~7.7k of them are the generated click matrix).
    The generated sets (`test_sketch_click_matrix`, `test_sketch_random_actions`) carry the `slow` marker:
-   `-m "not slow"` gives a quick check while iterating (601 tests, 7687 deselected), but the full `pytest -v` is what must pass before a commit.
+   `-m "not slow"` gives a quick check while iterating (612 tests, 7687 deselected), but the full `pytest -v` is what must pass before a commit.
    On Linux two `test_label_reading` photo tests (`5988`, `5991`) fail, as they did before this work; everything else passes (2026-12-22).
 3. **Current state:** the **Base Drawing Studio** (local AI drawing ingest, phases A to D) is finished and tested on
    the branch `claude/project-thread-rojqvr` and waits for the owner's **hand test on Windows** (real download, real GPU
@@ -45,7 +45,16 @@ state, the code map, known issues and the roadmap.
   too, after two more fixes. The recorded answers are kept in
   `tests/fixtures/qwen3vl_4b_answers.json`. **Not tested:** Windows, any GPU, the 8B model in the final reader, and photos other than these
   three. The in-app download works on the owner's Linux PC (8B files verified, 2026-12-22). In a trial of the same questions 8B was not better than 4B (it misread one label).
-- **Tests:** **8288 tests** with the Base Drawing Studio (2026-12-22, Linux: 8286 passed, the 2 known `test_label_reading` ones failed; not run on Windows yet). **`8182 passed`** after Phase 3B run 1 (`test_solid_ops`, `test_face_refs`, `test_rebuild_3b`,
+- **Long parts with notches (2026-12-22, from the owner's first own sketch: two pencil rails on plain paper, in inches):**
+  that sketch first gave junk, because the notebook-line removal erased the long pencil lines. Now `extract_sheet_ink`
+  (`preprocess.py`) only removes evenly spaced ruling, and `sketch_ingest/bar_reader.py` reads bars: the ink gives the
+  cross lines, one question gives the labels, and `solve_chain` makes the sizes add up to the overall length ("9 1/4" that
+  must be 19 1/4 is corrected and reported). Scribbled stretches are notches (`BlueprintView.sections`,
+  `notch_depth_mm`), "x4" is `quantity`, and separate parts on a sheet are in `DrawingBlueprint.other_parts` with a
+  "Part:" list in the studio. A notch is cut in 3D (`add_notches`) only once its depth is typed: it is never guessed.
+  The owner's sketches are not in the repo (no permission from the person who drew them); `tests/test_bar_reader.py`
+  draws its own sheet and uses label answers the real 4B model gave.
+- **Tests:** **8299 tests** after the long-part work (2026-12-22, Linux: all passed but the 2 known `test_label_reading` ones). **8288 tests** with the Base Drawing Studio (2026-12-22, Linux: 8286 passed, the 2 known `test_label_reading` ones failed; not run on Windows yet). **`8182 passed`** after Phase 3B run 1 (`test_solid_ops`, `test_face_refs`, `test_rebuild_3b`,
   `test_feature_edit`, `test_ui_solids`, `test_solids_integration`). **`8039 passed`** after the **hardening pass** (313 before it: + `test_sketch_click_matrix` ~7.7k generated cases, `test_sketch_random_actions`, `test_dimension_pick_pairs`, `test_crash_guard`, `test_review_fixes`). (286 after the fix round; the label-reading work added `test_label_reading` 27. 226 after 3A.5; the fix round added `test_handtest_fixes` 21, `test_sketch_commands`
   27, `test_ui_discoverability` 9, `test_import_drive_mode` 7, plus the ingest scoop-shim test). Usually ~15–21 s;
   during the fix round every full run took **4–5 min** (the slow process-launch state, §5 item 4).
@@ -138,7 +147,7 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
   (`SketchIngestPipeline`, `SketchToCadBinder`), `editing.py` (review-dialog editing helpers, `EditHistory`).
   - **Base Drawing Studio (GUI-free):** `local_ai/` (engine + model download, hardware check, `llama-server` on
     `127.0.0.1`, the on / off setting), `vlm_harness.py` (photo preparation and crop, view splitting, answers → blueprint,
-    non-AI fallback), `sketch_reader.py` (the two questions per view and the checks against the ink: `find_outlines`,
+    non-AI fallback), `bar_reader.py` (long parts with notches: `find_bars`, `solve_chain`), `sketch_reader.py` (the two questions per view and the checks against the ink: `find_outlines`,
     `find_loops`, `match_holes`, `parse_labels`, `choose_overall_size`), `blueprint.py` (`DrawingBlueprint`, view
     reconciliation, geometry checks, `recheck_blueprint_after_edit`), `design_variants.py` (V1 to V4), `studio_render.py` (SVG).
 - **`ui_desktop/`** — Qt 6 GUI:
@@ -164,7 +173,7 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
   `test_ui_discoverability` (offscreen C), `test_import_drive_mode` (D); 3B: `test_solid_ops` (S1),
   `test_face_refs` + `test_rebuild_3b` (S2), `test_feature_edit` + `test_ui_solids` (S3), `test_solids_integration`
   (cross-slice, pre-3B files, STL); studio: `test_local_ai`, `test_drawing_blueprint`, `test_design_variants`,
-  `test_sketch_reader`, `test_ui_drawing_studio`; `conftest.py` (QSettings isolation); photos and the pre-3B project files
+  `test_sketch_reader`, `test_bar_reader`, `test_ui_drawing_studio`; `conftest.py` (QSettings isolation); photos and the pre-3B project files
   (`pre3b_*.cadproj.json` + `pre3b_expected.json`, saved by `1883db6`) in `tests/fixtures/`.
 
 ## 4. What Is Working

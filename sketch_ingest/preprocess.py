@@ -285,6 +285,69 @@ def _normalize_illumination_and_binarize(bgr: np.ndarray) -> tuple[np.ndarray, n
     return clean_gray, cleaned, is_lined_paper
 
 
+def _paper_mask(bgr: np.ndarray) -> np.ndarray | None:
+    """White where the sheet of paper is, or ``None`` when no much darker table shows around it."""
+    h, w = bgr.shape[:2]
+    gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    k = max(9, int(round(0.012 * max(h, w))) | 1)
+    smooth = cv2.GaussianBlur(cv2.morphologyEx(gray, cv2.MORPH_CLOSE, np.ones((k, k), np.uint8)), (0, 0), 5)
+    _, bright = cv2.threshold(smooth, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    if not 0.2 * bright.size < np.count_nonzero(bright) < 0.97 * bright.size:
+        return None
+    if np.median(smooth[bright == 0]) > 0.5 * np.median(smooth[bright > 0]):
+        return None  # a shadow on the paper, not a table
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(bright)
+    page = (labels == 1 + int(stats[1:, cv2.CC_STAT_AREA].argmax())).astype(np.uint8) * 255
+    contours, _ = cv2.findContours(page, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    cv2.drawContours(page, contours, -1, 255, cv2.FILLED)
+    edge = max(9, int(round(0.025 * max(h, w))) | 1)  # the sheet's own edge and its shadow are not ink
+    return cv2.erode(page, np.ones((edge, edge), np.uint8))
+
+
+def extract_sheet_ink(bgr: np.ndarray) -> tuple[np.ndarray, np.ndarray, bool]:
+    """``(clean gray, ink, is lined paper)`` of a photographed sheet, for the drawing studio.
+
+    Notebook paper goes through the ruled-line removal. On plain paper that step would erase the long straight
+    lines of the drawing itself, so plain paper gets a local threshold instead, which also keeps faint pencil.
+    """
+    h, w = bgr.shape[:2]
+    page = _paper_mask(bgr)
+    ksize = max(25, int(round(0.04 * min(h, w))) | 1)
+    background = cv2.morphologyEx(bgr, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (ksize, ksize)))
+    norm = cv2.divide(bgr, np.maximum(background, 1), scale=255)
+    if page is not None:
+        norm[page == 0] = 255
+    gray = cv2.cvtColor(norm, cv2.COLOR_BGR2GRAY)
+    tint = cv2.subtract(cv2.max(cv2.max(norm[:, :, 0], norm[:, :, 1]), norm[:, :, 2]),
+                        cv2.min(cv2.min(norm[:, :, 0], norm[:, :, 1]), norm[:, :, 2]))
+    blue = cv2.subtract(norm[:, :, 0], norm[:, :, 2])
+    tinted = np.count_nonzero(((blue > 12) | (tint > 22)) & (gray > 135))
+    on_paper = h * w if page is None else max(1, np.count_nonzero(page))
+
+    smooth = cv2.GaussianBlur(gray, (3, 3), 0)
+    block = max(21, int(round(0.05 * min(h, w))) | 1)
+    ink = cv2.adaptiveThreshold(smooth, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C, cv2.THRESH_BINARY_INV, block, 14)
+
+    # Gray ruling: many evenly spaced lines across nearly the whole sheet. In a tightly cropped photo the drawing's
+    # own lines are that long as well, but not evenly spaced.
+    reach = np.flatnonzero(page.any(axis=0)) if page is not None else np.arange(w)
+    across = int(0.2 * max(len(reach), 1))
+    runs = cv2.morphologyEx(ink, cv2.MORPH_OPEN, np.ones((1, max(across, 3)), np.uint8))
+    rows = np.count_nonzero(runs, axis=1) > 0.6 * max(len(reach), 1)
+    gaps = np.diff(np.flatnonzero(np.diff(rows.astype(np.int8)) == 1))
+    even = np.abs(gaps - np.median(gaps)) <= 0.2 * np.median(gaps) if len(gaps) else gaps
+    if tinted > 0.015 * on_paper or np.count_nonzero(even) >= max(5, 0.6 * len(gaps)):
+        if page is not None:
+            bgr = bgr.copy()
+            bgr[page == 0] = np.median(bgr[page > 0], axis=0).astype(np.uint8)
+        return _normalize_illumination_and_binarize(bgr)
+
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
+    big_enough = np.maximum(stats[:, cv2.CC_STAT_WIDTH], stats[:, cv2.CC_STAT_HEIGHT]) >= max(6, 0.006 * max(h, w))
+    big_enough[0] = False
+    return gray, (big_enough[labels] * 255).astype(np.uint8), False
+
+
 def detect_ruled_orientation_deg(bgr_or_gray: np.ndarray) -> int:
     """Detect whether periodic ruled notebook lines run vertically (returns ``90``) or horizontally (``0``)."""
     arr = np.asarray(bgr_or_gray)

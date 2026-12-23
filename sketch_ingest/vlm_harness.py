@@ -29,10 +29,12 @@ import cv2
 import numpy as np
 
 from cad_core.units import Length, Unit
+from sketch_ingest.bar_reader import Bar, find_bars, read_bar
 from sketch_ingest.blueprint import (
     BlueprintDimension,
     BlueprintFeature,
     BlueprintProfile,
+    BlueprintSection,
     BlueprintView,
     DrawingBlueprint,
     rect_vertices_mm,
@@ -54,9 +56,9 @@ from sketch_ingest.local_ai import (
 from sketch_ingest.pipeline import SketchIngestPipeline
 from sketch_ingest.sketch_reader import find_loops, find_outlines, read_view
 from sketch_ingest.preprocess import (
-    _normalize_illumination_and_binarize,
     _separate_structural_and_text,
     detect_ruled_orientation_deg,
+    extract_sheet_ink,
     rotate_image_cw,
     segment_candidate_views,
 )
@@ -250,14 +252,14 @@ def prepare_harness_image(
     if auto_crop:
         # A small drawing on a big sheet: cut it out of the full-size photo, so handwriting keeps its detail
         h, w = bgr.shape[:2]
-        _, ink, _ = _normalize_illumination_and_binarize(bgr)
+        _, ink, _ = extract_sheet_ink(bgr)
         rx, ry, rw, rh = _drawing_region(segment_candidate_views(ink), ink)
         if rw * rh < 0.8 * w * h:
             k = full.shape[1] / float(w)
             cut = full[int(ry * k) : int((ry + rh) * k), int(rx * k) : int((rx + rw) * k)]
             bgr = _fit_side(cut, max_side_px)
 
-    clean_gray, binary_ink, is_lined = _normalize_illumination_and_binarize(bgr)
+    clean_gray, binary_ink, is_lined = extract_sheet_ink(bgr)
     structural_mask, text_regions = _separate_structural_and_text(
         binary_ink,
         clean_gray,
@@ -337,17 +339,20 @@ def prepare_harness_image(
 def _view_regions(prepared: PreparedHarnessImage) -> list[tuple[int, int, int, int]]:
     """One ``(x, y, w, h)`` region per drawn view, each with the labels around it, in reading order."""
     h, w = prepared.oriented_bgr.shape[:2]
-    outlines = find_outlines(prepared.binary_ink)
-    if len(outlines) < 2:
+    return _split_regions([out.box for out in find_outlines(prepared.binary_ink)], w, h)
+
+
+def _split_regions(boxes: Sequence[tuple[int, int, int, int]], w: int, h: int) -> list[tuple[int, int, int, int]]:
+    if len(boxes) < 2:
         return [(0, 0, w, h)]
     regions: list[tuple[int, int, int, int]] = []
-    for out in outlines:
-        x, y, bw, bh = out.box
+    for box in boxes:
+        x, y, bw, bh = box
         x0, y0, x1, y1 = 0.0, 0.0, float(w), float(h)
-        for other in outlines:
-            if other is out:
+        for other in boxes:
+            if other is box:
                 continue
-            ox, oy, ow, oh = other.box
+            ox, oy, ow, oh = other
             gap_x, gap_y = max(ox - (x + bw), x - (ox + ow)), max(oy - (y + bh), y - (oy + oh))
             # Split the space between two views in the middle, along the direction that separates them more
             if gap_x >= gap_y:
@@ -363,15 +368,68 @@ def _view_regions(prepared: PreparedHarnessImage) -> list[tuple[int, int, int, i
         x0, y0 = max(x0, x - reach), max(y0, y - reach)
         x1, y1 = min(x1, x + bw + reach), min(y1, y + bh + reach)
         regions.append((int(x0), int(y0), int(x1 - x0), int(y1 - y0)))
-    order = sorted(range(len(outlines)), key=lambda i: outlines[i].box[1] + 0.5 * outlines[i].box[3])
+    order = sorted(range(len(boxes)), key=lambda i: boxes[i][1] + 0.5 * boxes[i][3])
     rows: list[list[int]] = []
     for i in order:
-        cy = outlines[i].box[1] + 0.5 * outlines[i].box[3]
-        if rows and cy < outlines[rows[-1][0]].box[1] + outlines[rows[-1][0]].box[3]:
+        cy = boxes[i][1] + 0.5 * boxes[i][3]
+        if rows and cy < boxes[rows[-1][0]][1] + boxes[rows[-1][0]][3]:
             rows[-1].append(i)
         else:
             rows.append([i])
-    return [regions[i] for row in rows for i in sorted(row, key=lambda k: outlines[k].box[0])]
+    return [regions[i] for row in rows for i in sorted(row, key=lambda k: boxes[k][0])]
+
+
+def _sheet_bars(prepared: PreparedHarnessImage) -> list[Bar]:
+    """The long parts on the sheet, top to bottom; empty when the sheet shows anything else."""
+    ink = prepared.binary_ink
+    bars = find_bars(ink)
+    if not any(len(bar.ticks) > 2 for bar in bars):
+        return []
+    for bar in bars:
+        height = bar.height_px
+        for _x, _y, lw, lh in find_loops(ink, bar.box):
+            if 0.8 < lw / max(lh, 1) < 1.25 and lh > 0.25 * height:
+                return []  # a plate with round holes: the hole reader handles it
+    tallest = max(bar.height_px for bar in bars)
+    for out in find_outlines(ink):
+        ox, oy, ow, oh = out.box
+        inside = any(x <= ox + 0.5 * ow <= x + bw and y <= oy + 0.5 * oh <= y + bh for x, y, bw, bh in (b.box for b in bars))
+        if not inside and min(ow, oh) > 1.5 * tallest:
+            return []
+    return sorted(bars, key=lambda b: b.box[1])
+
+
+def _read_bars(
+    prepared: PreparedHarnessImage, client: LocalVlmClient, bars: Sequence[Bar], default_unit: Unit
+) -> dict[str, object]:
+    h, w = prepared.oriented_bgr.shape[:2]
+    views: list[dict[str, object]] = []
+    for bar in bars:
+        rx, ry, rw, rh = next(
+            r for r in _split_regions([b.box for b in bars], w, h) if r[1] <= bar.box[1] + 0.5 * bar.box[3] <= r[1] + r[3]
+            and r[0] <= bar.box[0] + 0.5 * bar.box[2] <= r[0] + r[2]
+        )
+        here = Bar(tuple((x - rx, y - ry) for x, y in bar.corners), bar.ticks)
+        view = read_bar(
+            prepared.oriented_bgr[ry : ry + rh, rx : rx + rw],
+            prepared.binary_ink[ry : ry + rh, rx : rx + rw],
+            here,
+            client,
+            default_unit=default_unit,
+        )
+        x0, y0, x1, y1 = view["bbox_norm"]  # type: ignore[misc]
+        view["bbox_norm"] = [
+            (rx + x0 * rw / 1000.0) * 1000.0 / w, (ry + y0 * rh / 1000.0) * 1000.0 / h,
+            (rx + x1 * rw / 1000.0) * 1000.0 / w, (ry + y1 * rh / 1000.0) * 1000.0 / h,
+        ]
+        views.append(view)
+    return {
+        "drawing_mode": "single_2_5d",
+        "separate_parts": True,
+        "part_thickness": {"value": None, "unit": "mm", "raw_text": "", "confidence": 0.0, "anchor_label": ""},
+        "views": views,
+        "warnings": [],
+    }
 
 
 def _sheet_roles(count: int) -> list[str]:
@@ -419,6 +477,9 @@ def extract_raw_with_vlm(
 ) -> dict[str, object]:
     """Run Stage 2: read every view of the sheet (see ``sketch_reader``) into one normalized payload."""
     h, w = prepared.oriented_bgr.shape[:2]
+    bars = _sheet_bars(prepared)
+    if bars:
+        return _read_bars(prepared, client, bars, default_unit)
     regions = _view_regions(prepared)
     roles = [view_role_hint] if (view_role_hint and len(regions) == 1) else _sheet_roles(len(regions))
     views: list[dict[str, object]] = []
@@ -656,7 +717,19 @@ def assemble_blueprint_from_vlm(
     default_unit: Unit = Unit.MM,
 ) -> DrawingBlueprint:
     """Assemble a verified ``DrawingBlueprint`` from one or more ``(vlm_json, prepared_image)`` pairs."""
+    if len(raw_payloads) == 1 and raw_payloads[0][0].get("separate_parts"):
+        payload, prepared = raw_payloads[0]
+        sheet_views = list(payload.get("views", []))  # type: ignore[call-overload]
+        if len(sheet_views) > 1:
+            parts = [
+                assemble_blueprint_from_vlm([({**payload, "views": [v]}, prepared)], name=f"{name} part {i}", default_unit=default_unit)
+                for i, v in enumerate(sheet_views, start=1)
+            ]
+            parts[0].other_parts = parts[1:]
+            return parts[0]
+
     views: list[BlueprintView] = []
+    quantity = 1
     drawn_aspect_ratios: dict[str, float] = {}
     warnings: list[str] = []
     part_thickness_mm: float | None = None
@@ -825,6 +898,50 @@ def assemble_blueprint_from_vlm(
                     )
                 features.append(feat)
 
+            sections = [
+                BlueprintSection(float(s["start_mm"]), float(s["end_mm"]), bool(s["notched"]))
+                for s in list(raw_view.get("sections", []))
+            ]
+            if sections:
+                quantity = max(quantity, int(raw_view.get("quantity", 1)))
+                warnings.extend(str(n) for n in raw_view.get("warnings", []) if str(n) not in warnings)
+                bar_unit = _meas_unit(w_meas, default_unit) if w_meas is not None else default_unit
+                if h_meas is None or h_meas.get("value") is None:
+                    d_counter += 1
+                    dimensions.append(
+                        BlueprintDimension(
+                            id=f"{view_id}_dim_{d_counter}",
+                            view_id=view_id,
+                            kind="height",
+                            value=round(Length.from_mm(h_mm).to(bar_unit), 4),
+                            unit=bar_unit,
+                            target_ids=["profile"],
+                            provenance="inferred",
+                            needs_review=True,
+                            note="Not written on the sketch: estimated from its proportions",
+                        )
+                    )
+                for i, (section, raw) in enumerate(zip(sections, raw_view["sections"]), start=1):
+                    d_counter += 1
+                    source = str(raw["provenance"])
+                    value = round(Length.from_mm(section.size_mm).to(bar_unit), 4)
+                    dimensions.append(
+                        BlueprintDimension(
+                            id=f"{view_id}_dim_{d_counter}",
+                            view_id=view_id,
+                            kind="section",
+                            value=value,
+                            unit=bar_unit,
+                            target_ids=[f"{'notch' if section.notched else 'plain'}, {i} from left"],
+                            raw_text=f"{value:g} {bar_unit.value}",
+                            provenance="written" if source == "written" else "inferred",
+                            confidence=0.95 if source != "inferred" else 0.5,
+                            needs_review=source == "inferred",
+                            check_value=not raw_view.get("sections_add_up", True),
+                            note={"computed": "Worked out from the other sizes", "inferred": "Estimated from the drawing"}.get(source, ""),
+                        )
+                    )
+
             views.append(
                 BlueprintView(
                     id=view_id,
@@ -837,9 +954,12 @@ def assemble_blueprint_from_vlm(
                     rotation_applied_deg=prepared.rotation_applied_deg,
                     implied_symmetry=[str(s) for s in list(raw_view.get("implied_symmetry", []))],
                     notes=[str(n) for n in list(raw_view.get("notes", []))],
+                    sections=sections,
                 )
             )
 
+    if any(v.sections for v in views) and all(d.unit == Unit.INCH for v in views for d in v.dimensions):
+        default_unit = Unit.INCH
     if len(views) > 1:
         drawing_mode = "multi_view"
 
@@ -852,6 +972,7 @@ def assemble_blueprint_from_vlm(
         thickness_provenance=thickness_provenance,
         views=views,
         warnings=warnings,
+        quantity=quantity,
     )
     if len(bp.views) > 1:
         bp = reconcile_multiview_dimensions(bp)

@@ -17,7 +17,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 from PySide6.QtCore import QCoreApplication, QPoint, QRectF, QSettings, QThread, Qt, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QBrush, QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QTransform, QValidator
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QFrame,
     QGraphicsPathItem,
+    QGraphicsRectItem,
     QGraphicsScene,
     QGraphicsSimpleTextItem,
     QGraphicsView,
@@ -72,7 +73,12 @@ from sketch_ingest import (
     recheck_blueprint_after_edit,
     set_view_overall_size,
 )
+from sketch_ingest.bar_reader import clean_label_text
+from sketch_ingest.blueprint import set_section_size
 from sketch_ingest.local_ai import LocalAiSettingsManager, QtSettingsAdapter
+from sketch_ingest.ocr_dimensions import parse_dimension_text
+from sketch_ingest.pipeline import add_notches
+from sketch_ingest.studio_render import _fmt_len as _fmt_len_short
 from ui_desktop.local_ai_settings_dialog import LocalAiSettingsDialog
 from ui_desktop.worker_utils import release_worker
 
@@ -82,7 +88,7 @@ _LOG = logging.getLogger("cad3dprint.drawing_studio")
 _DEFAULT_THICKNESS_MM = 10.0
 
 # Dimension kinds whose value can be typed in the table, with the view axis they size (None = hole diameter).
-_EDITABLE_DIM_KINDS = ("width", "height", "depth", "thickness", "diameter")
+_EDITABLE_DIM_KINDS = ("width", "height", "depth", "thickness", "diameter", "section")
 
 _ROLE_HINTS: tuple[tuple[str, str], ...] = (
     ("Auto", ""),
@@ -96,11 +102,48 @@ _ROLE_HINTS: tuple[tuple[str, str], ...] = (
 )
 
 
-def _fmt_len_short(value_mm: float, unit: Unit) -> str:
-    val = Length.from_mm(value_mm).to(unit)
-    if unit == Unit.INCH:
-        return f"{val:.3f}".rstrip("0").rstrip(".") + '"'
-    return f"{val:.2f}".rstrip("0").rstrip(".") + " mm"
+def _parse_length_mm(text: str, unit: Unit) -> float | None:
+    """A typed size in mm; plain numbers are in ``unit``, and ``54 3/4``, ``3/4"`` or ``19 mm`` work too."""
+    text = text.strip()
+    try:
+        return Length.from_value(float(text), unit).mm
+    except ValueError:
+        parsed = parse_dimension_text(clean_label_text(text), unit)
+    if parsed is None or text.startswith("-"):
+        return None
+    return Length.from_value(parsed.value, parsed.unit).mm
+
+
+class _LengthBox(QDoubleSpinBox):
+    """Size box that always holds mm but shows and reads the drawing's unit, fractions of an inch included."""
+
+    def __init__(self, missing_text: Callable[[Unit], str], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._unit = Unit.MM
+        self._missing_text = missing_text
+        self.setDecimals(4)
+        self.setRange(0.0, 2000.0)
+        # Only a finished number counts, not every digit while typing "20"
+        self.setKeyboardTracking(False)
+        self.set_unit(Unit.MM)
+
+    def set_unit(self, unit: Unit) -> None:
+        self._unit = unit
+        self.setSingleStep(25.4 / 16.0 if unit == Unit.INCH else 1.0)
+        self.setSpecialValueText(self._missing_text(unit))
+        self.setValue(self.value())  # show it in the new unit
+
+    def textFromValue(self, value: float) -> str:  # noqa: N802 (Qt name)
+        return _fmt_len_short(value, self._unit)
+
+    def valueFromText(self, text: str) -> float:  # noqa: N802
+        value = _parse_length_mm(text, self._unit)
+        return self.value() if value is None else value
+
+    def validate(self, text: str, pos: int) -> object:
+        value = _parse_length_mm(text, self._unit)
+        ok = value is not None and self.minimum() <= value <= self.maximum()
+        return (QValidator.State.Acceptable if ok else QValidator.State.Intermediate, text, pos)
 
 
 def _btn_text(text: str) -> str:
@@ -273,13 +316,18 @@ class _BlueprintCanvasView(QGraphicsView):
                     feat_sev[fid] = c.severity
 
         # View title
-        role_title = "TOP / 2.5D VIEW" if view.role == "single_2_5d" else view.role.replace("_", " ").upper()
+        role_title = ("LONG FACE" if view.sections else "TOP / 2.5D VIEW") if view.role == "single_2_5d" else view.role.replace("_", " ").upper()
         title_item = QGraphicsSimpleTextItem(role_title)
         title_font = QFont("Segoe UI", 9, QFont.Weight.DemiBold)
         title_item.setFont(title_font)
         title_item.setBrush(QBrush(title_color))
         title_item.setFlag(QGraphicsSimpleTextItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
-        title_item.setPos(ox, oy - max(6.0, 0.14 * h))
+        if view.sections:
+            # A long part is only a few pixels high on screen: keep the title a text line above it
+            title_item.setTransform(QTransform.fromTranslate(0.0, -title_item.boundingRect().height() - 6.0))
+            title_item.setPos(ox, oy)
+        else:
+            title_item.setPos(ox, oy - max(6.0, 0.14 * h))
         self._scene.addItem(title_item)
 
         # Light translucent plate backdrop rect (or circle)
@@ -381,9 +429,33 @@ class _BlueprintCanvasView(QGraphicsView):
                         lbl.setZValue(5)
                         self._scene.addItem(lbl)
 
+        # Sections of a long part: notches are hatched, every section has its size below
+        off = max(5.0, 0.14 * max(w, h))
+        for section in view.sections:
+            x0, x1 = ox + section.start_mm, ox + section.end_mm
+            if section.notched:
+                hatch = QGraphicsRectItem(x0, oy, x1 - x0, h)
+                hatch.setPen(prof_pen)
+                hatch.setBrush(QBrush(QColor("#7CC0F5"), Qt.BrushStyle.BDiagPattern))
+                hatch.setData(0, "notch")
+                hatch.setZValue(3)
+                self._scene.addItem(hatch)
+            if show_dimensions:
+                chain_y = oy + h + 0.4 * off
+                for x in (x0, x1):
+                    self._scene.addLine(x, oy + h + 1.2, x, chain_y + 0.05 * off, dim_pen)
+                self._scene.addLine(x0, chain_y, x1, chain_y, dim_pen)
+                s_lbl = QGraphicsSimpleTextItem(_fmt_len_short(section.size_mm, unit))
+                s_lbl.setFont(mono_font)
+                s_lbl.setBrush(QBrush(dim_color))
+                s_lbl.setFlag(QGraphicsSimpleTextItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
+                s_lbl.setTransform(QTransform.fromTranslate(-0.5 * s_lbl.boundingRect().width(), 2.0))
+                s_lbl.setPos(0.5 * (x0 + x1), chain_y)
+                s_lbl.setZValue(5)
+                self._scene.addItem(s_lbl)
+
         # Overall width & height witness lines
         if show_dimensions:
-            off = max(5.0, 0.14 * max(w, h))
             self._scene.addLine(ox, oy + h + 1.2, ox, oy + h + off + 1.8, dim_pen)
             self._scene.addLine(ox + w, oy + h + 1.2, ox + w, oy + h + off + 1.8, dim_pen)
             self._scene.addLine(ox, oy + h + off, ox + w, oy + h + off, dim_pen)
@@ -404,7 +476,8 @@ class _BlueprintCanvasView(QGraphicsView):
             h_lbl.setPos(ox + w + off + 1.8, oy + 0.45 * h)
             self._scene.addItem(h_lbl)
 
-            return QRectF(ox - 6.0, oy - off - 6.0, w + off + 24.0, h + 2.0 * off + 16.0)
+            text_room = 0.1 * w if view.sections else 0.0
+            return QRectF(ox - 6.0, oy - off - 6.0, w + off + 24.0 + text_room, h + 2.0 * off + 16.0)
         return QRectF(ox - 6.0, oy - 12.0, w + 12.0, h + 20.0)
 
     def render_blueprint(
@@ -535,6 +608,9 @@ class BaseDrawingStudioDialog(QDialog):
         self._photo_entries: list[dict[str, object]] = []
         self._photos_meaning = ""  # answer to _prompt_photos_meaning, kept until the photo list changes
         self._prepared_images: list[object] = []
+        self._parts: list[DrawingBlueprint] = []  # the separate parts of the sheet, edits included
+        self._part_variants: list[str] = []  # the version chosen for each part ("" = the recommended one)
+        self._part_index = 0
         self._worker: _StudioWorker | None = None
         self._suppress_ui = False
         self._analyzing = False
@@ -643,6 +719,12 @@ class BaseDrawingStudioDialog(QDialog):
         bp_vbox.setContentsMargins(4, 4, 4, 4)
 
         canvas_tools = QHBoxLayout()
+        self.lbl_part = QLabel("Part:", bp_tab)
+        self.cmb_part = QComboBox(bp_tab)
+        self.cmb_part.setToolTip("This sheet shows several separate parts. Each one is sent to 3D on its own.")
+        self.cmb_part.currentIndexChanged.connect(self._on_part_selected)
+        canvas_tools.addWidget(self.lbl_part)
+        canvas_tools.addWidget(self.cmb_part)
         canvas_tools.addWidget(QLabel("View:", bp_tab))
         self.cmb_active_view = QComboBox(bp_tab)
         self.cmb_active_view.currentIndexChanged.connect(self._redraw_canvas)
@@ -709,13 +791,9 @@ class BaseDrawingStudioDialog(QDialog):
         dim_vbox = QVBoxLayout(dim_tab)
         thick_form = QFormLayout()
         thick_row = QHBoxLayout()
-        self.spin_thickness = QDoubleSpinBox(dim_tab)
-        self.spin_thickness.setRange(0.0, 2000.0)
-        self.spin_thickness.setSpecialValueText(f"Not on the drawing: {_DEFAULT_THICKNESS_MM:g} mm will be used")
-        # Only a finished number counts, not every digit while typing "20"
-        self.spin_thickness.setKeyboardTracking(False)
-        self.spin_thickness.setDecimals(2)
-        self.spin_thickness.setSuffix(" mm")
+        self.spin_thickness = _LengthBox(
+            lambda unit: f"Not on the drawing: {_fmt_len_short(_DEFAULT_THICKNESS_MM, unit)} will be used", dim_tab
+        )
         self.spin_thickness.valueChanged.connect(self._on_thickness_edited)
         self.cmb_unit = QComboBox(dim_tab)
         self.cmb_unit.addItem("mm", Unit.MM.value)
@@ -725,6 +803,10 @@ class BaseDrawingStudioDialog(QDialog):
         thick_row.addWidget(QLabel("Units:", dim_tab))
         thick_row.addWidget(self.cmb_unit)
         thick_form.addRow("Part Thickness:", thick_row)
+        self.lbl_notch_depth = QLabel("Notch Depth:", dim_tab)
+        self.spin_notch_depth = _LengthBox(lambda _unit: "Not on the drawing: notches are marked, not cut", dim_tab)
+        self.spin_notch_depth.valueChanged.connect(self._on_notch_depth_edited)
+        thick_form.addRow(self.lbl_notch_depth, self.spin_notch_depth)
         dim_vbox.addLayout(thick_form)
 
         self.dim_table = QTableWidget(0, 7, dim_tab)
@@ -1029,8 +1111,49 @@ class BaseDrawingStudioDialog(QDialog):
     # ------------------------------------------------------------------
 
     def load_blueprint(self, blueprint: DrawingBlueprint) -> None:
-        self.source_blueprint = copy.deepcopy(blueprint)
+        first = copy.deepcopy(blueprint)
+        others, first.other_parts = first.other_parts, []
+        # A blueprint saved while part 2 was open lists part 2 first: put the parts back in their order
+        self._parts = sorted([first, *others], key=lambda p: p.name) if others else [first]
+        self._part_variants = [""] * len(self._parts)
+        self._part_index = next(i for i, p in enumerate(self._parts) if p is first)
+        self._suppress_ui = True
+        try:
+            self.cmb_part.clear()
+            for i, part in enumerate(self._parts, start=1):
+                self.cmb_part.addItem(f"Part {i} (make {part.quantity})")
+            self.cmb_part.setCurrentIndex(self._part_index)
+        finally:
+            self._suppress_ui = False
+        self.lbl_part.setVisible(len(self._parts) > 1)
+        self.cmb_part.setVisible(len(self._parts) > 1)
+        self.source_blueprint = first
         self._regenerate_bundle(keep_variant=False)
+
+    def _on_part_selected(self, index: int) -> None:
+        if self._suppress_ui or self.source_blueprint is None or not 0 <= index < len(self._parts):
+            return
+        self._keep_current_part()
+        self._part_index = index
+        self.source_blueprint = self._parts[index]
+        if self._part_variants[index]:
+            self.active_variant_id = self._part_variants[index]
+        self._regenerate_bundle(keep_variant=bool(self._part_variants[index]))
+
+    def _keep_current_part(self) -> None:
+        """Editing replaces ``source_blueprint``, so put it back in the list before it is needed from there."""
+        if self._parts and self.source_blueprint is not None:
+            self._parts[self._part_index] = self.source_blueprint
+            self._part_variants[self._part_index] = self.active_variant_id
+
+    def sheet_blueprint(self) -> DrawingBlueprint | None:
+        """The whole sheet with every edit so far: the open part, with the others attached."""
+        if self.source_blueprint is None:
+            return None
+        self._keep_current_part()
+        sheet = copy.deepcopy(self.source_blueprint)
+        sheet.other_parts = [copy.deepcopy(p) for i, p in enumerate(self._parts) if i != self._part_index]
+        return sheet
 
     def _regenerate_bundle(self, *, keep_variant: bool = True) -> None:
         if self.source_blueprint is None:
@@ -1205,7 +1328,14 @@ class BaseDrawingStudioDialog(QDialog):
         self._suppress_ui = True
         try:
             val = self.active_blueprint.part_thickness_mm if self.active_blueprint is not None else None
+            unit = self.active_blueprint.default_unit if self.active_blueprint is not None else Unit.MM
+            self.spin_thickness.set_unit(unit)
             self.spin_thickness.setValue(float(val) if val is not None else 0.0)
+            notched = [v for v in self.active_blueprint.views if v.notches] if self.active_blueprint is not None else []
+            self.spin_notch_depth.set_unit(unit)
+            self.spin_notch_depth.setValue(float(notched[0].notch_depth_mm or 0.0) if notched else 0.0)
+            self.lbl_notch_depth.setVisible(bool(notched))
+            self.spin_notch_depth.setVisible(bool(notched))
         finally:
             self._suppress_ui = False
 
@@ -1260,7 +1390,10 @@ class BaseDrawingStudioDialog(QDialog):
                     it_kind = QTableWidgetItem(dim.kind)
                     it_kind.setFlags(it_kind.flags() & ~Qt.ItemFlag.ItemIsEditable)
 
-                    it_val = QTableWidgetItem(f"{dim.value:.3f}".rstrip("0").rstrip("."))
+                    shown = f"{dim.value:.3f}".rstrip("0").rstrip(".")
+                    if dim.unit == Unit.INCH:
+                        shown = _fmt_len_short(dim.value_mm, dim.unit).rstrip('"')
+                    it_val = QTableWidgetItem(shown)
                     if dim.kind in _EDITABLE_DIM_KINDS and self._source_dimension(view.id, dim.id) is not None:
                         it_val.setToolTip("Double-click to type the correct value")
                     else:
@@ -1275,6 +1408,9 @@ class BaseDrawingStudioDialog(QDialog):
 
                     it_prov = QTableWidgetItem(dim.provenance)
                     it_prov.setFlags(it_prov.flags() & ~Qt.ItemFlag.ItemIsEditable)
+
+                    if dim.note:
+                        it_prov.setToolTip(dim.note)
 
                     status = "Check Value" if dim.check_value else ("Review" if dim.needs_review else "OK")
                     it_stat = QTableWidgetItem(status)
@@ -1341,6 +1477,15 @@ class BaseDrawingStudioDialog(QDialog):
         self.source_blueprint = recheck_blueprint_after_edit(self.source_blueprint)
         self._regenerate_bundle(keep_variant=True)
 
+    def _on_notch_depth_edited(self, val_mm: float) -> None:
+        if self._suppress_ui or self.source_blueprint is None:
+            return
+        for view in self.source_blueprint.views:
+            if view.notches:
+                view.notch_depth_mm = float(val_mm) if val_mm > 0.0 else None
+        self.source_blueprint = recheck_blueprint_after_edit(self.source_blueprint)
+        self._regenerate_bundle(keep_variant=True)
+
     def _on_unit_changed(self) -> None:
         if self._suppress_ui or self.source_blueprint is None:
             return
@@ -1357,21 +1502,25 @@ class BaseDrawingStudioDialog(QDialog):
             return
         view_id = view_id_item.text()
         dim_id = str(view_id_item.data(Qt.ItemDataRole.UserRole) or "")
-        try:
-            new_val = float(item.text().strip())
-        except ValueError:
-            self._refresh_dim_table()
-            return
-        if new_val <= 0.0:
-            self._refresh_dim_table()
-            return
+        typed_text = item.text().strip()
 
         found = self._source_dimension(view_id, dim_id)
         if found is None:
             self._refresh_dim_table()
             return
         view, dim = found
-        new_mm = Length.from_value(new_val, dim.unit).mm
+        typed_mm = _parse_length_mm(typed_text, dim.unit)
+        if typed_mm is None or typed_mm <= 0.0:
+            self._refresh_dim_table()
+            return
+        new_mm = typed_mm
+        if dim.kind == "section":
+            index = [d.id for d in view.dimensions if d.kind == "section"].index(dim.id)
+            if not set_section_size(view, index, new_mm):
+                self.lbl_status.setText("That size does not fit: the sections must stay within the overall length.")
+                self._refresh_dim_table()
+                return
+        new_val = round(Length.from_mm(new_mm).to(dim.unit), 6)
         dim.value = new_val
         dim.raw_text = f"{new_val:g} {dim.unit.value}"
         dim.provenance = "user_edited"
@@ -1396,6 +1545,10 @@ class BaseDrawingStudioDialog(QDialog):
         bp = self.active_blueprint or self.source_blueprint
         if bp is None:
             raise ValueError("No blueprint loaded to save.")
+        sheet = self.sheet_blueprint()
+        if sheet is not None and sheet.other_parts:
+            bp = copy.deepcopy(bp)
+            bp.other_parts = sheet.other_parts
         return bp.save(path)
 
     def _save_blueprint_dialog(self) -> None:
@@ -1472,6 +1625,7 @@ class BaseDrawingStudioDialog(QDialog):
                 extrude_depth=Length.from_mm(depth_mm),
                 mode="drive",
             )
+            add_notches(doc, view, depth_mm)
             doc.rebuild()
             return doc
 

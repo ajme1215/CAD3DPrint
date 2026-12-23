@@ -55,6 +55,7 @@ DIM_KINDS: tuple[str, ...] = (
     "center_distance",
     "length",
     "angle",
+    "section",
 )
 DIM_PROVENANCE: tuple[str, ...] = (
     "written",
@@ -73,6 +74,9 @@ PROFILE_SHAPES: tuple[str, ...] = (
 )
 
 _MISSING_THICKNESS_NOTE = "Part thickness / extrusion depth was not found on the drawing."
+
+_MISSING_NOTCH_NOTE = "Notch depth was not found on the drawing: the notches are marked, but not cut, until it is typed in."
+_MISSING_HEIGHT_NOTE = "The height of the long face is not written on the drawing and was estimated from its proportions."
 
 _AUTHORITATIVE_PROVENANCE = frozenset({"written", "user_edited"})
 
@@ -264,6 +268,26 @@ class BlueprintDimension:
 
 
 @dataclass(slots=True)
+class BlueprintSection:
+    """One stretch along a long part, between two cross lines; ``notched`` ones are cut to the notch depth."""
+
+    start_mm: float
+    end_mm: float
+    notched: bool = False
+
+    @property
+    def size_mm(self) -> float:
+        return self.end_mm - self.start_mm
+
+    def to_dict(self) -> dict[str, object]:
+        return {"start_mm": float(self.start_mm), "end_mm": float(self.end_mm), "notched": bool(self.notched)}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, object]) -> BlueprintSection:
+        return cls(float(data["start_mm"]), float(data["end_mm"]), bool(data.get("notched", False)))  # type: ignore[arg-type]
+
+
+@dataclass(slots=True)
 class BlueprintView:
     """One 2D orthographic view (or a single 2.5D view with thickness notes)."""
 
@@ -277,6 +301,12 @@ class BlueprintView:
     rotation_applied_deg: int = 0
     implied_symmetry: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    sections: list[BlueprintSection] = field(default_factory=list)  # left to right, without gaps
+    notch_depth_mm: float | None = None
+
+    @property
+    def notches(self) -> list[BlueprintSection]:
+        return [s for s in self.sections if s.notched]
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -290,10 +320,13 @@ class BlueprintView:
             "rotation_applied_deg": int(self.rotation_applied_deg),
             "implied_symmetry": list(self.implied_symmetry),
             "notes": list(self.notes),
+            "sections": [s.to_dict() for s in self.sections],
+            "notch_depth_mm": float(self.notch_depth_mm) if self.notch_depth_mm is not None else None,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, object]) -> BlueprintView:
+        notch_depth = data.get("notch_depth_mm")
         return cls(
             id=str(data["id"]),
             role=str(data.get("role", "single_2_5d")),
@@ -305,6 +338,8 @@ class BlueprintView:
             rotation_applied_deg=int(data.get("rotation_applied_deg", 0)),
             implied_symmetry=[str(s) for s in list(data.get("implied_symmetry", []))],
             notes=[str(n) for n in list(data.get("notes", []))],
+            sections=[BlueprintSection.from_dict(dict(s)) for s in list(data.get("sections", []))],  # type: ignore[arg-type]
+            notch_depth_mm=float(notch_depth) if notch_depth is not None else None,  # type: ignore[arg-type]
         )
 
 
@@ -356,6 +391,8 @@ class DrawingBlueprint:
     missing_dimensions: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     schema_version: str = BLUEPRINT_SCHEMA_VERSION
+    quantity: int = 1  # how many of this part to make ("x4" on the sheet)
+    other_parts: list[DrawingBlueprint] = field(default_factory=list)  # separate parts drawn on the same sheet
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -370,6 +407,8 @@ class DrawingBlueprint:
             "conflicts": [c.to_dict() for c in self.conflicts],
             "missing_dimensions": list(self.missing_dimensions),
             "warnings": list(self.warnings),
+            "quantity": int(self.quantity),
+            "other_parts": [p.to_dict() for p in self.other_parts],
         }
 
     @classmethod
@@ -387,6 +426,8 @@ class DrawingBlueprint:
             missing_dimensions=[str(m) for m in list(data.get("missing_dimensions", []))],
             warnings=[str(w) for w in list(data.get("warnings", []))],
             schema_version=str(data.get("schema_version", BLUEPRINT_SCHEMA_VERSION)),
+            quantity=max(1, int(data.get("quantity", 1))),  # type: ignore[call-overload]
+            other_parts=[cls.from_dict(dict(p)) for p in list(data.get("other_parts", []))],  # type: ignore[arg-type]
         )
 
     def to_json(self, indent: int = 2) -> str:
@@ -442,6 +483,7 @@ def _scale_view_axis(view: BlueprintView, local_axis: str, target_mm: float) -> 
     if local_axis == "x":
         cur = float(view.profile.width_mm)
         scale = (target_mm / cur) if cur > 1e-6 else 1.0
+        _resize_sections(view, target_mm)
         view.profile.width_mm = float(target_mm)
         if view.profile.vertices_mm:
             view.profile.vertices_mm = [(x * scale, y) for x, y in view.profile.vertices_mm]
@@ -463,6 +505,62 @@ def _scale_view_axis(view: BlueprintView, local_axis: str, target_mm: float) -> 
             view.profile.center_mm = (view.profile.center_mm[0], view.profile.center_mm[1] * scale)
         for feat in view.features:
             feat.center_mm = (feat.center_mm[0], feat.center_mm[1] * scale)
+
+
+def _place_sections(view: BlueprintView, sizes: Sequence[float]) -> None:
+    """Give the sections new sizes, left to right, and bring their dimensions in line."""
+    at = 0.0
+    for section, size in zip(view.sections, sizes):
+        section.start_mm, section.end_mm = at, at + size
+        at += size
+    for dim, section in zip((d for d in view.dimensions if d.kind == "section"), view.sections):
+        if abs(dim.value_mm - section.size_mm) > 1e-3:
+            dim.value = round(Length.from_mm(section.size_mm).to(dim.unit), 4)
+            dim.raw_text = f"{dim.value:g} {dim.unit.value}"
+            dim.provenance = "inferred"
+            dim.note = "Changed to keep the overall length"
+
+
+def _give_section(view: BlueprintView, keep: int | None) -> int | None:
+    """The section that takes up a change in length: the longest plain one that the user did not type."""
+    dims = [d for d in view.dimensions if d.kind == "section"]
+    typed = {i for i, d in enumerate(dims) if d.provenance == "user_edited"}
+    others = [i for i in range(len(view.sections)) if i != keep]
+    return max(
+        others,
+        key=lambda i: (i not in typed, not view.sections[i].notched, view.sections[i].size_mm),
+        default=None,
+    )
+
+
+def _resize_sections(view: BlueprintView, length_mm: float) -> None:
+    if not view.sections:
+        return
+    sizes = [s.size_mm for s in view.sections]
+    change = length_mm - sum(sizes)
+    give = _give_section(view, None)
+    if give is not None and sizes[give] + change > 0.0:
+        sizes[give] += change
+    else:
+        sizes = [s * length_mm / sum(sizes) for s in sizes]
+    _place_sections(view, sizes)
+
+
+def set_section_size(view: BlueprintView, index: int, size_mm: float) -> bool:
+    """Set one section's size; the overall length stays, so the longest other plain section gives or takes the rest.
+
+    Returns False, changing nothing, when there is no room for that size.
+    """
+    if not 0 <= index < len(view.sections) or size_mm <= 0.0:
+        return False
+    sizes = [s.size_mm for s in view.sections]
+    give = _give_section(view, index)
+    if give is None or sizes[give] - (size_mm - sizes[index]) <= 0.0:
+        return False
+    sizes[give] -= size_mm - sizes[index]
+    sizes[index] = size_mm
+    _place_sections(view, sizes)
+    return True
 
 
 def _next_dim_id(view: BlueprintView, prefix: str) -> str:
@@ -759,6 +857,23 @@ def verify_blueprint_geometry(
                 )
                 _append_unique(blueprint.missing_dimensions, msg)
 
+    for view in blueprint.views:
+        if view.sections and any(d.kind == "height" and d.provenance == "inferred" for d in view.dimensions):
+            _append_unique(blueprint.missing_dimensions, _MISSING_HEIGHT_NOTE)
+        if not view.notches:
+            continue
+        if view.notch_depth_mm is None:
+            _append_unique(blueprint.missing_dimensions, _MISSING_NOTCH_NOTE)
+        elif blueprint.part_thickness_mm is not None and view.notch_depth_mm >= blueprint.part_thickness_mm:
+            findings.append(
+                BlueprintConflict(
+                    code="notch_too_deep",
+                    severity="error",
+                    message="The notch depth must be less than the part thickness, or the part falls into pieces.",
+                    view_ids=[view.id],
+                )
+            )
+
     thickness = blueprint.part_thickness_mm
     if thickness is None:
         _append_unique(
@@ -838,6 +953,8 @@ def recheck_blueprint_after_edit(
 
     if bp.part_thickness_mm is not None:
         bp.missing_dimensions = [m for m in bp.missing_dimensions if m != _MISSING_THICKNESS_NOTE]
+    # Added again by the check below while they still hold
+    bp.missing_dimensions = [m for m in bp.missing_dimensions if m not in (_MISSING_NOTCH_NOTE, _MISSING_HEIGHT_NOTE)]
     bp.conflicts = cross + kept_aspect + verify_blueprint_geometry(bp)
     return bp
 

@@ -101,6 +101,7 @@ from cad_core.undo import UndoHistory
 from cad_core.units import MM_PER_INCH, DocumentUnits, Length, Unit
 from print_export.exporters import export_3mf, export_step, export_stl
 from print_export.validator import validate_mesh
+from sketch_ingest import DrawingBlueprint
 from ui_desktop.crash_guard import log_handled_exception
 from ui_desktop.drawing_studio_dialog import BaseDrawingStudioDialog
 from ui_desktop.feature_tree import FeatureTreeWidget
@@ -783,9 +784,17 @@ class CadMainWindow(QMainWindow):
     def _new_empty_document(self) -> None:
         self.load_document(PartDocument(name="New Part", units=DocumentUnits()))
 
+    _studio_sheet: DrawingBlueprint | None = None
+
     def _open_drawing_studio_dialog(self, _checked: bool = False, *, image_path: Path | None = None) -> None:
-        dlg = BaseDrawingStudioDialog(self, initial_image_paths=[image_path] if image_path is not None else None)
+        if image_path is None and self._studio_sheet is not None:
+            dlg = BaseDrawingStudioDialog(self, initial_blueprint=self._studio_sheet)
+        else:
+            dlg = BaseDrawingStudioDialog(self, initial_image_paths=[image_path] if image_path is not None else None)
         if dlg.exec() and dlg.generated_document is not None:
+            # A sheet with several parts opens again next time, so the other parts need no second reading
+            sheet = dlg.sheet_blueprint()
+            self._studio_sheet = sheet if sheet is not None and sheet.other_parts else None
             self.accept_imported_document(dlg.generated_document, edit_sketch=dlg.open_in_sketch_mode)
 
     def _open_local_ai_settings_dialog(self) -> None:

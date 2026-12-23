@@ -97,7 +97,7 @@ def test_phase_b_modules_have_no_gui_cad_or_ml_imports():
         "anthropic",
         "sklearn",
     }
-    for rel in ("sketch_ingest/blueprint.py", "sketch_ingest/vlm_harness.py", "sketch_ingest/sketch_reader.py"):
+    for rel in ("sketch_ingest/blueprint.py", "sketch_ingest/vlm_harness.py", "sketch_ingest/sketch_reader.py", "sketch_ingest/bar_reader.py"):
         py_file = ROOT / rel
         tree = ast.parse(py_file.read_text(encoding="utf-8"))
         for node in ast.walk(tree):

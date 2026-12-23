@@ -10,6 +10,7 @@ import html
 import math
 import zlib
 from collections.abc import Sequence
+from fractions import Fraction
 from pathlib import Path
 
 from cad_core.units import Length, Unit
@@ -106,6 +107,10 @@ def _esc(text: object) -> str:
 def _fmt_len(value_mm: float, unit: Unit) -> str:
     val = Length.from_mm(value_mm).to(unit)
     if unit == Unit.INCH:
+        whole, sixteenths = divmod(round(val * 16), 16)
+        if sixteenths and abs(val * 16 - round(val * 16)) < 0.005:  # 54 3/4", the way a tape measure reads
+            part = Fraction(sixteenths, 16)
+            return (f"{whole} " if whole else "") + f"{part.numerator}/{part.denominator}\""
         return f"{val:.3f}".rstrip("0").rstrip(".") + '"'
     return f"{val:.2f}".rstrip("0").rstrip(".") + " mm"
 
@@ -273,6 +278,8 @@ def _render_view_group(
     pad_right = 68.0 if show_dimensions else 24.0
     pad_top = 34.0 if show_title else 20.0
     pad_bottom = 52.0 if show_dimensions else 24.0
+    chain_px = 26.0 if show_dimensions and view.sections else 0.0  # room for the row of section sizes
+    pad_bottom += chain_px
     avail_w = max(40.0, box_w - pad_left - pad_right)
     avail_h = max(40.0, box_h - pad_top - pad_bottom)
 
@@ -293,7 +300,7 @@ def _render_view_group(
     if show_title:
         role_title = view.role.replace("_", " ").upper()
         if view.role == "single_2_5d":
-            role_title = "TOP / 2.5D VIEW"
+            role_title = "LONG FACE" if view.sections else "TOP / 2.5D VIEW"
         parts.append(
             f'<text x="{ox:.1f}" y="{max(box_y + 18.0, oy - 14.0):.1f}" '
             f'fill="{pal["title_text"]}" font-size="12" font-weight="600">{_esc(role_title)}</text>'
@@ -440,12 +447,41 @@ def _render_view_group(
                 f'fill="none" stroke="{pal[sev]}" stroke-width="1.5" stroke-dasharray="4 3" />'
             )
 
+    # Sections of a long part: notches are hatched, every section has its size below
+    for section in view.sections:
+        xa, ya = to_svg(section.start_mm, profile.height_mm)
+        xb, yb = to_svg(section.end_mm, 0.0)
+        if section.notched:
+            step = max(4.0, 0.25 * (yb - ya))
+            lines = []
+            c = xa - (yb - ya)
+            while c < xb:
+                # A 45 degree line through (c, yb), cut off at the sides of the notch
+                x_from, x_to = max(c, xa), min(c + (yb - ya), xb)
+                if x_to > x_from:
+                    lines.append(f"M {x_from:.2f} {yb - (x_from - c):.2f} L {x_to:.2f} {yb - (x_to - c):.2f}")
+                c += step
+            parts.append(
+                f'<rect x="{xa:.2f}" y="{ya:.2f}" width="{xb - xa:.2f}" height="{yb - ya:.2f}" data-notch="1" '
+                f'fill="none" stroke="{pal["profile_stroke"]}" stroke-width="1.2" />'
+                f'<path d="{" ".join(lines)}" stroke="{pal["profile_stroke"]}" stroke-width="0.8" fill="none" />'
+            )
+        if show_dimensions:
+            cy = yb + 14.0
+            parts.append(
+                f'<line x1="{xa:.2f}" y1="{yb + 3:.2f}" x2="{xa:.2f}" y2="{cy + 4:.2f}" stroke="{pal["dim_line"]}" stroke-width="0.9" />'
+                f'<line x1="{xb:.2f}" y1="{yb + 3:.2f}" x2="{xb:.2f}" y2="{cy + 4:.2f}" stroke="{pal["dim_line"]}" stroke-width="0.9" />'
+                f'<line x1="{xa:.2f}" y1="{cy:.2f}" x2="{xb:.2f}" y2="{cy:.2f}" stroke="{pal["dim_line"]}" stroke-width="0.9" />'
+                f'<text x="{0.5 * (xa + xb):.1f}" y="{cy + 14:.1f}" text-anchor="middle" fill="{pal["dim_text"]}" '
+                f'font-size="11" font-family="ui-monospace, monospace">{_esc(_fmt_len(section.size_mm, unit))}</text>'
+            )
+
     # Overall Width & Height dimension bars
     if show_dimensions:
         blx, bly = to_svg(min_x, min_y)
         brx, _ = to_svg(max_x, min_y)
         _, try_y = to_svg(max_x, max_y)
-        dim_y = bly + 26.0
+        dim_y = bly + 26.0 + chain_px
         parts.append(
             f'<line x1="{blx:.2f}" y1="{bly + 4:.2f}" x2="{blx:.2f}" y2="{dim_y + 5:.2f}" stroke="{pal["dim_line"]}" stroke-width="0.9" />'
             f'<line x1="{brx:.2f}" y1="{bly + 4:.2f}" x2="{brx:.2f}" y2="{dim_y + 5:.2f}" stroke="{pal["dim_line"]}" stroke-width="0.9" />'
@@ -650,13 +686,20 @@ def render_blueprint_sheet_svg(
     mode_lbl = "Multi-View Orthographic" if blueprint.drawing_mode == "multi_view" else "2.5D Single View"
     thick_lbl = _fmt_len(blueprint.part_thickness_mm, unit) if blueprint.part_thickness_mm else "Unset"
     engine_lbl = "Local AI (127.0.0.1)" if blueprint.ingest_engine == "local_ai" else "OpenCV + Tesseract"
+    if any(v.notches for v in views):
+        depth = next((v.notch_depth_mm for v in views if v.notches and v.notch_depth_mm is not None), None)
+        thick_lbl += f" · Notch depth: {_fmt_len(depth, unit) if depth is not None else 'Unset'}"
+    if blueprint.quantity > 1:
+        thick_lbl = f"Make {blueprint.quantity} · Thickness: {thick_lbl}"
+    else:
+        thick_lbl = f"Thickness: {thick_lbl}"
     conflict_color = pal["error"] if metrics.conflict_errors else (pal["warning"] if metrics.conflict_warnings else pal["note_text"])
     conflict_lbl = f"{metrics.conflict_errors} err / {metrics.conflict_warnings} warn"
     parts.append(
         f'<rect x="1" y="{tb_y:.1f}" width="{width_px - 2}" height="{title_h - 1:.1f}" fill="{pal["title_bg"]}" />'
         f'<line x1="1" y1="{tb_y:.1f}" x2="{width_px - 1}" y2="{tb_y:.1f}" stroke="{pal["sheet_border"]}" stroke-width="1" />'
         f'<text x="16" y="{tb_y + 21:.1f}" fill="{pal["title_text"]}" font-size="13" font-weight="600">{_esc(blueprint.name)}</text>'
-        f'<text x="16" y="{tb_y + 37:.1f}" fill="{pal["note_text"]}" font-size="12">{_esc(mode_lbl)} · Thickness: {_esc(thick_lbl)} · Engine: {_esc(engine_lbl)}</text>'
+        f'<text x="16" y="{tb_y + 37:.1f}" fill="{pal["note_text"]}" font-size="12">{_esc(mode_lbl)} · {_esc(thick_lbl)} · Engine: {_esc(engine_lbl)}</text>'
         f'<text x="{width_px - 16}" y="{tb_y + 28:.1f}" text-anchor="end" fill="{conflict_color}" font-size="12" font-family="ui-monospace, monospace">{_esc(conflict_lbl)}</text>'
     )
     parts.append("</svg>\n")
