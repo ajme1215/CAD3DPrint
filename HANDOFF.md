@@ -43,9 +43,8 @@ state, the code map, known issues and the roadmap.
   and width / height checked against the ink. With 4B it now reads every written size and all 4 holes on `IMG_5988`,
   `IMG_5991` and `IMG_5992` (1.5 to 2 minutes each on that CPU). A computer-drawn sheet with two views gave the right sizes
   too, after two more fixes. The recorded answers are kept in
-  `tests/fixtures/qwen3vl_4b_answers.json`. **Not tested:** Windows, any GPU, the app's own Hugging Face download and exact
-  model files (the test used the same models in another 4-bit packaging), the 8B model in the final reader, and photos
-  other than these three. In a trial of the same questions 8B was not better than 4B (it misread one label).
+  `tests/fixtures/qwen3vl_4b_answers.json`. **Not tested:** Windows, any GPU, the 8B model in the final reader, and photos other than these
+  three. The in-app download works on the owner's Linux PC (8B files verified, 2026-12-22). In a trial of the same questions 8B was not better than 4B (it misread one label).
 - **Tests:** **8288 tests** with the Base Drawing Studio (2026-12-22, Linux: 8286 passed, the 2 known `test_label_reading` ones failed; not run on Windows yet). **`8182 passed`** after Phase 3B run 1 (`test_solid_ops`, `test_face_refs`, `test_rebuild_3b`,
   `test_feature_edit`, `test_ui_solids`, `test_solids_integration`). **`8039 passed`** after the **hardening pass** (313 before it: + `test_sketch_click_matrix` ~7.7k generated cases, `test_sketch_random_actions`, `test_dimension_pick_pairs`, `test_crash_guard`, `test_review_fixes`). (286 after the fix round; the label-reading work added `test_label_reading` 27. 226 after 3A.5; the fix round added `test_handtest_fixes` 21, `test_sketch_commands`
   27, `test_ui_discoverability` 9, `test_import_drive_mode` 7, plus the ingest scoop-shim test). Usually ~15–21 s;

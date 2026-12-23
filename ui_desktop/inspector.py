@@ -73,7 +73,7 @@ class PropertyInspectorWidget(QWidget):
         self._root_layout.setSpacing(10)
 
         # Card 1: Parametric Feature & Dimension Editor
-        self._feat_group = QGroupBox("Feature & Dimension Parameters", container)
+        self._feat_group = QGroupBox("Feature && Dimension Parameters", container)
         feat_vbox = QVBoxLayout(self._feat_group)
         self._feat_header = QLabel("Select a feature in the Feature Tree.", self._feat_group)
         self._feat_header.setWordWrap(True)

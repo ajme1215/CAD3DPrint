@@ -399,8 +399,9 @@ class _FakeHarness:
     def request_cancel(self):
         self.cancelled.set()
 
-    def ingest(self, _paths, *, view_role_hints=None, force_mode=None):
+    def ingest(self, paths, *, view_role_hints=None, force_mode=None):
         self.modes.append(force_mode)
+        self.read = [Path(p).name for p in paths]
         while not self.release.is_set():
             if self.cancelled.is_set():
                 raise IngestCancelledError("Analysis cancelled.")
@@ -504,4 +505,59 @@ def test_main_window_opens_both_screens():
     assert win.act_drawing_studio.shortcut().toString() == "Ctrl+Shift+I"
     assert "Local AI" in win.act_local_ai_settings.text()
     assert win.act_tb_drawing_studio in win._sketch_locked
+    win.close()
+
+
+@pytest.mark.parametrize(
+    "answer, read", [("separate", ["IMG_5992.jpg"]), ("one_part", [PHOTO.name, "IMG_5992.jpg"]), ("cancel", None)]
+)
+def test_several_photos_are_only_combined_when_they_show_one_part(manager, answer, read):
+    asked: list[tuple[int, str]] = []
+    harness = _FakeHarness(result=_plate())
+    dlg = _studio(manager, harness=harness, photos_prompt_fn=lambda n, name: asked.append((n, name)) or answer)
+    dlg.load_image_paths([PHOTO, PHOTO.with_name("IMG_5992.jpg")])
+    dlg.photo_list.setCurrentRow(1)
+    started = dlg.analyze_loaded_photos()
+    assert asked == [(2, "IMG_5992.jpg")]
+    assert started == (read is not None)
+    if started:
+        assert dlg.wait_for_idle(30000) and harness.read == read
+        assert [p is not None for p in dlg._prepared_images] == [answer == "one_part", True]
+        # The answer holds until the photo list changes
+        dlg.photo_list.setCurrentRow(0)
+        assert dlg.analyze_loaded_photos() and dlg.wait_for_idle(30000)
+        assert len(asked) == 1 and harness.read[0] == PHOTO.name
+        dlg.load_image_paths([PHOTO])
+        dlg.analyze_loaded_photos()
+        assert dlg.wait_for_idle(30000) and len(asked) == 2
+    dlg.reject()
+
+
+def test_basic_reader_says_it_has_no_ai_and_hands_its_photo_to_the_studio(monkeypatch):
+    import ui_desktop.main_window as mw
+
+    opened: list[object] = []
+
+    class _Studio:
+        generated_document = None
+
+        def __init__(self, _parent, *, initial_image_paths=None):
+            opened.append(initial_image_paths)
+
+        def exec(self):
+            return 0
+
+    def click_the_button(dlg):
+        assert "no AI" in dlg.windowTitle()
+        dlg._path_edit.setText(str(PHOTO))
+        dlg.btn_open_studio.click()
+        return dlg.result()
+
+    monkeypatch.setattr(mw, "BaseDrawingStudioDialog", _Studio)
+    monkeypatch.setattr(mw.SketchImportDialog, "exec", click_the_button)
+    win = mw.CadMainWindow(init_vtk=False)
+    win._open_sketch_import_dialog()
+    assert opened == [[PHOTO]]
+    win.act_drawing_studio.trigger()
+    assert opened[1] is None
     win.close()

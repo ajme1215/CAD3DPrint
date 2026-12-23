@@ -511,6 +511,7 @@ class BaseDrawingStudioDialog(QDialog):
         settings_manager: LocalAiSettingsManager | None = None,
         harness: DrawingIngestHarness | None = None,
         setup_prompt_fn: Callable[[str], str] | None = None,
+        photos_prompt_fn: Callable[[int, str], str] | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Base Drawing Studio — 2.5D & Multi-View Workbench")
@@ -521,6 +522,7 @@ class BaseDrawingStudioDialog(QDialog):
         )
         self._harness = harness if harness is not None else DrawingIngestHarness(settings_manager=self.settings_manager)
         self._setup_prompt_fn = setup_prompt_fn
+        self._photos_prompt_fn = photos_prompt_fn
 
         self.source_blueprint: DrawingBlueprint | None = None
         self.variant_bundle: VariantStudioBundle | None = None
@@ -531,6 +533,7 @@ class BaseDrawingStudioDialog(QDialog):
         self.open_in_sketch_mode: bool = False
 
         self._photo_entries: list[dict[str, object]] = []
+        self._photos_meaning = ""  # answer to _prompt_photos_meaning, kept until the photo list changes
         self._prepared_images: list[object] = []
         self._worker: _StudioWorker | None = None
         self._suppress_ui = False
@@ -816,6 +819,7 @@ class BaseDrawingStudioDialog(QDialog):
         paths: Sequence[str | Path],
         role_hints: Sequence[str] | None = None,
     ) -> None:
+        self._photos_meaning = ""
         for idx, raw in enumerate(paths):
             p = Path(raw)
             hint = role_hints[idx] if (role_hints and idx < len(role_hints)) else ""
@@ -844,6 +848,7 @@ class BaseDrawingStudioDialog(QDialog):
 
     def clear_photos(self) -> None:
         self._photo_entries.clear()
+        self._photos_meaning = ""
         self._prepared_images.clear()
         self.photo_list.clear()
         self.lbl_source_photo.setPixmap(QPixmap())
@@ -898,11 +903,45 @@ class BaseDrawingStudioDialog(QDialog):
             return "fallback"
         return "cancel"
 
+    def _prompt_photos_meaning(self, count: int, selected_name: str) -> str:
+        """``"one_part"``, ``"separate"`` or ``"cancel"``: unrelated drawings read as one part give nonsense."""
+        if self._photos_prompt_fn is not None:
+            return self._photos_prompt_fn(count, selected_name)
+        box = QMessageBox(self)
+        box.setWindowTitle("What are these photos?")
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText(f"You added {count} photos. Do they all show the same part?")
+        box.setInformativeText(
+            "Same part: they are combined, for example a top view and a front view.\n"
+            f"Separate drawings: only the selected photo is read now ({selected_name}). "
+            "To read another one, click it in the photo list and click Analyze Drawing again."
+        )
+        btn_sep = box.addButton("Separate drawings", QMessageBox.ButtonRole.AcceptRole)
+        btn_one = box.addButton("Same part, different sides", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(btn_sep)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is btn_sep:
+            return "separate"
+        return "one_part" if clicked is btn_one else "cancel"
+
     def analyze_loaded_photos(self, *, force_mode: str | None = None) -> bool:
         if self.is_busy() or not self._photo_entries:
             return False
-        paths = [Path(e["path"]) for e in self._photo_entries]  # type: ignore[arg-type]
-        hints = [str(e.get("role_hint") or "") for e in self._photo_entries]
+        count = len(self._photo_entries)
+        rows = list(range(count))
+        if count > 1:
+            row = max(0, self.photo_list.currentRow())
+            if not self._photos_meaning and not all(e.get("role_hint") for e in self._photo_entries):
+                answer = self._prompt_photos_meaning(count, Path(self._photo_entries[row]["path"]).name)  # type: ignore[arg-type]
+                if answer == "cancel":
+                    return False
+                self._photos_meaning = answer
+            if self._photos_meaning == "separate":
+                rows = [row]
+        paths = [Path(self._photo_entries[r]["path"]) for r in rows]  # type: ignore[arg-type]
+        hints = [str(self._photo_entries[r].get("role_hint") or "") for r in rows]
         role_hints = [h if h else None for h in hints]
         has_any_hint = any(role_hints)
 
@@ -912,12 +951,12 @@ class BaseDrawingStudioDialog(QDialog):
         self._harness.reset_cancel()
 
         def _job() -> tuple[DrawingBlueprint, list[object]]:
-            preps: list[object] = []
-            for p in paths:
+            preps: list[object] = [None] * count  # one place per photo in the list, read now or not
+            for r, p in zip(rows, paths):
                 try:
-                    preps.append(prepare_harness_image(p, auto_orient=True))
+                    preps[r] = prepare_harness_image(p, auto_orient=True)
                 except Exception:
-                    preps.append(None)
+                    pass
             bp = self._harness.ingest(
                 paths,
                 view_role_hints=[h or "single_2_5d" for h in hints] if has_any_hint else None,

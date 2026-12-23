@@ -604,11 +604,12 @@ class SketchImportDialog(QDialog):
 
     def __init__(self, parent: QWidget | None = None, *, initial_image_path: str | Path | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Import Paper Sketch — Deterministic OpenCV + Tesseract")
+        self.setWindowTitle("Import Paper Sketch (no AI) — OpenCV + Tesseract")
         self.resize(1240, 780)
 
         self.ingest_result: IngestResult | None = None
         self.generated_document: PartDocument | None = None
+        self.open_drawing_studio = False  # "Open Drawing Studio (AI)": the window opens the studio instead
         self.open_in_sketch_mode = False  # "Edit in Sketch Mode": the window opens the imported sketch
         self._image_path: Path | None = Path(initial_image_path) if initial_image_path else None
         self._suppress_table_signals = False
@@ -642,6 +643,17 @@ class SketchImportDialog(QDialog):
         top_row.addWidget(self._btn_browse)
         top_row.addWidget(self._btn_analyze)
         root.addLayout(top_row)
+
+        ai_row = QHBoxLayout()
+        ai_note = QLabel("This is the basic reader. It never uses the local AI, even when the AI is turned on.", self)
+        ai_note.setStyleSheet("color:#E8C46A;")
+        self.btn_open_studio = QPushButton("Open Drawing Studio (AI)", self)
+        self.btn_open_studio.setAutoDefault(False)
+        self.btn_open_studio.clicked.connect(self._switch_to_drawing_studio)
+        ai_row.addWidget(ai_note)
+        ai_row.addWidget(self.btn_open_studio)
+        ai_row.addStretch(1)
+        root.addLayout(ai_row)
 
         self._tess_banner = QLabel(self)
         self._tess_banner.setWordWrap(True)
@@ -768,7 +780,7 @@ class SketchImportDialog(QDialog):
         right_vbox.setContentsMargins(4, 0, 0, 0)
 
         # Cleanup & Extrusion Settings
-        self._cfg_box = QGroupBox("Vectorization Cleanup & 3D Extrude Settings", right_panel)
+        self._cfg_box = QGroupBox("Vectorization Cleanup && 3D Extrude Settings", right_panel)
         cfg_box = self._cfg_box
         cfg_form = QFormLayout(cfg_box)
 
@@ -816,7 +828,7 @@ class SketchImportDialog(QDialog):
         right_vbox.addWidget(cfg_box)
 
         # Editable OCR Dimensions Table
-        self._dim_box = QGroupBox("Extracted OCR Dimensions & Bindings", right_panel)
+        self._dim_box = QGroupBox("Extracted OCR Dimensions && Bindings", right_panel)
         dim_box = self._dim_box
         dim_vbox = QVBoxLayout(dim_box)
 
@@ -927,6 +939,15 @@ class SketchImportDialog(QDialog):
                 f"Install via: {status.install_hint} (you can still add dimensions manually below)."
             )
             self._tess_banner.setStyleSheet("color: #FFB74D; padding: 2px 4px;")
+
+    def _switch_to_drawing_studio(self) -> None:
+        """Close this dialog; the main window then opens the Drawing Studio with the same photo."""
+        self.open_drawing_studio = True
+        self.reject()
+
+    def chosen_image_path(self) -> Path | None:
+        text = self._path_edit.text().strip()
+        return Path(text) if text and Path(text).is_file() else None
 
     def _browse_image(self) -> None:
         path, _ = QFileDialog.getOpenFileName(

@@ -354,12 +354,12 @@ class CadMainWindow(QMainWindow):
         act_sample_pulley.triggered.connect(lambda: self.load_document(create_flanged_pulley_document()))
         file_menu.addAction(act_sample_pulley)
 
-        self.act_drawing_studio = QAction("Base Drawing Studio...", self)
+        self.act_drawing_studio = QAction("Base Drawing Studio (AI)...", self)
         self.act_drawing_studio.setShortcut("Ctrl+Shift+I")
         self.act_drawing_studio.triggered.connect(self._open_drawing_studio_dialog)
         file_menu.addAction(self.act_drawing_studio)
 
-        act_import_sketch = QAction("Import Paper Sketch...", self)
+        act_import_sketch = QAction("Import Paper Sketch (no AI)...", self)
         act_import_sketch.setShortcut("Ctrl+I")
         act_import_sketch.triggered.connect(self._open_sketch_import_dialog)
         file_menu.addAction(act_import_sketch)
@@ -694,12 +694,12 @@ class CadMainWindow(QMainWindow):
         self._sketch_locked.append(self._cmb_units)
 
         tb.addSeparator()
-        self.act_tb_drawing_studio = QAction("Drawing Studio", self)
+        self.act_tb_drawing_studio = QAction("Drawing Studio (AI)", self)
         self.act_tb_drawing_studio.setToolTip("Open Base Drawing Studio (Ctrl+Shift+I)")
         self.act_tb_drawing_studio.triggered.connect(self._open_drawing_studio_dialog)
         tb.addAction(self.act_tb_drawing_studio)
 
-        act_tb_import = QAction("Import Sketch", self)
+        act_tb_import = QAction("Import Sketch (no AI)", self)
         act_tb_import.triggered.connect(self._open_sketch_import_dialog)
         tb.addAction(act_tb_import)
 
@@ -783,8 +783,8 @@ class CadMainWindow(QMainWindow):
     def _new_empty_document(self) -> None:
         self.load_document(PartDocument(name="New Part", units=DocumentUnits()))
 
-    def _open_drawing_studio_dialog(self) -> None:
-        dlg = BaseDrawingStudioDialog(self)
+    def _open_drawing_studio_dialog(self, _checked: bool = False, *, image_path: Path | None = None) -> None:
+        dlg = BaseDrawingStudioDialog(self, initial_image_paths=[image_path] if image_path is not None else None)
         if dlg.exec() and dlg.generated_document is not None:
             self.accept_imported_document(dlg.generated_document, edit_sketch=dlg.open_in_sketch_mode)
 
@@ -794,7 +794,10 @@ class CadMainWindow(QMainWindow):
 
     def _open_sketch_import_dialog(self) -> None:
         dlg = SketchImportDialog(self)
-        if dlg.exec() and dlg.generated_document is not None:
+        accepted = dlg.exec()
+        if dlg.open_drawing_studio:
+            self._open_drawing_studio_dialog(image_path=dlg.chosen_image_path())
+        elif accepted and dlg.generated_document is not None:
             self.accept_imported_document(dlg.generated_document, edit_sketch=dlg.open_in_sketch_mode)
 
     def accept_imported_document(self, doc: PartDocument, *, edit_sketch: bool = False) -> None:
