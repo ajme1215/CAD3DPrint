@@ -6,7 +6,7 @@ Each goal is on its own branch, built on the one before. Nothing is pushed and `
 |---|---|---|
 | 1. Merge of holes and edges | `holes-and-edges` | committed |
 | 2. Fix the 3 failing text-reading tests | `text-reading-fixes` | done, all tests pass |
-| 3. Stage 2 CAD tools | `cad-stage-2` | in progress: Measure, Mirror, Linear Pattern, Circular Pattern done |
+| 3. Stage 2 CAD tools | `cad-stage-2` | in progress: Measure, Mirror, Linear Pattern, Circular Pattern, Shell done |
 | 4. Small frame, leg and front view sketches | | not started |
 
 ## How to test
@@ -113,3 +113,22 @@ Click test:
 3. Double-click "[Pattern] Circular Pattern 1", set Angle 90 and Count 3, OK: three holes within a quarter turn.
 4. Double-click it again and click the rim of the disc: the Axis list shows that edge. Cancel.
 5. Ctrl+Z: six holes again.
+
+### Shell
+Choices:
+- Walls are measured to the inside, so the outside size stays the same.
+- At least one face must be open. A fully closed hollow cannot be printed well, so it is not offered.
+- Holes keep a wall round them, like in other CAD programs.
+- The result is checked: every wall is as thick as asked, and no lump is left inside. If the CAD kernel cannot do it, you get an
+  error and the part stays as it was.
+- When the wall is exactly as thick as a rounded corner, the kernel needs 0.002 mm more. You will not see that in a print.
+
+Known limit: on parts with many fillets or crossing details (the sample bracket, or a box with all edges rounded) it often says it
+cannot be done. Shell first and add the fillets afterwards.
+
+Click test:
+1. Sketch a rectangle on XY, Extrude 20 mm.
+2. Solid > Shell..., click the top face, type 2 for the wall thickness: the preview shows a box. OK.
+3. Double-click "[Shell] Shell 1", also click a side face, OK: that side is open too.
+4. Double-click it again and type 50: an error in red, and OK does nothing. Cancel.
+5. Ctrl+Z: only the top is open again.

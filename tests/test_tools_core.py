@@ -483,3 +483,80 @@ def test_circular_pattern_bad_numbers_and_save(tmp_path):
     vol = doc.rebuild().metrics.volume_mm3
     again = PartDocument.load_json(doc.save_json(tmp_path / "m.cadproj.json"))
     assert again.to_dict() == doc.to_dict() and again.rebuild().metrics.volume_mm3 == pytest.approx(vol)
+
+
+# -- Shell -------------------------------------------------------------------------------------------------------------
+
+
+def _shelled(doc: PartDocument, wall: float, **faces) -> ToolSession:
+    s = ToolSession(doc, "shell")
+    s.set_fields(thickness=wall)
+    for axis, value in faces.items():
+        assert s.click_face(face_at(s.pick_shape(), **{axis: value}))
+    return s
+
+
+def test_shell_a_box_open_at_the_top_or_at_two_sides():
+    doc = plate(holes=())
+    s = ToolSession(doc, "shell")
+    assert not s.update().ok and "leave open" in s.last_preview.message
+    _shelled(doc, 2.0, z=10.0).commit(doc)
+    m = doc.rebuild().metrics
+    assert m.is_valid and m.volume_mm3 == pytest.approx(PLATE - 36 * 16 * 8)
+    assert _bbox(doc) == pytest.approx((0, 0, 0, 40, 20, 10), abs=1e-6)  # the outside stays
+    doc = plate(holes=())
+    _shelled(doc, 2.0, z=10.0, x=0.0).commit(doc)
+    assert doc.rebuild().metrics.volume_mm3 == pytest.approx(PLATE - 38 * 16 * 8)
+
+
+def test_shell_keeps_walls_around_holes_and_in_round_corners():
+    doc = plate()
+    s = _shelled(doc, 2.0, z=10.0)
+    assert s.update().ok
+    # the hollow goes round a 2 mm wall about each hole
+    assert s.last_preview.build.metrics.volume_mm3 == pytest.approx(
+        PLATE - 2 * HOLE - (36 * 16 - 2 * math.pi * 16) * 8
+    )
+    doc = plate(holes=())
+    from cad_core.modeling.features import EdgeSelector, FilletFeature
+
+    doc.add_feature(FilletFeature("fil_1", "Fillet 1", Length.from_mm(3.0), EdgeSelector.VERTICAL_EDGES))
+    doc.rebuild()
+    s = _shelled(doc, 3.0, z=10.0)  # exactly as thick as the corners are round
+    assert s.update().ok, s.last_preview.message
+    corners = (4 - math.pi) * 9 * 10
+    assert s.last_preview.build.metrics.volume_mm3 == pytest.approx(PLATE - corners - 34 * 14 * 7, rel=1e-3)
+
+
+@pytest.mark.parametrize("wall", [10.0, 12.0, 50.0])
+def test_shell_too_thick_is_refused_and_leaves_the_part_alone(wall):
+    doc = plate(holes=())
+    s = _shelled(doc, wall, z=10.0)
+    assert not s.update().ok and "Could not hollow" in s.last_preview.message
+    assert s.last_preview.build.metrics.volume_mm3 == pytest.approx(PLATE)
+
+
+def test_shell_follows_its_open_face_and_reports_a_lost_one(tmp_path):
+    doc = plate()
+    fid, _ = _shelled(doc, 1.5, z=10.0).commit(doc)
+    doc.rebuild()
+    doc.get_feature("ext_1").distance = Length.from_mm(25.0)
+    doc.get_feature("sk_2").plane = SketchPlane.XY(25.0)
+    m = doc.rebuild().metrics
+    assert doc.last_build.success and m.volume_mm3 == pytest.approx(
+        (800 - 2 * math.pi * 4) * 25 - (37 * 17 - 2 * math.pi * 3.5**2) * 23.5
+    )
+    again = PartDocument.load_json(doc.save_json(tmp_path / "s.cadproj.json"))
+    assert again.to_dict() == doc.to_dict() and again.rebuild().metrics.volume_mm3 == pytest.approx(m.volume_mm3)
+    s = ToolSession(doc, "shell", feature_id=fid)
+    s.click_face(round_face_at(s.pick_shape(), 10, 10))
+    s.click_face(face_at(s.pick_shape(), z=25.0))  # a second click closes the top again
+    assert s.pick_labels() == ["Cylinder face, R 2 mm"]
+
+
+def test_a_sketch_on_a_shelled_part_can_still_find_its_face():
+    doc = plate(holes=())
+    _shelled(doc, 2.0, z=10.0).commit(doc)
+    build = doc.rebuild()
+    ref = build.face_ref(face_at(build.shape, x=40.0))
+    assert ref is not None and ref.feature_id == "ext_1"

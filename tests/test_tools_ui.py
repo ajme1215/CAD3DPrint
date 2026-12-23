@@ -203,3 +203,29 @@ def test_circular_pattern_type_edit_undo_reload(win, tmp_path):
     feat = win.document.get_feature("cir_1")
     assert feat.axis == "edge" and feat.angle.degrees == 90.0
     assert volume(win) == pytest.approx(vol - 2 * hole) and win.undo() and volume(win) == pytest.approx(vol - 5 * hole)
+
+
+def test_shell_click_type_edit_undo_reload(win, tmp_path):
+    win.load_document(plate(holes=()))
+    win.tool_actions["shell"].trigger()
+    p = win.tool_panel
+    assert not p.btn_ok.isEnabled() and "leave open" in p.hint_label.text()
+    top = face_at(win.tool_session.pick_shape(), z=10)
+    click(win, "face", top)
+    assert p.btn_ok.isEnabled() and p.pick_list.item(0).text() == "Extrude 1 end cap" and win.viewport.preview_active
+    p.spins["thickness"].setValue(1.0)
+    p.btn_ok.click()
+    assert volume(win) == pytest.approx(8000 - 38 * 18 * 9)
+    assert win.feature_tree.item_for_feature("she_1").text(0) == "[Shell] Shell 1"
+    check_undo_redo_reload(win, "she_1", tmp_path)
+
+    open_from_history(win, "she_1")
+    click(win, "face", face_at(win.tool_session.pick_shape(), z=0))  # the part as it was before the shell
+    assert p.pick_list.count() == 2
+    p.spins["thickness"].setValue(30.0)
+    assert win.commit_tool() is None and win.sketch_state == "tool"  # refused: the panel stays open
+    assert "Could not hollow" in p.error_label.text()
+    p.spins["thickness"].setValue(2.0)
+    assert win.commit_tool() == "she_1"
+    assert volume(win) == pytest.approx(8000 - 36 * 16 * 10) and win.undo()
+    assert volume(win) == pytest.approx(8000 - 38 * 18 * 9)

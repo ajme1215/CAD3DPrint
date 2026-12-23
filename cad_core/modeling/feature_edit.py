@@ -71,6 +71,7 @@ from cad_core.modeling.features import (
     MirrorFeature,
     OperationType,
     RevolveFeature,
+    ShellFeature,
     SketchFeature,
     feature_from_dict,
 )
@@ -127,6 +128,7 @@ _KIND_NAMING: dict[str, tuple[str, str, type]] = {
     "mirror": ("mir", "Mirror", MirrorFeature),
     "linear_pattern": ("lin", "Linear Pattern", LinearPatternFeature),
     "circular_pattern": ("cir", "Circular Pattern", CircularPatternFeature),
+    "shell": ("she", "Shell", ShellFeature),
 }
 
 #: Face roles in words (see cad_core/modeling/references.py)

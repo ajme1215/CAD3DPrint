@@ -28,6 +28,7 @@ from cad_core.modeling.features import (
     MirrorFeature,
     OperationType,
     RevolveFeature,
+    ShellFeature,
     SketchFeature,
     feature_from_dict,
 )
@@ -68,6 +69,7 @@ from cad_core.modeling.references import (
     identify_faces,
     revolve_face_matchers,
 )
+from cad_core.modeling.shell_ops import apply_shell
 from cad_core.modeling.solid_ops import extrude_profile, revolve_profile
 from cad_core.sketch.entities import SketchLine
 from cad_core.sketch.wire_builder import sketch_to_faces
@@ -87,6 +89,7 @@ _FEATURE_KINDS: dict[type, str] = {
     MirrorFeature: "mirror",
     LinearPatternFeature: "linear pattern",
     CircularPatternFeature: "circular pattern",
+    ShellFeature: "shell",
 }
 
 
@@ -455,6 +458,16 @@ class PartDocument:
                     active_body_name = feat.body_name
                     warning = copied.warning
                     msg = f"{feat.count} x {self._sources_text(feat.sources)} over {feat.angle.degrees:g} deg"
+
+                elif isinstance(feat, ShellFeature):
+                    target = self._tool_body(feat, bodies)
+                    if not feat.picks:
+                        raise FeatureError("Click the face(s) to leave open")
+                    face_refs = self._face_refs_on(target, descriptors, feat)
+                    open_faces = [self._find_pick(p, target, face_refs, descriptors) for p in feat.picks]
+                    bodies[feat.body_name] = apply_shell(target, open_faces, feat.thickness.mm)
+                    active_body_name = feat.body_name
+                    msg = f"Hollowed, walls {feat.thickness.mm:.3f} mm, {len(open_faces)} face(s) open"
 
                 else:
                     raise TypeError(f"Unsupported feature type: {type(feat)}")

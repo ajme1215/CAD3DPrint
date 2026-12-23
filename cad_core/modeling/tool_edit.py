@@ -32,6 +32,7 @@ from cad_core.modeling.features import (
     MeasureFeature,
     MirrorFeature,
     RevolveFeature,
+    ShellFeature,
 )
 from cad_core.modeling.measure import Measurement
 from cad_core.modeling.operations import analyze_shape
@@ -39,18 +40,20 @@ from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.references import FaceRef
 from cad_core.units import Angle, Length
 
-TOOL_KINDS = ("measure", "mirror", "linear_pattern", "circular_pattern")
+TOOL_KINDS = ("measure", "mirror", "linear_pattern", "circular_pattern", "shell")
 #: Tools that copy features or the whole body
 COPY_KINDS = ("mirror", "linear_pattern", "circular_pattern")
 #: Tools that run along / about an axis
 AXIS_KINDS = ("linear_pattern", "circular_pattern")
 DEFAULT_SPACING_MM = 10.0
+DEFAULT_WALL_MM = 2.0
 #: The origin planes offered by the tools that need a plane
 ORIGIN_PLANES = (("XY plane", SketchPlane.XY()), ("XZ plane", SketchPlane.XZ()), ("YZ plane", SketchPlane.YZ()))
 
 #: What to do next while a tool still misses its input
 MSG_TOOL_INPUT = {
     "measure": "Click an edge or a face to measure it; click a second one for the distance between them",
+    "shell": "Click the face(s) to leave open, for example the top",
 }
 
 
@@ -143,6 +146,8 @@ class ToolSession(SolidFeatureSession):
             return LinearPatternFeature(fid, name, Length.from_mm(DEFAULT_SPACING_MM))
         if self.kind == "circular_pattern":
             return CircularPatternFeature(fid, name)
+        if self.kind == "shell":
+            return ShellFeature(fid, name, Length.from_mm(DEFAULT_WALL_MM))
         return MeasureFeature(fid, name)
 
     # -- what the panel shows ---------------------------------------------------------------------------------------
@@ -157,9 +162,7 @@ class ToolSession(SolidFeatureSession):
         return self.kind != "measure"
 
     def missing_input(self) -> str:
-        if self.kind == "measure" and not self.feature.picks:
-            return MSG_TOOL_INPUT["measure"]
-        return ""
+        return MSG_TOOL_INPUT[self.kind] if self.kind in MSG_TOOL_INPUT and not self._picks() else ""
 
     def measurement(self) -> Measurement | None:
         """The result of the last ``update`` of a Measure."""
@@ -270,6 +273,8 @@ class ToolSession(SolidFeatureSession):
                 raise FeatureError(f"click a straight{round_} edge")
             self.feature.axis, self.feature.edge = "edge", ref
             return True
+        if self.kind == "shell":
+            raise FeatureError("click a face, not an edge")
         return self._toggle_pick("edge", index, ref, limit=2)
 
     def click_face(self, index: int) -> bool:
@@ -277,7 +282,7 @@ class ToolSession(SolidFeatureSession):
         if self.kind == "mirror":
             self.feature.plane = self._plane_from_face(index)
             return True
-        return self._toggle_pick("face", index, self._face_pick(index), limit=2)
+        return self._toggle_pick("face", index, self._face_pick(index), limit=2 if self.kind == "measure" else None)
 
     def remove_pick(self, i: int) -> None:
         del self._picks()[i]
@@ -311,7 +316,7 @@ class ToolSession(SolidFeatureSession):
 
     # -- fields -----------------------------------------------------------------------------------------------------
 
-    _MM_FIELDS = ("spacing",)
+    _MM_FIELDS = ("spacing", "thickness")
     _FIELDS = ("name", "suppressed", "sources", "plane", "axis", "reverse", "count", "angle", *_MM_FIELDS)
 
     def set_fields(self, **fields: Any) -> None:

@@ -9,7 +9,13 @@ from typing import Any
 from cad_core.modeling.edge_refs import EdgeRef
 from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.references import FaceRef
-from cad_core.modeling.tool_features import CircularPatternFeature, LinearPatternFeature, MeasureFeature, MirrorFeature
+from cad_core.modeling.tool_features import (
+    CircularPatternFeature,
+    LinearPatternFeature,
+    MeasureFeature,
+    MirrorFeature,
+    ShellFeature,
+)
 from cad_core.sketch.solver import Sketch
 from cad_core.units import Angle, Length
 
@@ -423,6 +429,7 @@ Feature = (
     | MirrorFeature
     | LinearPatternFeature
     | CircularPatternFeature
+    | ShellFeature
 )
 
 
@@ -450,4 +457,6 @@ def feature_from_dict(data: dict[str, Any]) -> Feature:
         return LinearPatternFeature.from_dict(data)
     if ftype == "circular_pattern":
         return CircularPatternFeature.from_dict(data)
+    if ftype == "shell":
+        return ShellFeature.from_dict(data)
     raise ValueError(f"Unknown feature type: {ftype!r}")

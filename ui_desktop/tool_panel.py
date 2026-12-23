@@ -34,7 +34,7 @@ from ui_desktop.solid_panel import PREVIEW_DEBOUNCE_MS
 
 KEYS_HINT = "Enter = OK, Esc = Cancel"
 #: Label of the pick list per tool
-PICK_LABELS = {"measure": "Picked:"}
+PICK_LABELS = {"measure": "Picked:", "shell": "Open faces:"}
 
 
 class ToolPanel(QWidget):
@@ -124,6 +124,7 @@ class ToolPanel(QWidget):
         self._add_row("count", "Count:", self.spin_count)
         self.spins: dict[str, QDoubleSpinBox] = {}
         self._add_length("spacing", "Spacing:", "From one to the next")
+        self._add_length("thickness", "Wall thickness:", "Measured to the inside: the outside stays as it is")
         self.spin_angle = QDoubleSpinBox(self)
         self.spin_angle.setDecimals(2)
         self.spin_angle.setRange(0.01, 360.0)
@@ -230,6 +231,10 @@ class ToolPanel(QWidget):
         self.chk_reverse.setChecked(f.reverse)
         self.spin_count.setValue(f.count)
         self.spin_angle.setValue(f.angle.degrees)
+
+    def _load_shell(self, session: ToolSession) -> None:
+        self._show_rows("picks", "thickness")
+        self._load_length("thickness", session.feature.thickness)
 
     def show_axis(self, session: ToolSession) -> None:
         """The axis list with the session's axis selected (after a click on an edge)."""
@@ -355,7 +360,8 @@ class ToolPanel(QWidget):
 
     def focus_value(self) -> None:
         """The tool's main number takes the focus, its text selected."""
-        spin = {"linear_pattern": self.spin_count, "circular_pattern": self.spin_count}.get(self.kind)
+        spin = {"linear_pattern": self.spin_count, "circular_pattern": self.spin_count,
+                "shell": self.spins["thickness"]}.get(self.kind)
         if spin is not None:
             spin.setFocus(Qt.FocusReason.OtherFocusReason)
             spin.selectAll()

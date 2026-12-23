@@ -20,6 +20,7 @@ from cad_core.modeling.features import (
     MirrorFeature,
     OperationType,
     RevolveFeature,
+    ShellFeature,
     SketchFeature,
 )
 from cad_core.modeling.hole_ops import HoleBuild, build_hole, hole_centers
@@ -87,6 +88,7 @@ __all__ = [
     "PartDocument",
     "RevolveFeature",
     "ShapeMetrics",
+    "ShellFeature",
     "SketchFeature",
     "SketchPlane",
     "analyze_shape",

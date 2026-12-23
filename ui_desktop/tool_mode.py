@@ -25,11 +25,12 @@ TOOL_MENU: dict[str, tuple[str, str]] = {
     "mirror": ("Mirror...", "Choose what to copy and the mirror plane, or click a flat face to mirror about it"),
     "linear_pattern": ("Linear Pattern...", "Choose what to copy, the direction (or click a straight edge), count and spacing"),
     "circular_pattern": ("Circular Pattern...", "Choose what to copy, the axis (or click an edge: a round one gives its centre), count and angle"),
+    "shell": ("Shell...", "Hollow the part: click the face(s) to leave open and type the wall thickness"),
 }
 #: What a tool picks on the model: "auto" (edges and faces), "face" or "edge"
-PICK_MODES = {"measure": "auto", "mirror": "face", "linear_pattern": "edge", "circular_pattern": "edge"}
+PICK_MODES = {"measure": "auto", "mirror": "face", "linear_pattern": "edge", "circular_pattern": "edge", "shell": "face"}
 #: Tools that need a body to start
-NEED_BODY = ("measure", "mirror", "linear_pattern", "circular_pattern")
+NEED_BODY = ("measure", "mirror", "linear_pattern", "circular_pattern", "shell")
 
 
 class ToolModeMixin:

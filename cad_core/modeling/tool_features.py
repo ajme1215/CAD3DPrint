@@ -188,3 +188,37 @@ class CircularPatternFeature:
             body_name=data.get("body_name", "Main"),
             suppressed=bool(data.get("suppressed", False)),
         )
+
+
+@dataclass(slots=True)
+class ShellFeature:
+    """The body hollowed with walls of ``thickness``, measured to the inside; the picked faces (``picks``) are open."""
+
+    id: str
+    name: str
+    thickness: Length
+    picks: list[FacePick] = field(default_factory=list)
+    body_name: str = "Main"
+    suppressed: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "type": "shell",
+            "id": self.id,
+            "name": self.name,
+            "thickness": self.thickness.to_dict(),
+            "faces": [p.to_dict() for p in self.picks],
+            "body_name": self.body_name,
+            "suppressed": self.suppressed,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ShellFeature:
+        return cls(
+            id=data["id"],
+            name=data["name"],
+            thickness=Length.from_dict(data["thickness"]),
+            picks=[FacePick.from_dict(p) for p in data.get("faces") or []],
+            body_name=data.get("body_name", "Main"),
+            suppressed=bool(data.get("suppressed", False)),
+        )
