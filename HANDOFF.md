@@ -7,15 +7,21 @@ state, the code map, known issues and the roadmap.
 
 ## 0. Cold-start checklist
 1. Read `GEMINI.md` (hard rules) and this file.
-2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`8315 passed`** expected (~7.7k of them are the generated click matrix).
+2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`8502 passed`** expected (~7.7k of them are the generated click matrix).
    The generated sets (`test_sketch_click_matrix`, `test_sketch_random_actions`) carry the `slow` marker:
-   `-m "not slow"` gives a quick check while iterating (628 tests, 7687 deselected), but the full `pytest -v` is what must pass before a commit.
+   `-m "not slow"` gives a quick check while iterating (814 tests, 7688 deselected), but the full `pytest -v` is what must pass before a commit.
    On Linux some OCR photo tests fail, depending on the Tesseract version, as they did before this work: `5988` and `5991` in `test_label_reading`
    on one machine; `5992` and `5991` there plus `test_harness_settings_routing_and_non_ai_fallback` with Tesseract 5.5.6 (2026-12-22).
-3. **Current state:** the **Base Drawing Studio** (local AI drawing ingest, phases A to D) is finished and tested on
-   the branch `claude/project-thread-rojqvr` and waits for the owner's **hand test on Windows** (real download, real GPU
-   speed). Phase 3B run 1 is approved and on `origin/main` (`17d8e9c`).
-   **Next task after the hand test:** Phase 3B run 2 — hole wizard + fillet / chamfer on picked edges (§6 "NEXT").
+3. **Current state / resume point:** the branch **`holes-and-edges`** (2026-12-22) joins two finished pieces of work, and
+   each waits for the owner's hand test. It is **not pushed**:
+   - **Phase 3B run 2** (hole wizard; fillet / chamfer on picked edges), merged from `origin/wip-untested`: §4 "Hand-test
+     checklist — Phase 3B run 2".
+   - The **Base Drawing Studio** (local AI drawing ingest, phases A to D) from `claude/project-thread-rojqvr`: **hand test on
+     Windows** (real download, real GPU speed).
+
+   Phase 3B run 1 (Extrude, Revolve, face sketches) was hand-tested, approved 2026-12-07 and is on `origin/main` (`17d8e9c`).
+   If the owner approves run 2: push the branch. If the owner reports problems: fix them in small commits (suite green
+   first), then hand test again. **Next task after that:** Phase 3B run 3 (§6 "NEXT"); propose a design to the owner before building.
    Local AI help in the CAD section is allowed now but not designed yet: propose a design to the owner first.
    **Never commit to `main` or push it without the owner's approval.**
 
@@ -30,6 +36,10 @@ state, the code map, known issues and the roadmap.
   (interface skeleton + pre-3B fixtures), slices S1 solid ops (`380e407`, `83ab483`), S2 face references + rebuild
   (`522e7cb`, `d81b73b`, `d1a0804`), S3 feature editing UI (`3fafff5`, `2edb190`), merge `e291c80`, then the
   integration tests + docs commit `17d8e9c`.
+- **Phase 3B run 2 (team mode) — on `origin/wip-untested`, merged into `holes-and-edges`, awaiting the owner's hand test:** step 0 `823156b`
+  (interface skeleton), slices S1 hole geometry (`e544fa8`), S2 edge references + picked-edge fillet / chamfer
+  (`6c919f4`), S3 sessions (`a21e528`), S4 UI (`cf6ba40`), lead checkpoint `7a5cf36` (fixes + integration tests),
+  merge `414290f`, S2 fix round 3 `6c919f4` (hole-rim fallback only for hole rims), then the docs commit.
 - **Base Drawing Phase A (committed & pushed to `origin/main` as `2ccd345`):** updated project rules (`GEMINI.md`, `CLAUDE.md`, `README.md`, `HANDOFF.md`, `.gitignore`) and added GUI-free `sketch_ingest/local_ai/` (`catalog.py`, `hardware.py`, `downloader.py`, `runtime.py`, `settings.py`, `__init__.py`) plus offline tests in `tests/test_local_ai.py`. Zero new pip dependencies; `pyproject.toml` untouched.
 - **Base Drawing Phase B (committed & pushed to `origin/main` as `f330f5b`):** enhanced `sketch_ingest/preprocess.py` (vertical ruled-line suppression, `detect_ruled_orientation_deg`, `rotate_image_cw`, `segment_candidate_views`), added `sketch_ingest/blueprint.py` (unified 2.5D + multi-view `DrawingBlueprint`, orthographic reconciliation, deterministic verifier, `IngestResult` adapter), added `sketch_ingest/vlm_harness.py` (4-stage Set-of-Mark VLM harness + zoomed-crop re-read + non-AI fallback adapter), exported via `sketch_ingest/__init__.py`, and added offline tests in `tests/test_drawing_blueprint.py`.
 - **Base Drawing Phase C (committed & pushed to `origin/main` as `baf4ec4`):** added optional `corner_styles` + `_emit_profile_loop` fillet/chamfer arc/bevel rendering in `sketch_ingest/blueprint.py`, created GUI-free `sketch_ingest/design_variants.py` (V1–V4 variants, fastener clearance table, symmetry/wall-margin/thickness/fillet/chamfer suggestions, metrics, `VariantStudioBundle`), exported Phase C symbols in `sketch_ingest/__init__.py`, and added unit tests in `tests/test_design_variants.py`.
@@ -72,9 +82,12 @@ state, the code map, known issues and the roadmap.
   board is a `mitered_board` profile: long edge, width, and a short edge that follows from them, also after an edit. The owner's sheet
   reads right live with 8B (8 s, one question), and in all 30 replayed picture sizes with 8B and with 4B. `tests/test_corner_reader.py` draws
   its own desk. **Not read yet** from the same set of sketches: small frame, leg, front view.
-- **Tests:** **8356 tests** after the desk top reader, the Wayland start fix (`use_x11_for_the_3d_view` in `ui_desktop/app.py`: VTK needs X11
+- **Tests:** **8502 tests** on `holes-and-edges`, the merge of run 2 with the drawing studio work (2026-12-22, Linux: 8499 passed, the 3 known OCR
+  photo tests failed as before; not run on Windows).
+  **8356 tests** after the desk top reader, the Wayland start fix (`use_x11_for_the_3d_view` in `ui_desktop/app.py`: VTK needs X11
   windows) and the Feature History crash fix (2026-12-22, Linux: 8353 passed, 3 OCR photo tests failed as before; not run on Windows).
-  **8315 tests** after the long-part work (2026-12-22, Linux: all passed but the 2 known `test_label_reading` ones). **8288 tests** with the Base Drawing Studio (2026-12-22, Linux: 8286 passed, the 2 known `test_label_reading` ones failed; not run on Windows yet). **`8182 passed`** after Phase 3B run 1 (`test_solid_ops`, `test_face_refs`, `test_rebuild_3b`,
+  **8315 tests** after the long-part work (2026-12-22, Linux: all passed but the 2 known `test_label_reading` ones). **8288 tests** with the Base Drawing Studio (2026-12-22, Linux: 8286 passed, the 2 known `test_label_reading` ones failed; not run on Windows yet). **`8328 passed`** after Phase 3B run 2 on its own branch (`test_hole_ops`, `test_edge_refs`,
+  `test_feature_edit_run2`, `test_ui_run2`, `test_run2_integration`). **`8182 passed`** after Phase 3B run 1 (`test_solid_ops`, `test_face_refs`, `test_rebuild_3b`,
   `test_feature_edit`, `test_ui_solids`, `test_solids_integration`). **`8039 passed`** after the **hardening pass** (313 before it: + `test_sketch_click_matrix` ~7.7k generated cases, `test_sketch_random_actions`, `test_dimension_pick_pairs`, `test_crash_guard`, `test_review_fixes`). (286 after the fix round; the label-reading work added `test_label_reading` 27. 226 after 3A.5; the fix round added `test_handtest_fixes` 21, `test_sketch_commands`
   27, `test_ui_discoverability` 9, `test_import_drive_mode` 7, plus the ingest scoop-shim test). Usually ~15–21 s;
   during the fix round every full run took **4–5 min** (the slow process-launch state, §5 item 4).
@@ -129,7 +142,20 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
       messages (other exceptions are logged and summarised).
     - `modeling/feature_edit.py` — `SolidFeatureSession` (create / edit an Extrude or Revolve on a copy of the
       document, preview, commit = one undo step, cancel = nothing), `axis_choices`, depth-arrow math
-      (`drag_distance`, `arrow_hit`), `sketch_profile_anchor`, `describe_face_ref`.
+      (`drag_distance`, `arrow_hit`), `sketch_profile_anchor`, `describe_face_ref`. Run 2: also Hole / Fillet /
+      Chamfer (`kind`), picked edges (`toggle_edge`, `add_face_edges`, `pickable_edge_indices`, `edge_labels`),
+      click placement on a face (`set_placement_face`, `add_center_world`; the positions become a face-linked
+      sketch inserted with the hole), presets (`apply_preset`, `preset_state`), `pick_shape()` (the shape the
+      viewport shows and picks on), `missing_input()`.
+    - `modeling/hole_standards.py` (run 2) — ISO metric M2–M8 presets: clearance close / normal / loose, tap
+      drill, heat-set insert; counterbore / countersink seats (`hole_preset`, `preset_fields`, `preset_matches`).
+    - `modeling/hole_ops.py` (run 2) — `build_hole` (revolved half-section tools at the sketch's circle centres
+      and points; simple / counterbore / countersink, blind / through all, drill point), `hole_centers`,
+      `validate_hole`, `describe_hole`. Holes that miss the body are skipped with a warning.
+    - `modeling/edge_refs.py` (run 2) — `EdgeRef` (the two faces' `FaceRef`s + curve type + pick-time points /
+      radius) and `resolve_edge_refs` (rules 1–4: both faces linked → shared edge; one face linked → matching
+      curve on it, moved with the face, then — for a hole rim only — the concentric hole rim nearest in radius;
+      geometry fallback; ambiguous = missing, never a guess), `edge_ref_from_pick`, `describe_edge_ref`.
   - `sketch/entities.py`, `constraints.py`, `solver.py` — sketch model and the bounded `least_squares` solver
     (`solve()`, `analyze_dof()`, `fully_constrained_entity_ids()`); `wire_builder.py` — sketch → OCP wires / faces.
   - **Shared sketch modules** (used by both the import dialog and sketch mode):
@@ -184,7 +210,9 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
   - `sketch_import_dialog.py` — Phase 2 import & review dialog (+ import mode choice, Edit in Sketch Mode).
   - `solid_panel.py` (3B) — `SolidFeaturePanel`, the Extrude / Revolve property dock (tabbed with the Inspector);
     `main_window.py` adds the Solid menu / toolbar, `sketch_state == "feature"`, the up-to-face pick and the depth
-    arrow wiring; `viewport.py` the tinted preview and the draggable arrow.
+    arrow wiring; `viewport.py` the tinted preview and the draggable arrow. Run 2: the Hole and Fillet / Chamfer
+    pages of the same panel; `viewport.py` edge picking / hover / picked-edge highlight on the session's pick model
+    (`pick_entity`, `set_picked_edges`, `hover_edge_filter`).
   - `drawing_studio_dialog.py` (Base Drawing Studio, `Ctrl+Shift+I`), `local_ai_settings_dialog.py` (AI toggle, warning,
     downloads), `worker_utils.py` (closing a window without killing its running thread).
 - **`tests/`** — `test_units`, `test_sketch_solver`, `test_modeling`, `test_print_export`, `test_sketch_ingest`,
@@ -193,7 +221,8 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
   `test_ui_sketch_pro` (offscreen 3A.5), `test_handtest_fixes` (fix round A–B), `test_sketch_commands` (GUI-free C),
   `test_ui_discoverability` (offscreen C), `test_import_drive_mode` (D); 3B: `test_solid_ops` (S1),
   `test_face_refs` + `test_rebuild_3b` (S2), `test_feature_edit` + `test_ui_solids` (S3), `test_solids_integration`
-  (cross-slice, pre-3B files, STL); studio: `test_local_ai`, `test_drawing_blueprint`, `test_design_variants`,
+  (cross-slice, pre-3B files, STL); run 2: `test_hole_ops` (S1), `test_edge_refs` (S2), `test_feature_edit_run2`
+  (S3), `test_ui_run2` (S4), `test_run2_integration` (cross-slice); studio: `test_local_ai`, `test_drawing_blueprint`, `test_design_variants`,
   `test_sketch_reader`, `test_bar_reader`, `test_corner_reader`, `test_ui_drawing_studio`; `conftest.py` (QSettings isolation); photos and the pre-3B project files
   (`pre3b_*.cadproj.json` + `pre3b_expected.json`, saved by `1883db6`) in `tests/fixtures/`.
 
@@ -299,7 +328,7 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
 - **Test changes:** the start document is now empty, so `test_ui_smoke` and two `test_ui_sketch_mode` tests load the
   mounting bracket explicitly; their assertions are unchanged.
 
-### Hardening pass before Phase 3B (not pushed; awaiting owner hand test)
+### Hardening pass before Phase 3B (hand-tested 2026-12-06 and pushed)
 Goal: the sketcher never ends up broken or red from normal clicking. Commits `445f3ca` .. HEAD.
 - **Dimension tool pairs (hand-test bug):** circle then line went red (it dimensioned the line on its own).
   Now, while the first pick's value is still open, a second curve turns the pick into a distance with circles /
@@ -370,6 +399,77 @@ review (a second Claude reviewer: the `gemini` CLI now reports "This client is n
   single full circle of r ≤ 1 inward (a drafted M2 hole / 2 mm pin) — full circles are now offset analytically, with
   a subprocess regression test. Booleans with `SameParameter` mutated the caller's sketch faces in the drafted path —
   each drafted half works on a copy.
+
+### Phase 3B run 2 — Hole wizard, fillet / chamfer on picked edges (team mode; merged into `holes-and-edges`, awaiting hand test)
+Four parallel slices on a step-0 skeleton (`823156b`), each peer-reviewed and fixed, plus a combined-diff review run
+twice (before and after the fix rounds; a second Claude reviewer stood in: the `gemini` CLI now says "This client is
+no longer supported for Gemini Code Assist for individuals" and points to Google's Antigravity).
+- **Hole** (Solid → Hole... or **H**): type **Simple / Counterbore / Countersink**, **Size** M2 / M2.5 / M3 / M4 / M5
+  / M6 / M8 and **Fit** clearance close / normal / loose, tap drill, heat-set insert fill in the diameter and seat
+  (typing a value makes it "custom"); extent Blind (depth, optional drill point) / Through All; direction (a hole on a
+  face goes into the body by default). **Positions:** the selected sketch's circle centres and points (else the
+  latest unused sketch with some), or **click placement**: Pick Face, then click on the face to add positions
+  (Remove Last / Clear); they are saved as a face-linked sketch, so the holes follow the face. Holes that miss the
+  body are skipped with an amber warning.
+- **Fillet** (Solid → Fillet... or **F**) / **Chamfer** (Solid → Chamfer..., equal distance only): click edges to add
+  / remove them, click a face to add all its edges; the list names each edge in words ("Extrude 1 side / Extrude 1
+  end_cap"); live preview. Seam edges (the hidden join line of a cylinder) can't be picked. Inspector "Add Fillet /
+  Chamfer on Edge" opens the same panel with that edge.
+- **Picked edges follow the model:** an edge is saved as the two faces it joins (`EdgeRef`) and found again after
+  upstream changes (distance, direction, hole size / type). If it can't be found unambiguously it is **skipped with
+  a warning** (or the feature fails when none is left) — never moved to a different edge. Older index-based fillets
+  still load and build as before.
+- Same panel rules as run 1: Enter = OK, Esc = Cancel, OK = one undo step, OK without a change = none; the toolbar
+  Pick box is locked while the panel is open. Double-click a Hole / Fillet / Chamfer in Feature History to edit it.
+- **Lead fixes at the merge:** a refused fillet / chamfer names the edges in words ("Could not round any of the 2
+  edges at radius 45 mm: Extrude 1 side (Line 6) / side (Line 7); … (try a smaller radius)");
+  `references._profile_center` gave only the last loop's centroid for a multi-loop sketch (now area-weighted, with
+  a regression test).
+
+### Hand-test checklist — Phase 3B run 2 (for the owner)
+Start: `.\.venv\Scripts\python.exe -m ui_desktop.app`. Units mm (toolbar "Units").
+**A. Plate**
+1. Sketch → New Sketch on XY Plane. Press `R`, click near (0, 0), then near (60, 40). Click **Finish Sketch**.
+2. Press `E`, type `8`, press **Enter**. Expect a 60 x 40 x 8 plate.
+**B. Hole by click placement**
+3. Click on empty background (nothing selected), press `H`. The Feature tab opens on "Hole 1 (new)".
+4. The panel is already waiting for a face ("Picking... (Esc stops)"): click the plate's top face. This first click only
+   chooses the face ("0 positions - click to add"). Then click it 3 times at different spots: 3 positions, and an
+   orange (cut) preview hole at each click.
+5. **Remove Last**: back to 2 positions.
+6. Type: **Counterbore**; Size **M3**; Fit **clearance (normal)**. Expect diameter 3.400, counterbore 6.500 x 3.300.
+7. Extent **Through All**. Press **Enter**. Expect "Hole 1" (and a new sketch) in Feature History, holes through
+   the plate with counterbores at the top; status bar "Cut 2 hole(s), diameter 3.400 mm".
+8. Ctrl+Z once: both the hole and its sketch go. Ctrl+Y: back.
+**C. Presets and custom values**
+9. Double-click "Hole 1". Change Size to **M5**: diameter 5.500, counterbore 9.500 x 5.400. Change Fit to
+   **heat-set insert**: diameter 6.400 and depth 10.500 (the depth is used when Extent is Blind;
+   set Extent **Blind** to see it). Press **Esc**: nothing changes (still M3 through).
+10. Double-click "Hole 1", type diameter `4`, press **Enter**. The Inspector's Preset row says "custom (was M3
+    clearance (normal))".
+11. Double-click "Hole 1", Type **Simple**, then back to **Counterbore**: the counterbore values return. Press
+    **Enter**; Ctrl+Z should undo only the diameter change from step 10 (no extra step).
+**D. Fillet and chamfer**
+12. Press `F`. Hover a top edge of the plate (it highlights), click it, click another one. Expect 2 entries in the
+    Edges list and a live rounded preview. Type radius `3`, press **Enter**.
+13. Change Display to **Shaded** (no edges drawn), press `F` again: edges still highlight under the mouse and are
+    pickable. Hover a hole's wall: its vertical seam line does NOT highlight. Press **Esc**.
+    Then Solid → **Chamfer...**, click the top rim of one counterbore, distance `0.5`, **Enter**.
+14. Click a face (not an edge) in a fillet panel (press `F`): all its edges are added. **Clear**, then **Esc**.
+**E. Edges follow the model**
+15. Double-click "Extrude 1", change the distance to `12`, **Enter**. Fillet and chamfer stay on the same edges at the
+    new top; no amber warning. Then back to `8`.
+16. Double-click "Hole 1", Size **M4**, **Enter**. The chamfer moves to the bigger rim (no warning).
+17. Double-click "Extrude 1", Direction **Reverse**, **Enter**. The plate goes below the grid; holes, fillet and
+    chamfer follow (known: click-placed holes mirror across the face sketch's X axis, as run-1 face sketches do).
+    Expect no edge rounded that you did not pick; a skipped edge would show an amber warning. Ctrl+Z.
+18. Make the fillet fail on purpose: double-click "Fillet 1", radius `45`. Expect a red message naming the edges in
+    words and "try a smaller radius". **Esc**.
+**F. Save / load / export**
+19. File → Save As… `run2.cadproj.json`, File → New, File → Open it: same part, Feature History OK, no warnings.
+20. **Validate Mesh**: watertight, manifold. **Export .STL** and open it in your slicer: holes, counterbores,
+    fillet and chamfer present.
+21. Open an older project (run 1 era): loads and builds as before.
 
 ### Hand-test checklist — Phase 3B run 1 (for the owner)
 Start: `.\.venv\Scripts\python.exe -m ui_desktop.app`. "Status bar" = the line at the very bottom (size, volume).
@@ -496,9 +596,25 @@ Start: `.\.venv\Scripts\python.exe -m ui_desktop.app`.
     viewport handle (angle is typed). New body: the viewport shows the last active body only (pre-existing rebuild
     behaviour: `BuildResult.shape` is the active body). The Feature panel is not in View → panels. Inspector edits
     of solids have no preview (use the panel).
+12. **3B run 2 limitations:** chamfer is equal-distance only (two-distance / distance-angle are in the backlog).
+    Holes are cut at sketch circle centres / points only (no hole on a non-planar face; Pick Face refuses it). The
+    stricter validity check after fillet / chamfer refuses results OpenCascade marks invalid (plain message). Picked
+    edges: a hole's rim is found again after a size / type change only if the picked circle was a hole rim (its
+    centre is off the face's material) and the concentric circle on that face nearest in radius is again a hole rim
+    (a tie, or a suppressed / deleted hole → reported missing; an outer rim is never taken instead). Edges of faces made only by a fillet /
+    chamfer / boolean have no face links and rely on the geometry fallback. Changing the edge set of an older
+    index-based fillet turns it into a picked one and drops any seam index it named. The hole count in the panel /
+    Inspector is a number of positions; how many were actually cut is in the status ("Cut N hole(s)", amber if some
+    miss the body). A concave fillet's highlighted edge can hide behind the preview. UI picking is tested offscreen by
+    driving the selection handler; real-window picking is only covered by the hand test. The rebuild's "Filleted N
+    edge(s)" of an older index-based fillet counts seam indices the panel leaves out. The panel's pick model and
+    hover filter are set when the panel opens (a body change mid-session is not re-shown).
+    **Behaviour change from the `_profile_center` fix:** a saved document whose extruded profile has several
+    separate loops, with a face sketch on a cap that has since flipped (Normal → Reverse), places that sketch's
+    content differently than before (the flip pivots on the true area centroid now, not the last loop's).
 9. **Sketch-mode limitations left after 3A.5:** while editing an existing sketch the full current model is shown (not rolled back to before the sketch); the plane grid is hard to see through a solid whose face lies exactly on the sketch plane (the sketch itself is always visible via the overlay layer). Patterns are plain copies (count / spacing not editable afterwards — linked patterns are in 3B). Trim / extend work on lines, arcs and circles only (not ellipses / splines); the circular-pattern center is the sketch origin when chosen through the dialog. Glyphs are laid out in mm, so they re-space on the next edit after a zoom, not during it. The interaction is covered by offscreen tests and a real-VTK smoke run, but has not been tried by hand on a high-DPI screen.
 10. **Fix-round limitations:** the right-click menu decides "fits" by reference types (plus: no H / V again on a line that already has one); a fitting constraint can still be refused by the solver as redundant / conflicting (reported in the panel as before). Drive-mode import leaves hole *positions* free (only their diameters are dimensioned): add position dimensions in the sketcher if they matter. Drive mode is not the API default (`ingest_to_part_document` keeps `"proportional"` so older callers / tests are unchanged). The tool panel takes 2 rows (~160 px) at 1380 px width; on very small screens it takes 3. A long command-line prompt is clipped (full text in its tooltip). The 3D view stays orbit-free only while sketching (right-drag pans there).
-12. **Fixed (2026-12-22): unticking a body in Feature History could crash the app.** The tick box rebuilt the tree while Qt was
+13. **Fixed (2026-12-22): unticking a body in Feature History could crash the app.** The tick box rebuilt the tree while Qt was
     still handling the ticked row. `FeatureTreeWidget.show_body_state` now changes the existing row (`tests/test_body_visibility.py`).
     Rule: never call `refresh` from an `itemChanged` signal of the same tree.
 
@@ -515,20 +631,20 @@ Start: `.\.venv\Scripts\python.exe -m ui_desktop.app`.
   ("Use Suggested Value" in the review dialog; `SketchToCadBinder` ignores such reads). Results: §5 item 6.
 - **Phase 3B run 1 — Done (hand-tested, approved 2026-12-07, pushed):** items 1 (Extrude) and 2
   (Revolve) plus §5 item 8 (face sketches follow their face). See §4.
-- **NEXT — Phase 3B run 2** (team mode, CLAUDE.md): items 3 (**hole wizard** on a face: simple / counterbore /
-  countersink, M3–M8 clearance and tap sizes, heat-set insert presets) and 4 (**fillet and chamfer on picked edges**
-  with live preview), reusing `SolidFeatureSession`, the Feature panel, the preview and `FaceRef`. Edge references
-  will need the same treatment faces got (edges are still picked by index today). Then run 3: items 5 (**Shell**,
-  **Mirror / Linear / Circular pattern** of features) and 6 (**Measure** tool, **reference planes**: offset, through
-  3 points). Every feature: editable from the history tree, rebuilds downstream, a clear error, undo works. Also
-  from 3A.5: **linked sketch patterns** (editable count / spacing) and rolling the model back while editing an older
-  sketch (§5 item 9).
+- **Phase 3B run 2 — merged into `holes-and-edges`, awaiting the owner's hand test:** items 3 (**hole wizard**:
+  simple / counterbore / countersink, M2–M8 clearance / tap / heat-set insert presets, click placement on a face) and
+  4 (**fillet / chamfer on picked edges** with live preview and persistent edge references). See §4.
+- **NEXT — Phase 3B run 3** (after run 2 is approved and pushed; team mode): items 5 (**Shell**, **Mirror / Linear /
+  Circular pattern** of features) and 6 (**Measure** tool, **reference planes**: offset, through 3 points). Every
+  feature: editable from the history tree, rebuilds downstream, a clear error, undo works. Also from 3A.5: **linked
+  sketch patterns** (editable count / spacing) and rolling the model back while editing an older sketch (§5 item 9).
 - **Base Drawing Studio & Local AI Harness (active):**
   - **Phase A (committed & pushed to `origin/main` as `2ccd345`):** managed local-only `llama-server` + quantized `Qwen3-VL` GGUF engine in `sketch_ingest/local_ai/` (`catalog.py`, `hardware.py`, `downloader.py`, `runtime.py`, `settings.py`), strictly `127.0.0.1` loopback, persistent opt-in with AI Disclosure & Accuracy Warning, OpenCV + Tesseract retained as non-AI fallback.
   - **Phase B (committed & pushed to `origin/main` as `f330f5b`):** `sketch_ingest/preprocess.py` (vertical ruled-line cleanup, orientation & view segmentation helpers), `sketch_ingest/blueprint.py` (`DrawingBlueprint`, reconciliation, verifier, `IngestResult` adapter), `sketch_ingest/vlm_harness.py` (4-stage Set-of-Mark VLM harness + non-AI fallback adapter), and `tests/test_drawing_blueprint.py`.
   - **Phase C (committed & pushed to `origin/main` as `baf4ec4`):** `sketch_ingest/design_variants.py` (V1–V4 drawing versions & 3D-print practical suggestions engine), `corner_styles` fillet/chamfer emission in `sketch_ingest/blueprint.py`, package exports in `sketch_ingest/__init__.py`, and `tests/test_design_variants.py`.
   - **Phase D (WIP, committed & pushed to `origin/main` as `c17cb03` — untested beyond import check):** `sketch_ingest/studio_render.py` (GUI-free 2D blueprint SVG renderer), `ui_desktop/local_ai_settings_dialog.py` (opt-in toggle, AI Disclosure & Accuracy Warning, hardware detection, SHA-256-verified downloads), `ui_desktop/drawing_studio_dialog.py` (Base Drawing Studio workbench), and `ui_desktop/main_window.py` menu/toolbar integration. **Remaining:** write `tests/test_ui_drawing_studio.py`, run tests, review/fix known caveats (incl. preserving `cross_view_mismatch` conflicts on edits), and build look-over SVG/HTML/screenshot preview — see `docs/SESSION_LOG.md`.
 - **Backlog** (not scheduled):
+  - **Chamfer types** — two distances, and distance + angle (run 2 has equal distance only).
   - **IMG_5988 gapped-outline detection** — its outline has pen gaps and is not vectorized, so its labels have nothing
     to bind to (§5 item 6).
   - **Decide on removing `pytesseract` from `pyproject.toml`** — no longer imported (Tesseract runs as a batched

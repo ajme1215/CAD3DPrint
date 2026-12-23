@@ -1,6 +1,7 @@
 """3D B-Rep modeling features, operations, and parametric PartDocument."""
 
 from cad_core.modeling.document import BuildResult, FeatureBuildStatus, PartDocument
+from cad_core.modeling.edge_refs import EdgeRef, EdgeResolution, edge_ref_from_pick, resolve_edge_refs
 from cad_core.modeling.features import (
     BooleanFeature,
     BooleanOp,
@@ -11,10 +12,13 @@ from cad_core.modeling.features import (
     ExtrudeFeature,
     Feature,
     FilletFeature,
+    HoleFeature,
+    HoleType,
     OperationType,
     RevolveFeature,
     SketchFeature,
 )
+from cad_core.modeling.hole_ops import HoleBuild, build_hole, hole_centers
 from cad_core.modeling.operations import (
     EdgeInfo,
     FaceInfo,
@@ -53,6 +57,8 @@ __all__ = [
     "BuildResult",
     "ChamferFeature",
     "EdgeInfo",
+    "EdgeRef",
+    "EdgeResolution",
     "EdgeSelector",
     "ExtrudeDirection",
     "ExtrudeExtent",
@@ -66,6 +72,9 @@ __all__ = [
     "Feature",
     "FeatureBuildStatus",
     "FilletFeature",
+    "HoleBuild",
+    "HoleFeature",
+    "HoleType",
     "OperationType",
     "PartDocument",
     "RevolveFeature",
@@ -78,14 +87,18 @@ __all__ = [
     "boolean_common",
     "boolean_cut",
     "boolean_fuse",
+    "build_hole",
+    "edge_ref_from_pick",
     "extrude_face_matchers",
     "extrude_faces",
     "extrude_profile",
     "get_indexed_edges",
     "get_indexed_faces",
+    "hole_centers",
     "identify_faces",
     "inspect_edge",
     "inspect_face",
+    "resolve_edge_refs",
     "resolve_plane",
     "revolve_face_matchers",
     "revolve_faces",
