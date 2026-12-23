@@ -61,6 +61,7 @@ from cad_core.modeling.hole_standards import FITS, preset_matches
 from cad_core.modeling.operations import inspect_edge, inspect_face
 from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.references import FaceRef
+from cad_core.modeling.tool_edit import TOOL_KINDS
 from cad_core.sketch.annotations import dimension_at, entities_in_polygon, glyph_at
 from cad_core.sketch.commands import (
     DIMENSION_TITLES,
@@ -115,6 +116,7 @@ from ui_desktop.sketch_import_dialog import SketchImportDialog
 from ui_desktop.sketch_mode import HudWidget, InlineValueEditor, ShortcutsDialog, SketchOverlay, SketchPanel
 from ui_desktop.sketch_ui import CommandLine, HoverTip, QuickTipsPanel, SketchRibbon, command_icon
 from ui_desktop.solid_panel import SolidFeaturePanel
+from ui_desktop.tool_mode import ToolModeMixin
 from ui_desktop.viewport import CadViewportWidget, SelectionInfo
 
 # Screen-pixel pick / snap tolerance in sketch mode (same as the import dialog's draw tools).
@@ -165,7 +167,7 @@ class DocumentSnapshot:
     label: str = field(default="", compare=False)
 
 
-class CadMainWindow(QMainWindow):
+class CadMainWindow(ToolModeMixin, QMainWindow):
     """Standalone parametric CAD main window."""
 
     def __init__(self, *, init_vtk: bool = True) -> None:
@@ -243,6 +245,7 @@ class CadMainWindow(QMainWindow):
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.feature_dock)
         self.tabifyDockWidget(self.inspector_dock, self.feature_dock)
         self.feature_dock.hide()
+        self._init_tool_mode()  # stage 2 tools: Measure, ... (ui_desktop/tool_mode.py)
         self.inspector_dock.raise_()
         # View state (not part of the document / undo): hidden bodies and hidden finished sketches
         self.hidden_bodies: set[str] = set()
@@ -543,6 +546,7 @@ class CadMainWindow(QMainWindow):
         self.addAction(self.act_hole)
         self.addAction(self.act_fillet)
         self._sketch_locked.extend([self.act_hole, self.act_fillet, self.act_chamfer])
+        self._add_tool_actions(solid_menu)
 
         # Single-key sketch shortcuts (enabled only while sketching; typing into editors is unaffected)
         self.sketch_shortcut_actions: dict[str, QAction] = {}
@@ -793,6 +797,9 @@ class CadMainWindow(QMainWindow):
         self.feature_dock.setVisible(self.sketch_state == "feature")
         if self.sketch_state == "feature":
             self.feature_dock.raise_()
+        self.tool_dock.setVisible(self.sketch_state == "tool")
+        if self.sketch_state == "tool":
+            self.tool_dock.raise_()
         self.ribbon_dock.setVisible(self.sketch_state == "editing")
 
     def displayed_body_names(self) -> list[str]:
@@ -825,6 +832,7 @@ class CadMainWindow(QMainWindow):
     def load_document(self, doc: PartDocument) -> None:
         if self.sketch_state == "feature":
             self.cancel_solid_feature()
+        self.cancel_tool()
         if self.sketch_state != "idle":
             self._exit_sketch_mode()
         self.hidden_bodies.clear()
@@ -949,6 +957,9 @@ class CadMainWindow(QMainWindow):
     def _on_entity_selected(self, sel: SelectionInfo) -> None:
         if self.sketch_state == "pick_face":
             self._on_face_picked_for_sketch(sel)
+            return
+        if self.sketch_state == "tool":
+            self.tool_click(sel)
             return
         if self.sketch_state == "feature":
             # the panel is open: an "Up to face" pick, hole placement and fillet / chamfer edge picking use the
@@ -1259,6 +1270,8 @@ class CadMainWindow(QMainWindow):
         feat = self.document.get_feature(feature_id)
         if isinstance(feat, SketchFeature):
             self.edit_sketch(feature_id)
+        elif kind_of(feat) in TOOL_KINDS:
+            self.edit_tool(feature_id)
         elif kind_of(feat) is not None:  # Extrude / Revolve / Hole / Fillet / Chamfer
             self.edit_solid_feature(feature_id)
 
@@ -1406,6 +1419,8 @@ class CadMainWindow(QMainWindow):
             return "Sketch on Face: click a planar face of the model (Esc cancels)."
         if self.sketch_state == "feature":
             return self._feature_prompt()
+        if self.sketch_state == "tool":
+            return self.tool_prompt()
         if self.sketch_state != "editing":
             return "Start a sketch: Sketch > New Sketch on XY / XZ / YZ, or double-click a plane in Feature History."
         if self.constraint_pick is not None:
@@ -1428,7 +1443,7 @@ class CadMainWindow(QMainWindow):
         session = getattr(self, "feature_session", None)
         run2_open = self.sketch_state == "feature" and session is not None and session.kind in RUN2_KINDS
         if hasattr(self, "_cmb_pick"):
-            self._cmb_pick.setEnabled(not run2_open)
+            self._cmb_pick.setEnabled(not run2_open and self.sketch_state != "tool")
         self.ribbon_dock.setVisible(editing)
         self.sketch_ribbon.setVisible(editing)
         for act in [
@@ -1468,6 +1483,7 @@ class CadMainWindow(QMainWindow):
                 if ent.construction:
                     continue
                 polys.append(f.plane.to_world(np.asarray(entity_polyline(f.sketch, eid))))
+        polys.extend(self.tool_guide_lines())
         self.viewport.set_reference_sketches(polys)
 
     # ------------------------------------------------------------------
@@ -1496,6 +1512,9 @@ class CadMainWindow(QMainWindow):
     def sketch_escape(self) -> None:
         if self.sketch_state == "feature":
             self.feature_escape()
+            return
+        if self.sketch_state == "tool":
+            self.cancel_tool()
             return
         if self.sketch_state == "pick_face":
             self._exit_sketch_mode()
@@ -1701,7 +1720,7 @@ class CadMainWindow(QMainWindow):
         et = event.type()
         if (
             et == QEvent.Type.KeyPress
-            and self.sketch_state == "feature"
+            and self.sketch_state in ("feature", "tool")
             and isinstance(event, QKeyEvent)
             and event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter)
             and isinstance(obj, QWidget)
@@ -1709,7 +1728,10 @@ class CadMainWindow(QMainWindow):
             and self._enter_means_ok(QApplication.focusWidget())
         ):
             # Feature panel: Enter = OK in the panel or the view (the typed value is read first)
-            self.commit_solid_feature()
+            if self.sketch_state == "tool":
+                self.commit_tool()
+            else:
+                self.commit_solid_feature()
             return True
         if (
             et in (QEvent.Type.KeyPress, QEvent.Type.ShortcutOverride)
@@ -2530,9 +2552,9 @@ class CadMainWindow(QMainWindow):
         """Enter commits the feature panel when the focus is in the panel (not on another button) or the view."""
         if focus is None:
             return True
-        if isinstance(focus, QAbstractButton) and focus is not self.feature_panel.btn_ok:
+        panel = self.tool_panel if self.sketch_state == "tool" else self.feature_panel
+        if isinstance(focus, QAbstractButton) and focus is not panel.btn_ok:
             return False  # e.g. Cancel / Pick Face: the button handles its own keys
-        panel = self.feature_panel
         return focus is panel or panel.isAncestorOf(focus) or focus is self.viewport or self.viewport.isAncestorOf(focus)
 
     def _feature_prompt(self) -> str:
@@ -3308,6 +3330,7 @@ class CadMainWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         if self.sketch_state == "feature":
             self.cancel_solid_feature()  # (also stops the panel's pending preview)
+        self.cancel_tool()
         self.feature_panel.stop_pending()
         app = QApplication.instance()
         if app is not None:

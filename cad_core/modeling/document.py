@@ -21,6 +21,7 @@ from cad_core.modeling.features import (
     Feature,
     FilletFeature,
     HoleFeature,
+    MeasureFeature,
     OperationType,
     RevolveFeature,
     SketchFeature,
@@ -37,9 +38,11 @@ from cad_core.modeling.operations import (
     get_indexed_faces,
     select_edges,
 )
-from cad_core.modeling.edge_refs import describe_edge_ref, resolve_edge_refs
+from cad_core.modeling.edge_refs import EdgeRef, describe_edge_ref, resolve_edge_refs
 from cad_core.modeling.errors import FeatureError
+from cad_core.modeling.face_picks import FacePick, find_face
 from cad_core.modeling.hole_ops import build_hole
+from cad_core.modeling.measure import Measurement, measure
 from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.references import (
     FaceMatcher,
@@ -64,6 +67,7 @@ _FEATURE_KINDS: dict[type, str] = {
     ChamferFeature: "chamfer",
     BooleanFeature: "boolean",
     HoleFeature: "hole",
+    MeasureFeature: "measurement",
 }
 
 
@@ -115,6 +119,8 @@ class BuildResult:
     # Phase 3B run 2: feature id -> the face matchers of every extrude / revolve that built (history order), so a
     # caller can move pick-time positions with their faces (``edge_refs.resolve_edge_refs`` on ``shape``)
     face_matchers: dict[str, list[FaceMatcher]] = field(default_factory=dict, repr=False, compare=False)
+    # Stage 2: measure feature id -> its result (only the ones that could be measured)
+    measurements: dict[str, Measurement] = field(default_factory=dict, repr=False, compare=False)
     _face_refs: dict[int, FaceRef] | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self, face_refs: dict[int, FaceRef] | None) -> None:
@@ -207,6 +213,7 @@ class PartDocument:
         built_ok: set[str] = set()
         # extrude / revolve id -> descriptors of its faces (only features that built), in history order
         descriptors: dict[str, list[FaceMatcher]] = {}
+        measurements: dict[str, Measurement] = {}
 
         for idx, feat in enumerate(self.features):
             ft0 = time.perf_counter()
@@ -375,6 +382,15 @@ class PartDocument:
                     active_body_name = feat.target_body
                     msg = f"Boolean {feat.op.value} ({feat.target_body}, {feat.tool_body})"
 
+                elif isinstance(feat, MeasureFeature):
+                    target = self._tool_body(feat, bodies)
+                    if not feat.picks:
+                        raise FeatureError("Nothing picked: click one or two edges / faces to measure")
+                    face_refs = self._face_refs_on(target, descriptors, feat)
+                    result = measure([self._find_pick(p, target, face_refs, descriptors) for p in feat.picks])
+                    measurements[feat.id] = result
+                    msg = result.format(self.units)
+
                 else:
                     raise TypeError(f"Unsupported feature type: {type(feat)}")
 
@@ -448,6 +464,7 @@ class PartDocument:
             total_elapsed_ms=(time.perf_counter() - t0) * 1000.0,
             face_ref_source=source,
             face_matchers=dict(descriptors),
+            measurements=measurements,
         )
         self.last_build = result
         return result
@@ -514,13 +531,7 @@ class PartDocument:
             return edges, "", None
         if not feat.edge_refs:
             raise FeatureError("No edges picked: click the edges to round / chamfer")
-        built = [f.id for f in self.features if f.id in descriptors]
-        matchers = [m for fid in built for m in descriptors[fid]]
-        try:
-            face_refs = identify_faces(target, matchers) if matchers else {}
-        except Exception:  # provenance must never break a rebuild: rule 3 (geometry) still works
-            _log.warning("Rebuild: face provenance failed for '%s' (%s)", feat.name, feat.id, exc_info=True)
-            face_refs = {}
+        face_refs = self._face_refs_on(target, descriptors, feat)
         res = resolve_edge_refs(target, feat.edge_refs, face_refs, descriptors)
         total = len(feat.edge_refs)
         if not res.edges:
@@ -534,6 +545,46 @@ class PartDocument:
             names = {f.id: f.name for f in self.features}
             labels = [describe_edge_ref(feat.edge_refs[s], names) for s in res.sources]
         return res.edges, warning, labels
+
+    def _face_refs_on(
+        self, target: TopoDS_Shape, descriptors: dict[str, list[FaceMatcher]], feat: Feature
+    ) -> dict[int, FaceRef]:
+        """Face index of ``target`` -> its linked reference, from the features built so far."""
+        built = [f.id for f in self.features if f.id in descriptors]
+        matchers = [m for fid in built for m in descriptors[fid]]
+        try:
+            return identify_faces(target, matchers) if matchers else {}
+        except Exception:  # provenance must never break a rebuild: rule 3 (geometry) still works
+            _log.warning("Rebuild: face provenance failed for '%s' (%s)", feat.name, feat.id, exc_info=True)
+            return {}
+
+    # -- stage 2 tools ----------------------------------------------------------------------------------------
+
+    @staticmethod
+    def _tool_body(feat: Any, bodies: dict[str, TopoDS_Shape]) -> TopoDS_Shape:
+        target = bodies.get(feat.body_name)
+        if target is None:
+            raise FeatureError("There is no body to work on: extrude or revolve a solid first")
+        return target
+
+    @staticmethod
+    def _find_pick(
+        pick: EdgeRef | FacePick,
+        target: TopoDS_Shape,
+        face_refs: dict[int, FaceRef],
+        descriptors: dict[str, list[FaceMatcher]],
+    ) -> TopoDS_Shape:
+        """The one edge / face of ``target`` a pick names; a ``FeatureError`` when it is gone or in several pieces."""
+        if isinstance(pick, FacePick):
+            index = find_face(target, pick, face_refs)
+            if index is None:
+                raise FeatureError("A picked face is not there any more: edit the feature and pick again")
+            return get_indexed_faces(target)[index]
+        edges = resolve_edge_refs(target, [pick], face_refs, descriptors).edges
+        if len(edges) != 1:
+            what = f"is in {len(edges)} pieces now" if edges else "is not there any more"
+            raise FeatureError(f"A picked edge {what}: edit the feature and pick again")
+        return edges[0]
 
     @staticmethod
     def _safe_matchers(feat: Feature, make: Callable[[], list[FaceMatcher]]) -> list[FaceMatcher]:

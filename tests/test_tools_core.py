@@ -1,0 +1,172 @@
+"""Stage 2 tools without the window: Measure, ... on a 40 x 20 x 10 plate (exact numbers worked out by hand)."""
+
+import json
+import math
+
+import pytest
+
+from cad_core import Length, PartDocument, Sketch, SketchFeature, SketchPlane
+from cad_core.modeling.errors import FeatureError
+from cad_core.modeling.features import ExtrudeExtent, ExtrudeFeature, HoleFeature, MeasureFeature
+from cad_core.modeling.operations import get_indexed_edges, get_indexed_faces, inspect_edge, inspect_face
+from cad_core.modeling.tool_edit import ToolSession
+
+
+def plate(*, holes=((10.0, 10.0), (30.0, 10.0)), dia: float = 4.0) -> PartDocument:
+    """Sketch 1 + Extrude 1 (X 0..40, Y 0..20, Z 0..10) and through holes at ``holes``."""
+    doc = PartDocument(name="Plate")
+    sk = Sketch(id="sk_1", name="Sketch 1")
+    sk.add_rectangle(0.0, 0.0, 40.0, 20.0)
+    doc.add_feature(SketchFeature("sk_1", "Sketch 1", SketchPlane.XY(), sk))
+    doc.add_feature(ExtrudeFeature("ext_1", "Extrude 1", "sk_1", Length.from_mm(10.0)))
+    if holes:
+        sk2 = Sketch(id="sk_2", name="Sketch 2")
+        for x, y in holes:
+            sk2.add_circle(sk2.add_point(x, y), 1.0)
+        doc.add_feature(SketchFeature("sk_2", "Sketch 2", SketchPlane.XY(10.0), sk2))
+        doc.add_feature(HoleFeature("hole_1", "Hole 1", "sk_2", Length.from_mm(dia), extent=ExtrudeExtent.THROUGH_ALL))
+    assert doc.rebuild().success
+    return doc
+
+
+def face_at(shape, *, x=None, y=None, z=None) -> int:
+    """The flat face lying in the plane X = x / Y = y / Z = z."""
+    axis, value = next((i, v) for i, v in enumerate((x, y, z)) if v is not None)
+    for i in range(len(get_indexed_faces(shape))):
+        info = inspect_face(shape, i)
+        if info.surface_type == "Plane" and abs(info.normal[axis]) > 0.999 and abs(info.centroid_mm[axis] - value) < 1e-6:
+            return i
+    raise AssertionError("face not found")
+
+
+def round_face_at(shape, x: float, y: float) -> int:
+    for i in range(len(get_indexed_faces(shape))):
+        info = inspect_face(shape, i)
+        if info.surface_type == "Cylinder" and math.dist(info.centroid_mm[:2], (x, y)) < 1e-6:
+            return i
+    raise AssertionError("round face not found")
+
+
+def edge_at(shape, *mid) -> int:
+    """The straight edge whose middle is at ``mid``."""
+    for i in range(len(get_indexed_edges(shape))):
+        e = inspect_edge(shape, i)
+        if e.curve_type == "Line" and math.dist([(a + b) / 2 for a, b in zip(e.start_mm, e.end_mm)], mid) < 1e-6:
+            return i
+    raise AssertionError("edge not found")
+
+
+def rim_at(shape, x: float, y: float, z: float) -> int:
+    for i in range(len(get_indexed_edges(shape))):
+        e = inspect_edge(shape, i)
+        if e.curve_type == "Circle/Arc" and abs(e.start_mm[2] - z) < 1e-6:
+            if abs(math.dist(e.start_mm[:2], (x, y)) - e.radius_mm) < 1e-6:
+                return i
+    raise AssertionError("rim not found")
+
+
+def reloaded(doc: PartDocument) -> PartDocument:
+    return PartDocument.from_dict(json.loads(json.dumps(doc.to_dict())))
+
+
+def status(doc: PartDocument, fid: str):
+    return next(s for s in doc.last_build.feature_statuses if s.feature_id == fid)
+
+
+# -- Measure -----------------------------------------------------------------------------------------------------------
+
+
+def _measured(doc: PartDocument, *clicks) -> dict[str, float]:
+    s = ToolSession(doc, "measure")
+    for kind, index in clicks:
+        assert (s.click_edge if kind == "edge" else s.click_face)(index)
+    res = s.update()
+    assert res.ok, res.message
+    return {r.label: r.value for r in s.measurement().rows}
+
+
+def test_measure_one_edge_or_face():
+    doc = plate()
+    shape = doc.last_build.shape
+    assert _measured(doc, ("edge", edge_at(shape, 20, 0, 0))) == pytest.approx({"Length": 40.0})
+    assert _measured(doc, ("edge", rim_at(shape, 10, 10, 10))) == pytest.approx(
+        {"Diameter": 4.0, "Circumference": 4 * math.pi}
+    )
+    assert _measured(doc, ("face", face_at(shape, z=10))) == pytest.approx({"Area": 800 - 8 * math.pi})
+    assert _measured(doc, ("face", round_face_at(shape, 10, 10))) == pytest.approx(
+        {"Diameter": 4.0, "Area": 40 * math.pi}
+    )
+
+
+def test_measure_between_two_picks():
+    doc = plate()
+    shape = doc.last_build.shape
+    top, bottom = ("face", face_at(shape, z=10)), ("face", face_at(shape, z=0))
+    left, front = ("face", face_at(shape, x=0)), ("edge", edge_at(shape, 20, 0, 10))
+    hole_1, hole_2 = ("face", round_face_at(shape, 10, 10)), ("face", round_face_at(shape, 30, 10))
+    assert _measured(doc, top, bottom) == pytest.approx({"Distance": 10.0})
+    assert _measured(doc, hole_1, hole_2) == pytest.approx({"Between centres": 20.0, "Closest distance": 16.0})
+    assert _measured(doc, hole_2, left) == pytest.approx({"From centre": 30.0, "Closest distance": 28.0})
+    assert _measured(doc, ("edge", rim_at(shape, 10, 10, 10)), front) == pytest.approx(
+        {"From centre": 10.0, "Closest distance": 8.0}
+    )
+    assert _measured(doc, top, left) == pytest.approx({"Angle": 90.0, "Closest distance": 0.0})
+    assert _measured(doc, left, front) == pytest.approx({"Angle": 90.0, "Closest distance": 0.0})
+    # parallel, but not opposite each other: both the gap and the closest points
+    far = ("edge", edge_at(shape, 40, 10, 0))
+    assert _measured(doc, ("edge", edge_at(shape, 0, 10, 10)), far) == pytest.approx({"Distance": math.hypot(40, 10)})
+
+
+def test_measure_click_again_takes_away_and_a_third_click_starts_again():
+    doc = plate()
+    shape = doc.last_build.shape
+    s = ToolSession(doc, "measure")
+    assert not s.update().ok and "Click an edge or a face" in s.last_preview.message
+    top, bottom, left = face_at(shape, z=10), face_at(shape, z=0), face_at(shape, x=0)
+    assert s.click_face(top) and s.click_face(bottom) and not s.click_face(top)
+    assert s.pick_labels() == ["Extrude 1 start cap"]
+    assert s.click_face(top) and s.click_face(left)
+    assert s.pick_labels() == ["Extrude 1 side face (Line 8)"]
+
+
+def test_measure_follows_the_model_and_says_when_a_pick_is_gone():
+    doc = plate()
+    shape = doc.last_build.shape
+    s = ToolSession(doc, "measure")
+    s.click_face(face_at(shape, z=10))
+    s.click_face(face_at(shape, z=0))
+    fid, label = s.commit(doc)
+    assert (fid, label) == ("mea_1", "Add Measure 1")
+    doc.get_feature("ext_1").distance = Length.from_mm(25.0)
+    build = doc.rebuild()
+    assert build.success and build.measurements[fid].rows[0].value == pytest.approx(25.0)
+    s = ToolSession(doc, "measure")
+    s.click_face(round_face_at(doc.last_build.shape, 10, 10))
+    fid2, _ = s.commit(doc)
+    doc.get_feature("hole_1").diameter = Length.from_mm(6.0)
+    build = doc.rebuild()
+    assert fid2 not in build.measurements  # never another face instead
+    assert "not there any more" in status(doc, fid2).message
+    assert build.metrics is not None and build.measurements[fid].rows[0].value == pytest.approx(25.0)
+
+
+def test_measure_leaves_the_body_alone_and_survives_save_and_reload(tmp_path):
+    doc = plate()
+    volume = doc.last_build.metrics.volume_mm3
+    s = ToolSession(doc, "measure")
+    s.click_edge(rim_at(doc.last_build.shape, 10, 10, 10))
+    s.click_edge(edge_at(doc.last_build.shape, 20, 0, 10))
+    fid, _ = s.commit(doc)
+    before = doc.rebuild()
+    assert before.metrics.volume_mm3 == pytest.approx(volume)
+    again = PartDocument.load_json(doc.save_json(tmp_path / "m.cadproj.json"))
+    assert again.to_dict() == doc.to_dict() and isinstance(again.get_feature(fid), MeasureFeature)
+    assert again.rebuild().measurements[fid] == before.measurements[fid]
+
+
+def test_measure_refuses_a_seam():
+    doc = plate()
+    s = ToolSession(doc, "measure")
+    seams = set(range(len(get_indexed_edges(s.pick_shape())))) - set(s.pickable_edge_indices())
+    with pytest.raises(FeatureError):
+        s.click_edge(seams.pop())

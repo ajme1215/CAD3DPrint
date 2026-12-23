@@ -1,0 +1,109 @@
+"""Stage 2 tools in the window (offscreen): menu, clicks, OK as one undo step, editing from Feature History, reload."""
+
+import os
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import pytest
+from PySide6.QtCore import Qt
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication
+
+from cad_core import PartDocument
+from tests.test_tools_core import edge_at, face_at, plate, rim_at, round_face_at
+from ui_desktop.app import create_application
+from ui_desktop.main_window import CadMainWindow
+from ui_desktop.viewport import SelectionInfo
+
+
+@pytest.fixture
+def win():
+    create_application([])
+    w = CadMainWindow(init_vtk=False)
+    w.load_document(plate())
+    yield w
+    w.close()
+
+
+def click(win, kind: str, index: int) -> None:
+    win._on_entity_selected(SelectionInfo(kind, index))
+
+
+def volume(win) -> float:
+    return win._last_build.metrics.volume_mm3
+
+
+def children(win, fid: str) -> list[tuple[str, str]]:
+    item = win.feature_tree.item_for_feature(fid)
+    return [(item.child(i).text(0).strip(), item.child(i).text(1)) for i in range(item.childCount())]
+
+
+def check_undo_redo_reload(win, fid: str, tmp_path) -> None:
+    """The tool feature ``fid`` was just added: undo removes it, redo brings it back, a saved file is the same part."""
+    data, vol = win.document.to_dict(), volume(win)
+    assert win.undo() and win.document.get_feature(fid) is None
+    assert win.redo() and win.document.to_dict() == data and volume(win) == pytest.approx(vol)
+    win.load_document(PartDocument.load_json(win.document.save_json(tmp_path / "part.cadproj.json")))
+    assert win.document.to_dict() == data and volume(win) == pytest.approx(vol)
+    assert win.feature_tree.item_for_feature(fid).text(1) == "OK"
+
+
+def open_from_history(win, fid: str) -> None:
+    win.feature_tree._on_item_double_clicked(win.feature_tree.item_for_feature(fid), 0)
+    assert win.sketch_state == "tool" and win.tool_session.feature_id == fid and not win.tool_session.is_new
+
+
+def test_measure_two_holes_edit_undo_reload(win, tmp_path):
+    shape = win._last_build.shape
+    win.tool_actions["measure"].trigger()
+    p = win.tool_panel
+    assert win.sketch_state == "tool" and not win.feature_tree.isEnabled() and not p.btn_ok.isEnabled()
+    assert "Click an edge or a face" in p.hint_label.text()
+    click(win, "face", round_face_at(shape, 10, 10))
+    assert p.result_label.text().startswith("Diameter: 4.000 mm") and p.btn_ok.isEnabled()
+    click(win, "face", round_face_at(shape, 30, 10))
+    assert p.result_label.text() == "Between centres: 20.000 mm\nClosest distance: 16.000 mm"
+    assert p.pick_list.count() == 2 and len(win.tool_guide_lines()) == 1 and win.viewport.picked_edges
+    p.btn_ok.click()
+    assert win.sketch_state == "idle" and win.feature_tree.isEnabled() and win.tool_guide_lines() == []
+    assert children(win, "mea_1") == [("Between centres", "20.000 mm"), ("Closest distance", "16.000 mm")]
+    check_undo_redo_reload(win, "mea_1", tmp_path)
+
+    open_from_history(win, "mea_1")
+    p.pick_list.setCurrentRow(1)
+    p.btn_remove_pick.click()
+    click(win, "face", face_at(shape, x=0))
+    assert p.result_label.text().startswith("From centre: 10.000 mm")
+    assert win.commit_tool() == "mea_1"
+    assert children(win, "mea_1")[0] == ("From centre", "10.000 mm")
+    assert win.undo() and children(win, "mea_1")[0] == ("Between centres", "20.000 mm")
+
+
+def test_measure_shows_inches(win):
+    win._cmb_units.setCurrentIndex(win._cmb_units.findData("in"))
+    win.start_tool("measure")
+    click(win, "edge", edge_at(win._last_build.shape, 20, 0, 0))
+    assert win.tool_panel.result_label.text() == "Length: 1.575 in"
+
+
+def test_tool_cancel_escape_and_enter(win):
+    win.show()
+    depth, data = win.doc_history.undo_depth, win.document.to_dict()
+    win.start_tool("measure")
+    click(win, "edge", rim_at(win._last_build.shape, 10, 10, 10))
+    win.sketch_escape()
+    assert win.sketch_state == "idle" and win.document.to_dict() == data and win.doc_history.undo_depth == depth
+    assert not win.tool_dock.isVisible()
+    win.start_tool("measure")
+    assert not win.start_solid_feature("extrude") and not win.start_sketch_on_plane("XY") and not win.undo()
+    click(win, "edge", rim_at(win._last_build.shape, 10, 10, 10))
+    QApplication.processEvents()
+    QTest.keyClick(win.tool_panel, Qt.Key.Key_Return)
+    assert win.sketch_state == "idle" and win.document.get_feature("mea_1") is not None
+    open_from_history(win, "mea_1")
+    assert win.commit_tool() == "mea_1" and win.doc_history.undo_depth == depth + 1  # no change: no undo step
+
+
+def test_measure_needs_a_body(win):
+    win.load_document(PartDocument())
+    assert not win.start_tool("measure") and "no solid" in win._status_label.text() and win.sketch_state == "idle"

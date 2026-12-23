@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
 
 from cad_core.modeling.document import PartDocument
 from cad_core.modeling.edge_refs import describe_edge_ref
-from cad_core.modeling.feature_edit import axis_choices, describe_axis, describe_face_ref
+from cad_core.modeling.feature_edit import axis_choices, describe_axis, describe_face_ref, kind_of
 from cad_core.modeling.features import (
     BooleanFeature,
     BooleanOp,
@@ -41,6 +41,7 @@ from cad_core.modeling.features import (
 from cad_core.modeling.hole_ops import describe_hole, hole_centers
 from cad_core.modeling.hole_standards import FITS, preset_matches, size_label
 from cad_core.modeling.operations import EdgeInfo, FaceInfo
+from cad_core.modeling.tool_edit import TOOL_KINDS
 from cad_core.units import Angle, DocumentUnits, Length
 
 
@@ -179,6 +180,8 @@ class PropertyInspectorWidget(QWidget):
             self._build_boolean_fields(feature)
         elif isinstance(feature, HoleFeature):
             self._build_hole_fields(feature)
+        elif kind_of(feature) in TOOL_KINDS:
+            self._build_tool_fields(doc, feature)
 
     def _make_length_spin(self, length: Length, *, min_mm: float = 0.01, max_mm: float = 10000.0) -> QDoubleSpinBox:
         spin = QDoubleSpinBox(self._form_widget)
@@ -385,6 +388,16 @@ class PropertyInspectorWidget(QWidget):
         self._form_layout.addRow("Selector:", QLabel(feat.edge_selector.value, self._form_widget))
         if feat.edge_selector == EdgeSelector.EXPLICIT:
             self._form_layout.addRow("Edges:", QLabel(str(feat.edge_indices), self._form_widget))
+
+    def _build_tool_fields(self, doc: PartDocument, feat: Feature) -> None:
+        """A stage 2 tool is edited in its own panel: its result here."""
+        measured = doc.last_build.measurements.get(feat.id) if doc.last_build is not None else None
+        for row in measured.rows if measured is not None else ():
+            self._form_layout.addRow(f"{row.label}:", QLabel(row.format(self._units), self._form_widget))
+        hint = QLabel("Double-click it in Feature History to edit it.", self._form_widget)
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color:#9AA5B1; font-style:italic;")
+        self._form_layout.addRow("", hint)
 
     def _build_hole_fields(self, feat: HoleFeature) -> None:
         """A hole is edited in the feature panel: a read-only summary here."""

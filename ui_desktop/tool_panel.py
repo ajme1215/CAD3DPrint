@@ -1,0 +1,209 @@
+"""Panel of the stage 2 tools (Measure and the ones that follow): presentation only.
+
+It shows the fields of a ``ToolSession`` (``cad_core/modeling/tool_edit.py``) and reports what the user changed; the
+main window (``ui_desktop/tool_mode.py``) applies it and rebuilds the preview. A number the user did not touch is never
+sent back, so its rounded text cannot change the feature.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+from PySide6.QtCore import QTimer, Signal
+from PySide6.QtWidgets import (
+    QDoubleSpinBox,
+    QFormLayout,
+    QHBoxLayout,
+    QLabel,
+    QListWidget,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from cad_core.modeling.feature_edit import PreviewResult
+from cad_core.modeling.measure import Measurement
+from cad_core.modeling.tool_edit import ToolSession
+from cad_core.units import DocumentUnits
+from ui_desktop.solid_panel import PREVIEW_DEBOUNCE_MS
+
+KEYS_HINT = "Enter = OK, Esc = Cancel"
+#: Label of the pick list per tool
+PICK_LABELS = {"measure": "Picked:"}
+
+
+class ToolPanel(QWidget):
+    """Right-dock panel shown while a tool feature is created or edited (OK / Cancel)."""
+
+    preview_requested = Signal()  # debounced: some field changed
+    ok_requested = Signal()
+    cancel_requested = Signal()
+    remove_pick_requested = Signal(int)  # row of the pick list
+    clear_picks_requested = Signal()
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.kind = ""
+        self._units = DocumentUnits()
+        self._loading = False
+        self._touched: set[str] = set()
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 6, 6, 6)
+        self.title_label = QLabel("", self)
+        layout.addWidget(self.title_label)
+        self.note_label = QLabel("", self)
+        self.note_label.setWordWrap(True)
+        self.note_label.setStyleSheet("color:#9AA5B1; font-style:italic;")
+        layout.addWidget(self.note_label)
+
+        host = QWidget(self)
+        self.form = QFormLayout(host)
+        self.form.setContentsMargins(0, 4, 0, 4)
+        layout.addWidget(host)
+        self._rows: dict[str, QWidget] = {}
+        self._build_rows()
+
+        self.error_label = QLabel("", self)
+        self.error_label.setWordWrap(True)
+        self.error_label.setStyleSheet("color:#EF5350; font-weight:600;")
+        layout.addWidget(self.error_label)
+        self.warning_label = QLabel("", self)
+        self.warning_label.setWordWrap(True)
+        self.warning_label.setStyleSheet("color:#FFB74D;")
+        layout.addWidget(self.warning_label)
+        self.hint_label = QLabel(KEYS_HINT, self)
+        self.hint_label.setWordWrap(True)
+        self.hint_label.setStyleSheet("color:#E8D58A;")
+        layout.addWidget(self.hint_label)
+        layout.addStretch(1)
+        buttons = QHBoxLayout()
+        self.btn_ok = QPushButton("OK", self)
+        self.btn_ok.clicked.connect(self.ok_requested.emit)
+        self.btn_cancel = QPushButton("Cancel", self)
+        self.btn_cancel.clicked.connect(self.cancel_requested.emit)
+        buttons.addWidget(self.btn_ok)
+        buttons.addWidget(self.btn_cancel)
+        layout.addLayout(buttons)
+
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(PREVIEW_DEBOUNCE_MS)
+        self._timer.timeout.connect(self.preview_requested.emit)
+
+    # -- rows -------------------------------------------------------------------------------------------------------
+
+    def _build_rows(self) -> None:
+        self.result_label = QLabel("", self)
+        self.result_label.setWordWrap(True)
+        self.result_label.setStyleSheet("font-size:14px; font-weight:600;")
+        self._add_row("result", "Result:", self.result_label)
+
+        picks = QWidget(self)
+        box = QVBoxLayout(picks)
+        box.setContentsMargins(0, 0, 0, 0)
+        self.pick_list = QListWidget(picks)
+        self.pick_list.setMinimumHeight(70)
+        box.addWidget(self.pick_list)
+        row = QHBoxLayout()
+        self.btn_remove_pick = QPushButton("Remove", picks)
+        self.btn_remove_pick.clicked.connect(self._on_remove_pick)
+        self.btn_clear_picks = QPushButton("Clear", picks)
+        self.btn_clear_picks.clicked.connect(self.clear_picks_requested.emit)
+        row.addWidget(self.btn_remove_pick)
+        row.addWidget(self.btn_clear_picks)
+        box.addLayout(row)
+        self._add_row("picks", "Picked:", picks)
+
+    def _add_row(self, key: str, label: str, widget: QWidget) -> None:
+        self._rows[key] = widget
+        self.form.addRow(label, widget)
+
+    def _show_rows(self, *keys: str) -> None:
+        for key, widget in self._rows.items():
+            self.form.setRowVisible(widget, key in keys)
+
+    def row_visible(self, key: str) -> bool:
+        return self.form.isRowVisible(self._rows[key])
+
+    def _on_remove_pick(self) -> None:
+        if self.pick_list.currentRow() >= 0:
+            self.remove_pick_requested.emit(self.pick_list.currentRow())
+
+    # -- loading ----------------------------------------------------------------------------------------------------
+
+    def load(self, session: ToolSession, units: DocumentUnits, *, title: str, note: str = "") -> None:
+        """Show the session's feature (no change signals while loading)."""
+        self.kind = session.kind
+        self._units = units
+        self._loading = True
+        try:
+            self._touched.clear()
+            self.title_label.setText(f"<b>{title}</b>")
+            self.note_label.setText(note)
+            self.note_label.setVisible(bool(note))
+            self.set_hint("")
+            getattr(self, f"_load_{self.kind}")(session)
+            self.show_picks(session)
+        finally:
+            self._loading = False
+
+    def _load_measure(self, session: ToolSession) -> None:
+        self._show_rows("picks", "result")
+        self.show_measurement(None)
+
+    def show_picks(self, session: ToolSession) -> None:
+        """The pick list (after a click)."""
+        if self.kind not in PICK_LABELS:
+            return
+        self.form.labelForField(self._rows["picks"]).setText(PICK_LABELS[self.kind])
+        labels = session.pick_labels()
+        self.pick_list.clear()
+        self.pick_list.addItems(labels)
+        if labels:
+            self.pick_list.setCurrentRow(len(labels) - 1)
+        self.btn_remove_pick.setEnabled(bool(labels))
+        self.btn_clear_picks.setEnabled(bool(labels))
+
+    def show_measurement(self, result: Measurement | None) -> None:
+        rows = result.rows if result is not None else ()
+        self.result_label.setText("\n".join(f"{r.label}: {r.format(self._units)}" for r in rows) or "-")
+
+    # -- values and results -----------------------------------------------------------------------------------------
+
+    def values(self) -> dict[str, Any]:
+        """The fields the user changed since the panel was loaded (for ``ToolSession.set_fields``)."""
+        return {}
+
+    def set_hint(self, text: str) -> None:
+        """A next step (something still has to be picked), not an error."""
+        self.error_label.setText("")
+        self.warning_label.setText("")
+        self.hint_label.setText(f"{text}\n{KEYS_HINT}" if text else KEYS_HINT)
+        self.btn_ok.setEnabled(not text)
+
+    def set_result(self, result: PreviewResult) -> None:
+        self.hint_label.setText(KEYS_HINT)
+        self.error_label.setText(result.message)
+        self.warning_label.setText("Warning: " + "\n".join(result.warnings) if result.warnings else "")
+        self.btn_ok.setEnabled(result.ok)
+
+    def focus_value(self) -> None:
+        """The tool's main number takes the focus, its text selected."""
+
+    def flush_edits(self) -> None:
+        """Read text still being typed in the number fields (Enter = OK reads the typed value)."""
+        for spin in self.findChildren(QDoubleSpinBox):
+            spin.interpretText()
+
+    @property
+    def preview_pending(self) -> bool:
+        return self._timer.isActive()
+
+    def stop_pending(self) -> None:
+        self._timer.stop()
+
+    def _touch(self, key: str) -> None:
+        if not self._loading:
+            self._touched.add(key)
+            self._timer.start()

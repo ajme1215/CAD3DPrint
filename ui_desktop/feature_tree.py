@@ -7,6 +7,7 @@ from PySide6.QtGui import QAction, QColor
 from PySide6.QtWidgets import QMenu, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget
 
 from cad_core.modeling.document import BuildResult, PartDocument
+from cad_core.modeling.feature_edit import kind_of
 from cad_core.modeling.features import (
     BooleanFeature,
     ChamferFeature,
@@ -17,10 +18,14 @@ from cad_core.modeling.features import (
     RevolveFeature,
     SketchFeature,
 )
+from cad_core.modeling.tool_edit import TOOL_KINDS
 
 #: Feature kinds that open the feature panel on double-click / Edit Feature... (Phase 3B; run 2: hole / fillet /
 #: chamfer)
-EDITABLE_KINDS = ("extrude", "revolve", "hole", "fillet", "chamfer")
+EDITABLE_KINDS = ("extrude", "revolve", "hole", "fillet", "chamfer", *TOOL_KINDS)
+
+#: Tree prefix of the stage 2 tools
+TOOL_PREFIXES = {"measure": "[Measure]"}
 
 
 class FeatureTreeWidget(QWidget):
@@ -144,6 +149,13 @@ class FeatureTreeWidget(QWidget):
                         )
                         child = QTreeWidgetItem(item, [f"  {dim.name}", val_str])
                         child.setData(0, Qt.ItemDataRole.UserRole, feat.id)
+                item.setExpanded(True)
+
+            measured = build_result.measurements.get(feat.id) if build_result else None
+            for row in measured.rows if measured is not None else ():
+                child = QTreeWidgetItem(item, [f"  {row.label}", row.format(doc.units)])
+                child.setData(0, Qt.ItemDataRole.UserRole, feat.id)
+            if measured is not None:
                 item.setExpanded(True)
 
             if selected_id and feat.id == selected_id:
@@ -290,7 +302,7 @@ class FeatureTreeWidget(QWidget):
             FilletFeature: "fillet",
             ChamferFeature: "chamfer",
             BooleanFeature: "boolean",
-        }.get(type(feat), "feature")
+        }.get(type(feat)) or kind_of(feat) or "feature"
 
     @staticmethod
     def _feature_prefix(feat: Feature) -> str:
@@ -308,4 +320,7 @@ class FeatureTreeWidget(QWidget):
             return "[Chamfer]"
         if isinstance(feat, BooleanFeature):
             return "[Boolean]"
+        kind = kind_of(feat)
+        if kind in TOOL_KINDS:
+            return TOOL_PREFIXES[kind]
         return "[Feature]"

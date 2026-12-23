@@ -9,6 +9,7 @@ from typing import Any
 from cad_core.modeling.edge_refs import EdgeRef
 from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.references import FaceRef
+from cad_core.modeling.tool_features import MeasureFeature
 from cad_core.sketch.solver import Sketch
 from cad_core.units import Angle, Length
 
@@ -418,6 +419,7 @@ Feature = (
     | ChamferFeature
     | BooleanFeature
     | HoleFeature
+    | MeasureFeature
 )
 
 
@@ -437,4 +439,6 @@ def feature_from_dict(data: dict[str, Any]) -> Feature:
         return BooleanFeature.from_dict(data)
     if ftype == "hole":
         return HoleFeature.from_dict(data)
+    if ftype == "measure":
+        return MeasureFeature.from_dict(data)
     raise ValueError(f"Unknown feature type: {ftype!r}")

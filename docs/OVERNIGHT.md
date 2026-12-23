@@ -6,8 +6,18 @@ Each goal is on its own branch, built on the one before. Nothing is pushed and `
 |---|---|---|
 | 1. Merge of holes and edges | `holes-and-edges` | committed |
 | 2. Fix the 3 failing text-reading tests | `text-reading-fixes` | done, all tests pass |
-| 3. Stage 2 CAD tools | | not started |
+| 3. Stage 2 CAD tools | `cad-stage-2` | in progress: Measure done |
 | 4. Small frame, leg and front view sketches | | not started |
+
+## How to test
+Start the program from the overnight folder. It has the newest branch open:
+
+```
+cd ~/Projects/CAD3DPrint/.claude/worktrees/overnight
+../../../.venv/bin/python -m ui_desktop.app
+```
+
+To try an older branch, run `git switch <branch>` in that folder first (your project folder is not touched by that).
 
 ## Goal 1: the merge
 - **The merge was not committed when I started** (git was still in the middle of it). While I was running the tests, your
@@ -36,3 +46,25 @@ What was wrong, and the fix (`sketch_ingest/label_ocr.py`):
 Only tested on this computer (Linux, Tesseract 5.5.6), not on Windows.
 
 Not done: text written upright along an edge (turned by 90 degrees) is read as before, without the split.
+
+## Goal 3: stage 2 CAD tools
+All tools are in the **Solid** menu, below Chamfer. Every tool works the same way: click on the model, look at the preview, OK
+(or Enter). It is then a line in Feature History: double-click it to edit it. Ctrl+Z takes it back.
+
+Tests: `tests/test_tools_core.py` (exact numbers) and `tests/test_tools_ui.py` (menu, clicks, undo, edit, save and reload).
+
+### Measure
+Choices:
+- A measurement is a line in Feature History, so it is saved, can be edited, and is measured again when the part changes. It
+  never changes the part.
+- It measures the part as it is at that place in the history. If a measured face is gone, the line shows an error. It never
+  measures another face instead.
+- Two holes give the distance between centres, a hole and an edge give the distance from the hole's centre.
+
+Click test:
+1. File > Load Sample: Mounting Bracket.
+2. Solid > Measure..., then click the inside of a hole: the panel shows its diameter.
+3. Click the inside of a second hole: "Between centres" and "Closest distance", and a line between them in the view.
+4. OK. Feature History has "[Measure] Measure 1" with the two values under it.
+5. Double-click it, press Clear, click one straight edge, OK: it now shows the edge's length.
+6. Ctrl+Z: the two hole values are back. Save, open the file again: the measurement is still there.
