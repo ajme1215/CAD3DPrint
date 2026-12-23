@@ -298,3 +298,26 @@ def test_lines_inside_the_part_are_drawn_over_it(win):
     win.start_tool("mirror")  # a plane is drawn in place, not over the part
     assert drawn() == (0, 0) and vp._ref_sketch_poly.GetNumberOfLines() == 1
     win.cancel_tool()
+
+
+def test_shell_that_cannot_be_made_says_what_to_do_in_the_panel(win):
+    from cad_core import Length
+    from cad_core.modeling.features import EdgeSelector, FilletFeature
+
+    doc = plate(holes=())
+    doc.add_feature(FilletFeature("fil_1", "Fillet 1", Length.from_mm(2.0), EdgeSelector.ALL_EDGES))
+    win.load_document(doc)
+    win.start_tool("shell")
+    p = win.tool_panel
+    click(win, "face", face_at(win.tool_session.pick_shape(), z=10))
+    assert p.btn_ok.isEnabled() and p.error_label.text() == ""  # 2 mm walls in a part with every edge rounded
+    p.spins["thickness"].setValue(12.0)
+    win.update_tool_preview()
+    assert "Type a thinner wall." in p.error_label.text() and not p.btn_ok.isEnabled()
+    p.btn_clear_picks.click()
+    click(win, "face", face_at(win.tool_session.pick_shape(), y=0))
+    p.spins["thickness"].setValue(3.0)
+    win.update_tool_preview()
+    assert 'delete "Fillet 1" in Feature History' in p.error_label.text() and p.error_label.wordWrap()
+    assert win.commit_tool() is None and win.document.get_feature("she_1") is None
+    win.cancel_tool()

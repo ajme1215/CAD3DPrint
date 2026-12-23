@@ -543,6 +543,99 @@ def test_shell_too_thick_is_refused_and_leaves_the_part_alone(wall):
     assert s.last_preview.build.metrics.volume_mm3 == pytest.approx(PLATE)
 
 
+def _rounded_box_volume(x: float, y: float, z: float, r: float) -> float:
+    a, b, c = x - 2 * r, y - 2 * r, z - 2 * r
+    return a * b * c + 2 * r * (a * b + b * c + a * c) + math.pi * r * r * (a + b + c) + 4 / 3 * math.pi * r**3
+
+
+def _rounded_plate(selector: str, radius: float, **kw) -> PartDocument:
+    from cad_core.modeling.features import EdgeSelector, FilletFeature
+
+    doc = plate(holes=kw.pop("holes", ()))
+    doc.add_feature(FilletFeature("fil_1", "Fillet 1", Length.from_mm(radius), EdgeSelector[selector], **kw))
+    assert doc.rebuild().success
+    return doc
+
+
+@pytest.mark.parametrize("wall", [1.0, 2.0, 3.0])
+def test_shell_a_box_with_every_edge_rounded(wall, tmp_path):
+    """Thinner than, as thick as and thicker than the 2 mm rounds. The opening keeps a whole wall to the rounded edge."""
+    doc = _rounded_plate("ALL_EDGES", 2.0)
+    outside = _rounded_box_volume(40, 20, 10, 2.0)
+    assert doc.last_build.metrics.volume_mm3 == pytest.approx(outside, rel=1e-6)
+    s = _shelled(doc, wall, z=10.0)
+    assert s.update().ok, s.last_preview.message
+    s.commit(doc)
+    m = doc.rebuild().metrics
+    inside = _rounded_box_volume(40 - 2 * wall, 20 - 2 * wall, 10 - 2 * wall, max(0.0, 2.0 - wall))
+    opening = (36 - 2 * wall) * (16 - 2 * wall) * wall
+    assert m.is_valid and m.volume_mm3 == pytest.approx(outside - inside - opening, rel=1e-6)
+    assert _bbox(doc) == pytest.approx((0, 0, 0, 40, 20, 10), abs=1e-4)
+    again = PartDocument.load_json(doc.save_json(tmp_path / "r.cadproj.json"))
+    assert again.rebuild().metrics.volume_mm3 == pytest.approx(m.volume_mm3)
+
+
+def test_shell_with_rounds_at_the_top_edges_only_and_a_side_open_too():
+    """The top runs smoothly into its rounds; the open side meets the top in those rounds as well."""
+    doc = _rounded_plate("TOP_EDGES", 1.5)
+    s = _shelled(doc, 1.5, z=10.0)
+    assert s.update().ok, s.last_preview.message
+    solid = doc.last_build.metrics.volume_mm3
+    # inside a sharp box 37 x 17 x 7; the flat top is 37 x 17 as well, the opening 1.5 mm smaller all round
+    assert s.last_preview.build.metrics.volume_mm3 == pytest.approx(solid - 37 * 17 * 7 - 34 * 14 * 1.5, rel=1e-6)
+    s.click_face(face_at(s.pick_shape(), x=0.0))
+    assert s.update().ok, s.last_preview.message
+    assert s.last_preview.build.metrics.is_valid
+
+
+def test_shell_two_open_faces_that_share_a_sharp_edge_leave_no_bar_there():
+    from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+    from OCP.gp import gp_Pnt
+    from OCP.TopAbs import TopAbs_IN
+
+    from cad_core.modeling.features import EdgeSelector, FilletFeature
+
+    doc = plate(holes=())
+    front_top = edge_at(doc.last_build.shape, 20, 0, 10)
+    doc.add_feature(
+        FilletFeature("fil_1", "Fillet 1", Length.from_mm(2.0), EdgeSelector.EXPLICIT, edge_indices=[front_top])
+    )
+    assert doc.rebuild().success
+    s = _shelled(doc, 1.5, z=10.0, x=0.0)  # the top runs into the round and meets the side in a sharp edge
+    assert s.update().ok, s.last_preview.message
+    solid = BRepClass3d_SolidClassifier(s.last_preview.shape)
+
+    def filled(x: float, y: float, z: float) -> bool:
+        solid.Perform(gp_Pnt(x, y, z), 1e-6)
+        return solid.State() == TopAbs_IN
+
+    assert not filled(0.3, 10, 9.7) and not filled(20, 10, 9.7) and not filled(0.3, 10, 5)
+    assert filled(39, 10, 9) and filled(20, 19.5, 9) and filled(20, 10, 1) and filled(0.3, 0.5, 5)
+
+
+def test_shell_the_sample_bracket():
+    from cad_core.sample_parts import create_mounting_bracket_document
+
+    doc = create_mounting_bracket_document()
+    doc.rebuild()
+    s = _shelled(doc, 2.0, z=0.0)
+    assert s.update().ok, s.last_preview.message
+    m = s.last_preview.build.metrics
+    assert m.is_valid and m.volume_mm3 < 0.6 * doc.last_build.metrics.volume_mm3
+
+
+def test_shell_says_what_to_do_when_it_cannot():
+    doc = _rounded_plate("ALL_EDGES", 2.0)
+    s = _shelled(doc, 12.0, z=10.0)
+    assert not s.update().ok and "leave no room inside. Type a thinner wall." in s.last_preview.message
+    s = _shelled(doc, 3.0, y=0.0)  # there is room inside, but none for an opening in the 6 mm high flat side
+    assert not s.update().ok
+    message = s.last_preview.message
+    assert "Could not hollow the part with 3 mm walls. First try a slightly thinner or thicker wall." in message
+    assert 'delete "Fillet 1" in Feature History, add the Shell, then add it again' in message
+    assert s.last_preview.build.metrics.volume_mm3 == pytest.approx(doc.last_build.metrics.volume_mm3)
+
+
 def test_shell_follows_its_open_face_and_reports_a_lost_one(tmp_path):
     doc = plate()
     fid, _ = _shelled(doc, 1.5, z=10.0).commit(doc)

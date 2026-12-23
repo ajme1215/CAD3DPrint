@@ -468,7 +468,14 @@ class PartDocument:
                         raise FeatureError("Click the face(s) to leave open")
                     face_refs = self._face_refs_on(target, descriptors, feat)
                     open_faces = [self._find_pick(p, target, face_refs, descriptors) for p in feat.picks]
-                    bodies[feat.body_name] = apply_shell(target, open_faces, feat.thickness.mm)
+                    rounded_by = [
+                        f.name for f in self.features[:idx]
+                        if isinstance(f, (FilletFeature, ChamferFeature)) and f.id in built_ok
+                        and f.body_name == feat.body_name
+                    ]
+                    bodies[feat.body_name] = apply_shell(
+                        target, open_faces, feat.thickness.mm, rounded_by=rounded_by
+                    )
                     active_body_name = feat.body_name
                     msg = f"Hollowed, walls {feat.thickness.mm:.3f} mm, {len(open_faces)} face(s) open"
 
