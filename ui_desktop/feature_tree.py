@@ -86,13 +86,11 @@ class FeatureTreeWidget(QWidget):
             bodies_node = QTreeWidgetItem(root, ["Bodies", ""])
             for name in bodies:
                 hidden = name in hidden_bodies
-                b_item = QTreeWidgetItem(bodies_node, [name, "Hidden" if hidden else "Shown"])
+                b_item = QTreeWidgetItem(bodies_node, [name, ""])
                 b_item.setData(0, self.BODY_ROLE, name)
                 b_item.setFlags(b_item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
-                b_item.setCheckState(0, Qt.CheckState.Unchecked if hidden else Qt.CheckState.Checked)
                 b_item.setToolTip(0, "Tick to show, untick to hide this body (right-click: Hide / Show)")
-                if hidden:
-                    b_item.setForeground(0, QColor("#888888"))
+                self._mark_body(b_item, visible=not hidden)
             bodies_node.setExpanded(True)
 
         status_map = {s.feature_id: s for s in build_result.feature_statuses} if build_result else {}
@@ -165,6 +163,27 @@ class FeatureTreeWidget(QWidget):
                 if it.data(0, self.BODY_ROLE) == name:
                     return it
         return None
+
+    @staticmethod
+    def _mark_body(item: QTreeWidgetItem, visible: bool) -> None:
+        item.setText(1, "Shown" if visible else "Hidden")
+        item.setCheckState(0, Qt.CheckState.Checked if visible else Qt.CheckState.Unchecked)
+        item.setData(0, Qt.ItemDataRole.ForegroundRole, None if visible else QColor("#888888"))
+
+    def show_body_state(self, name: str, visible: bool) -> None:
+        """Mark a body as shown or hidden in its existing row.
+
+        Called while Qt is still handling the tick box of that row, so the tree must not be rebuilt here: that deletes the
+        row under Qt and crashes the program.
+        """
+        item = self.body_item(name)
+        if item is None:
+            return
+        self._loading = True
+        try:
+            self._mark_body(item, visible)
+        finally:
+            self._loading = False
 
     def _on_item_changed(self, item: QTreeWidgetItem, column: int) -> None:
         if self._loading or column != 0:

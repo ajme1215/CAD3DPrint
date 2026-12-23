@@ -749,7 +749,7 @@ class CadMainWindow(QMainWindow):
         else:
             self.hidden_bodies.add(name)
         self._apply_body_visibility()
-        self.feature_tree.refresh(self.document, self._last_build, hidden_bodies=self.hidden_bodies, hidden_sketches=self.hidden_sketches)
+        self.feature_tree.show_body_state(name, visible)
 
     def set_sketch_visible(self, feature_id: str, visible: bool) -> None:
         """Feature tree Hide / Show on a finished sketch's reference wires."""
