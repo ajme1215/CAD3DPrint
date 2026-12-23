@@ -36,6 +36,13 @@ cd ~/Projects/CAD3DPrint/.claude/worktrees/overnight
 3. **68**: only a note that it is drawn in 3D.
 4. **65, 66, 67**: the same as before.
 
+**D. A bracket without its thickness** (draw an L on paper: outside sizes, width of the legs, hole size, but no thickness)
+1. Drawing Studio (AI) > Add Photo(s) > Analyze Drawing. *The L is drawn, and the cursor is already in the Part Thickness box.*
+2. Click **V1** to get the part as drawn (V4 is preselected: it rounds corners and makes screw holes bigger).
+3. Click **Send to 3D CAD** without typing. *It asks how thick the part is.* Click "Type the thickness", type `4`, Enter.
+4. **Send to 3D CAD**. *The L with its holes; the size at the bottom ends with 4.00 mm.*
+5. File > Export STL. Open the file in the slicer. *Same size, no repair needed.*
+
 ---
 
 # Overnight run, 2026-12-22
@@ -48,6 +55,7 @@ Each goal is on its own branch, built on the one before. Nothing is pushed and `
 | 2. Fix the 3 failing text-reading tests | `text-reading-fixes` | done, all tests pass |
 | 3. Stage 2 CAD tools | `cad-stage-2` | done, all tests pass |
 | Next day: tools tried in the window, Shell with fillets | `tools-hand-test-fixes` | done, all tests pass |
+| Bracket sketch to STL | `bracket-to-stl` | done, all tests pass |
 | 4. Small frame, leg and front view sketches | `sketch-reading-frame-leg-front` | leg and front view read; small frame has no sizes to read; the 3D sheet is only listed |
 
 ## How to test
@@ -250,3 +258,19 @@ Shell with fillets (`cad_core/modeling/shell_ops.py`): the CAD kernel cannot end
 rounded edge. In that case the hollow is now made as a body of its own and cut away. All results still go through the same checks.
 I tried 11 parts with 4 open faces and 6 wall thicknesses each. Boxes with rounded edges and holes: 214 of 216 work (before: 63),
 and in the other 2 there is no room for an opening. The bracket: 19 of 24 (before: 1 of 24).
+
+## Bracket sketch to STL (branch `bracket-to-stl`)
+
+Checked with made-up sheets (a flat L with 3 holes, a plate with 4 holes, an angle bracket from the side), thickness left out, in the real
+window with the real local model: read, type the size, send, export. All sizes came out exact and the STL files are closed.
+
+Found and fixed:
+- Clicking into the thickness box and typing put the digits into the sentence "Not on the drawing: 10 mm will be used". They were ignored and
+  the part came out 10 mm thick. Enter in the box opened the Local AI Settings.
+- Sending without a thickness built 10 mm without a question. Now it asks.
+- The width of a leg was taken as the thickness, so nothing seemed to be missing.
+- An angle bracket (thin L) became a solid block, without AI every L did. A pointer line across the edge left a notch.
+- On a crooked photo the holes of an L were up to 3.5 mm off. Without AI a misread number could become the thickness.
+
+Limits: the 3D part is built from one view. Holes in the upright leg of an angle bracket have to be added in 3D with Hole. The sheets were
+drawn by a program with a pencil-like line, not photographed: a real photo of a real hand drawing is still to be tried (test D).

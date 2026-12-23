@@ -102,6 +102,20 @@ _ROLE_HINTS: tuple[tuple[str, str], ...] = (
 )
 
 
+_VARIANT_TITLES = {
+    "v1_literal": "V1 — Cleaned As-Drawn",
+    "v2_symmetric": "V2 — Symmetric",
+    "v3_print_practical": "V3 — 3D-Print Practical",
+    "v4_polished": "V4 — Polished",
+}
+_VARIANT_SUBTITLES = {
+    "v1_literal": "Exact written dims, snapped",
+    "v2_symmetric": "Equalized bolt patterns && insets",
+    "v3_print_practical": "DFM clearances, walls, inner fillets",
+    "v4_polished": "DFM + concentric outer fillets",
+}
+
+
 def _parse_length_mm(text: str, unit: Unit) -> float | None:
     """A typed size in mm; plain numbers are in ``unit``, and ``54 3/4``, ``3/4"`` or ``19 mm`` work too."""
     text = text.strip()
@@ -121,6 +135,7 @@ class _LengthBox(QDoubleSpinBox):
         super().__init__(parent)
         self._unit = Unit.MM
         self._missing_text = missing_text
+        self.lineEdit().setPlaceholderText("Type the size, for example 5")
         self.setDecimals(4)
         self.setRange(0.0, 2000.0)
         # Only a finished number counts, not every digit while typing "20"
@@ -132,6 +147,24 @@ class _LengthBox(QDoubleSpinBox):
         self.setSingleStep(25.4 / 16.0 if unit == Unit.INCH else 1.0)
         self.setSpecialValueText(self._missing_text(unit))
         self.setValue(self.value())  # show it in the new unit
+
+    def setValue(self, value: float) -> None:  # noqa: N802 (Qt name)
+        super().setValue(value)
+        self._empty_if_missing()
+
+    def _empty_if_missing(self) -> None:
+        """While the box is in use, the sentence about the missing size makes room: digits typed into it were lost."""
+        if self.hasFocus() and self.value() == self.minimum():
+            self.lineEdit().clear()
+
+    def focusInEvent(self, event) -> None:  # noqa: N802 (Qt name)
+        super().focusInEvent(event)
+        self._empty_if_missing()
+
+    def focusOutEvent(self, event) -> None:  # noqa: N802 (Qt name)
+        super().focusOutEvent(event)
+        if self.value() == self.minimum():
+            self.setValue(self.value())  # left empty: say again what will happen
 
     def textFromValue(self, value: float) -> str:  # noqa: N802 (Qt name)
         return _fmt_len_short(value, self._unit)
@@ -594,6 +627,7 @@ class BaseDrawingStudioDialog(QDialog):
         harness: DrawingIngestHarness | None = None,
         setup_prompt_fn: Callable[[str], str] | None = None,
         photos_prompt_fn: Callable[[int, str], str] | None = None,
+        thickness_prompt_fn: Callable[[], str] | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Base Drawing Studio — 2.5D & Multi-View Workbench")
@@ -605,6 +639,7 @@ class BaseDrawingStudioDialog(QDialog):
         self._harness = harness if harness is not None else DrawingIngestHarness(settings_manager=self.settings_manager)
         self._setup_prompt_fn = setup_prompt_fn
         self._photos_prompt_fn = photos_prompt_fn
+        self._thickness_prompt_fn = thickness_prompt_fn
 
         self.source_blueprint: DrawingBlueprint | None = None
         self.variant_bundle: VariantStudioBundle | None = None
@@ -690,15 +725,8 @@ class BaseDrawingStudioDialog(QDialog):
         self._variant_group = QButtonGroup(self)
         self._variant_group.setExclusive(True)
         self.variant_buttons: dict[str, QPushButton] = {}
-        default_labels = {
-            "v1_literal": ("V1 — Cleaned As-Drawn", "Exact written dims, snapped"),
-            "v2_symmetric": ("V2 — Symmetric", "Equalized bolt patterns & insets"),
-            "v3_print_practical": ("V3 — 3D-Print Practical", "DFM clearances, walls, inner fillets"),
-            "v4_polished": ("V4 — Polished", "DFM + concentric outer fillets"),
-        }
         for vid in VARIANT_IDS:
-            title, sub = default_labels[vid]
-            btn = QPushButton(f"{title}\n{sub}", ver_frame)
+            btn = QPushButton(f"{_VARIANT_TITLES[vid]}\n{_VARIANT_SUBTITLES[vid]}", ver_frame)
             btn.setCheckable(True)
             btn.setMinimumHeight(46)
             btn.setStyleSheet(
@@ -847,9 +875,9 @@ class BaseDrawingStudioDialog(QDialog):
         self.btn_export_svg.clicked.connect(self._export_svg_dialog)
         self.btn_build_3d = QPushButton("Send to 3D CAD (Build Part)", self)
         self.btn_build_3d.setStyleSheet("background:#23754C; border-color:#34A36C; font-weight:600;")
-        self.btn_build_3d.clicked.connect(lambda: self.build_3d_part(open_in_sketch_mode=False))
+        self.btn_build_3d.clicked.connect(lambda: self.send_to_3d(open_in_sketch_mode=False))
         self.btn_build_edit = QPushButton("Send && Edit in Sketch Mode", self)
-        self.btn_build_edit.clicked.connect(lambda: self.build_3d_part(open_in_sketch_mode=True))
+        self.btn_build_edit.clicked.connect(lambda: self.send_to_3d(open_in_sketch_mode=True))
         self.btn_close = QPushButton("Close", self)
         self.btn_close.clicked.connect(self.reject)
 
@@ -863,6 +891,8 @@ class BaseDrawingStudioDialog(QDialog):
         root.addLayout(bottom)
 
         self.refresh_engine_badge()
+        for btn in self.findChildren(QPushButton):
+            btn.setAutoDefault(False)  # Enter in a size box must not press a button (it opened the AI settings)
         if initial_image_paths:
             self.load_image_paths(initial_image_paths)
         if initial_blueprint is not None:
@@ -1094,6 +1124,8 @@ class BaseDrawingStudioDialog(QDialog):
         self._refresh_source_photo_view()
         self.lbl_status.setText(f"Loaded '{bp.name}' ({len(bp.views)} view(s)).")
         self._update_action_states()
+        if self._thickness_is_missing():
+            self._go_to_thickness_box("The thickness is not on the drawing. Type it under Part Thickness.")
         self.analysis_finished.emit(True)
 
     def _on_analysis_setup_required(self, reason: str) -> None:
@@ -1184,7 +1216,8 @@ class BaseDrawingStudioDialog(QDialog):
             if btn is None:
                 continue
             rec = "  ★ Recommended" if variant.id == bundle.recommended_variant_id else ""
-            btn.setText(_btn_text(f"{variant.label}{rec}\n{variant.tagline}"))
+            btn.setText(f"{_btn_text(variant.label + rec)}\n{_VARIANT_SUBTITLES[variant.id]}")
+            btn.setToolTip(variant.tagline)  # four whole sentences side by side made the window wider than the screen
 
         self._rebuild_suggestion_cards()
         target_vid = self.active_variant_id if (keep_variant and self.active_variant_id in VARIANT_IDS) else bundle.recommended_variant_id
@@ -1491,6 +1524,8 @@ class BaseDrawingStudioDialog(QDialog):
             self.source_blueprint.thickness_provenance = "inferred"
         self.source_blueprint = recheck_blueprint_after_edit(self.source_blueprint)
         self._regenerate_bundle(keep_variant=True)
+        if val_mm > 0.0:
+            self.lbl_status.setText(f"Part thickness: {_fmt_len_short(val_mm, self.source_blueprint.default_unit)}.")
 
     def _on_notch_depth_edited(self, val_mm: float) -> None:
         if self._suppress_ui or self.source_blueprint is None:
@@ -1614,6 +1649,39 @@ class BaseDrawingStudioDialog(QDialog):
             if found is not None:
                 return found
         return bp.views[0]
+
+    def _thickness_is_missing(self) -> bool:
+        bp = self.active_blueprint or self.source_blueprint
+        return bp is not None and bool(bp.views) and not (bp.part_thickness_mm and bp.part_thickness_mm > 0.0)
+
+    def _go_to_thickness_box(self, message: str) -> None:
+        self.right_tabs.setCurrentIndex(1)
+        self.spin_thickness.setFocus()
+        self.lbl_status.setText(message)
+
+    def _prompt_missing_thickness(self) -> str:
+        """``"type"`` or ``"build"`` (with the assumed thickness)."""
+        if self._thickness_prompt_fn is not None:
+            return self._thickness_prompt_fn()
+        bp = self.active_blueprint or self.source_blueprint
+        assumed = _fmt_len_short(_DEFAULT_THICKNESS_MM, bp.default_unit if bp is not None else Unit.MM)
+        box = QMessageBox(self)
+        box.setWindowTitle("How thick is the part?")
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText("The thickness is not on the drawing.")
+        btn_type = box.addButton("Type the thickness", QMessageBox.ButtonRole.RejectRole)
+        btn_build = box.addButton(f"Build it {assumed} thick", QMessageBox.ButtonRole.AcceptRole)
+        box.setDefaultButton(btn_type)
+        box.setEscapeButton(btn_type)
+        box.exec()
+        return "build" if box.clickedButton() is btn_build else "type"
+
+    def send_to_3d(self, *, open_in_sketch_mode: bool = False) -> bool:
+        """The two send buttons: a thickness nobody gave is asked for, never assumed in silence."""
+        if self._thickness_is_missing() and not self.is_busy() and self._prompt_missing_thickness() != "build":
+            self._go_to_thickness_box("Type the thickness under Part Thickness, then send the part again.")
+            return False
+        return self.build_3d_part(open_in_sketch_mode=open_in_sketch_mode)
 
     def build_3d_part(self, *, open_in_sketch_mode: bool = False) -> bool:
         bp = self.active_blueprint or self.source_blueprint

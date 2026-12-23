@@ -87,6 +87,10 @@ state, the code map, known issues and the roadmap.
   board is a `mitered_board` profile: long edge, width, and a short edge that follows from them, also after an edit. The owner's sheet
   reads right live with 8B (8 s, one question), and in all 30 replayed picture sizes with 8B and with 4B. `tests/test_corner_reader.py` draws
   its own desk. Small frame, leg and front view: next point.
+- **Bracket sketch to STL** (branch `bracket-to-stl`, 2026-12-23, on top of `tools-hand-test-fixes`; not pushed, waiting for hand test D in
+  `docs/OVERNIGHT.md`): `sketch_reader.trace_steps` / `fit_steps` follow an L or stepped outline (turned upright, steps set to their written
+  sizes) for both readers; a size that fits a step is not the thickness. The studio asks for a missing thickness (`send_to_3d`).
+  Tests: `test_bracket_to_stl`. Known: the 3D part is built from one view only.
 - **Picking and Shell** (branch `tools-hand-test-fixes`, 2026-12-23, on top of `sketch-reading-frame-leg-front`; not pushed, waiting for the
   hand test at the top of `docs/OVERNIGHT.md`): `cad_core/sketch/model_picking.py` picks the edge nearest to the pointer that can be seen, else
   the face under it (replaces `vtkCellPicker`). `cad_core/modeling/shell_ops.py` has a second way for open faces next to rounded edges,

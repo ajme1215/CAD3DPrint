@@ -43,7 +43,7 @@ from sketch_ingest.blueprint import (
     reconcile_multiview_dimensions,
     verify_blueprint_geometry,
 )
-from sketch_ingest.contracts import VectorizationConfig
+from sketch_ingest.contracts import DimensionCallout, VectorizationConfig
 from sketch_ingest.corner_reader import CornerTop, find_corner_top, read_corner_top
 from sketch_ingest.local_ai import (
     LlamaServerConfig,
@@ -58,7 +58,15 @@ from sketch_ingest.local_ai import (
 )
 from sketch_ingest.panel_reader import Panel, find_panels, is_drawn_at_an_angle, read_drawing_at_an_angle, read_panels
 from sketch_ingest.pipeline import SketchIngestPipeline
-from sketch_ingest.sketch_reader import find_loops, find_outlines, read_view
+from sketch_ingest.sketch_reader import (
+    Steps,
+    find_loops,
+    find_outlines,
+    fit_steps,
+    read_view,
+    says_thickness,
+    trace_steps,
+)
 from sketch_ingest.preprocess import (
     _separate_structural_and_text,
     detect_ruled_orientation_deg,
@@ -1126,6 +1134,24 @@ def assemble_blueprint_from_vlm(
 # ---------------------------------------------------------------------------
 
 
+def _drawn_steps(
+    src: Path, drawn_aspect: float
+) -> tuple[Steps, tuple[int, int, int, int], list[tuple[float, float]]] | None:
+    """An outline with steps, such as an L, its box and the circles' centers in the photo; ``None`` for a plain one."""
+    prepared = prepare_harness_image(src, auto_orient=True)
+    outlines = find_outlines(prepared.binary_ink)
+    if not outlines or outlines[0].is_rectangular or outlines[0].roundness > 0.88:
+        return None
+    _, _, w, h = outlines[0].box
+    if abs(math.log((w / max(h, 1)) / max(drawn_aspect, 1e-6))) > math.log(1.08):
+        return None  # not the shape the other steps found
+    steps = trace_steps(prepared.binary_ink, outlines[0])
+    if steps is None:
+        return None
+    loops = find_loops(prepared.binary_ink, outlines[0].box, outlines[0])
+    return steps, outlines[0].box, [(bx + 0.5 * bw, by + 0.5 * bh) for bx, by, bw, bh in loops]
+
+
 def ingest_to_blueprint_non_ai(
     image_paths: Sequence[str | Path],
     *,
@@ -1180,16 +1206,68 @@ def ingest_to_blueprint_non_ai(
         bound_ids = {b.callout_id for b in res.bindings}
 
         # Extract linear width / height from authoritative bindings
-        w_callout = next(
-            (callout_by_id[b.callout_id] for b in res.bindings if b.kind == "horizontal_distance" and b.callout_id in callout_by_id),
-            None,
-        )
-        h_callout = next(
-            (callout_by_id[b.callout_id] for b in res.bindings if b.kind == "vertical_distance" and b.callout_id in callout_by_id),
-            None,
-        )
-        w_mm = Length.from_value(w_callout.value, w_callout.unit).mm if (w_callout and not w_callout.check_value) else raw_w
-        h_mm = Length.from_value(h_callout.value, h_callout.unit).mm if (h_callout and not h_callout.check_value) else raw_h
+        steps = _drawn_steps(src, drawn_ar)
+        tilted_w, tilted_h = raw_w, raw_h
+        if steps is not None:  # measure the upright shape, not the box around a crooked one
+            raw_w, raw_h = raw_w * steps[0].box[2] / steps[1][2], raw_h * steps[0].box[3] / steps[1][3]
+            drawn_aspects[view_id] = raw_w / raw_h
+
+        def on_part(p: tuple[float, float]) -> tuple[float, float]:
+            """Where a point of the photo lies on the part, as fractions of its width and height (y up)."""
+            u, v = (p[0] - x0) / max(tilted_w, 1e-6), (p[1] - y0) / max(tilted_h, 1e-6)
+            if steps is None:
+                return u, v
+            bx, by, bw, bh = steps[1]
+            sx0, sy0, sw, sh = steps[0].box
+            at = (bx + u * bw, by + (1.0 - v) * bh)
+            # The lines of a crooked photo are straightened one by one, which shifts their box: the ink itself is exact
+            near = min(steps[2], key=lambda c: math.dist(c, at), default=at)
+            px, py = steps[0].place(near if math.dist(near, at) <= 0.06 * max(bw, bh) else at)
+            return (px - sx0) / sw, 1.0 - (py - sy0) / sh
+
+        line_by_id = {ln.id: ln for ln in res.lines}
+
+        def overall(kind: str, axis: int, raw: float) -> DimensionCallout | None:
+            """The callout of the whole side. On an outline with steps one side has several, the leg's width too."""
+            for b in res.bindings:
+                ln = line_by_id.get(b.target_primitive_id)
+                if b.kind != kind or b.callout_id not in callout_by_id:
+                    continue
+                if not steps or ln is None or abs(ln.end_mm[axis] - ln.start_mm[axis]) >= 0.9 * raw:
+                    return callout_by_id[b.callout_id]
+            return None
+
+        def callout_mm(c: DimensionCallout | None) -> float | None:
+            return Length.from_value(c.value, c.unit).mm if (c is not None and not c.check_value) else None
+
+        w_callout = overall("horizontal_distance", 0, raw_w)
+        h_callout = overall("vertical_distance", 1, raw_h)
+        # Written, but not tied to a line: it is the missing side if it has the length that side is drawn with
+        plain = [c for c in res.callouts if c.prefix == "" and not c.check_value and c.id not in bound_ids]
+        if w_callout is None and callout_mm(h_callout) is not None:
+            drawn = raw_w * callout_mm(h_callout) / raw_h  # type: ignore[operator]
+            w_callout = next((c for c in plain if abs(callout_mm(c) - drawn) <= 0.1 * drawn), None)  # type: ignore[operator]
+        elif h_callout is None and callout_mm(w_callout) is not None:
+            drawn = raw_h * callout_mm(w_callout) / raw_w  # type: ignore[operator]
+            h_callout = next((c for c in plain if abs(callout_mm(c) - drawn) <= 0.1 * drawn), None)  # type: ignore[operator]
+        bound_ids |= {c.id for c in (w_callout, h_callout) if c is not None}
+        w_mm = callout_mm(w_callout) or raw_w
+        h_mm = callout_mm(h_callout) or raw_h
+        if steps and callout_mm(w_callout) is None and callout_mm(h_callout) is not None:
+            w_mm = raw_w * h_mm / raw_h
+        elif steps and callout_mm(h_callout) is None and callout_mm(w_callout) is not None:
+            h_mm = raw_h * w_mm / raw_w
+
+        verts: list[tuple[float, float]] = []
+        if steps is not None:
+            sx0, sy0, sw, sh = steps[0].box
+            verts = [((px - sx0) / sw * w_mm, (1.0 - (py - sy0) / sh) * h_mm) for px, py in steps[0].points]
+        if verts:
+            free = [c for c in res.callouts if c.prefix == "" and not c.check_value and c is not w_callout and c is not h_callout]
+            verts, fitted, all_written = fit_steps(verts, w_mm, h_mm, [callout_mm(c) for c in free])  # type: ignore[misc]
+            bound_ids |= {free[i].id for i in fitted}  # the width of a leg is not the thickness
+            if not all_written:
+                warnings.append("The outline is not a plain rectangle. Check its step sizes: they come from the drawing.")
 
         sx = (w_mm / raw_w) if raw_w > 1e-6 else 1.0
         sy = (h_mm / raw_h) if raw_h > 1e-6 else 1.0
@@ -1197,6 +1275,9 @@ def ingest_to_blueprint_non_ai(
         # Capture unbound plain numeric note as a candidate 2.5D part thickness
         for c in res.callouts:
             if c.id not in bound_ids and c.prefix == "" and not c.check_value and part_thickness_mm is None:
+                if verts and not says_thickness(c.raw_text):
+                    warnings.append(f"Also read '{c.raw_text}', which was not used. Check it against the sketch.")
+                    continue  # an outline with steps has many sizes: a leftover one is no proof of a thickness
                 part_thickness_mm = Length.from_value(c.value, c.unit).mm
                 thickness_provenance = "written"
 
@@ -1222,7 +1303,7 @@ def ingest_to_blueprint_non_ai(
                 BlueprintFeature(
                     id=fid,
                     kind="hole",
-                    center_mm=((cr.center_mm[0] - x0) * sx, (cr.center_mm[1] - y0) * sy),
+                    center_mm=(on_part(cr.center_mm)[0] * w_mm, on_part(cr.center_mm)[1] * h_mm),
                     diameter_mm=dia_mm,
                 )
             )
@@ -1290,10 +1371,10 @@ def ingest_to_blueprint_non_ai(
                 id=view_id,
                 role=role,
                 profile=BlueprintProfile(
-                    shape="rectangle",
+                    shape=("l_shape" if len(verts) == 6 else "polygon") if verts else "rectangle",
                     width_mm=w_mm,
                     height_mm=h_mm,
-                    vertices_mm=rect_vertices_mm(w_mm, h_mm),
+                    vertices_mm=verts or rect_vertices_mm(w_mm, h_mm),
                 ),
                 features=features,
                 dimensions=dimensions,

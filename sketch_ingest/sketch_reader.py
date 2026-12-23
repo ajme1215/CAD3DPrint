@@ -348,6 +348,14 @@ class _Label:
 _OWN_WORDS_RE = re.compile(r"(overall_width|overall_height|part_thickness|hole_diameter)\s*[=:]")
 
 
+# Words that make a size the thickness, whatever else it fits
+_THICK_RE = re.compile(r"thk|thick|\bt\s*=", re.IGNORECASE)
+
+
+def says_thickness(text: str) -> bool:
+    return _THICK_RE.search(text) is not None
+
+
 def _missing() -> dict[str, object]:
     return {"value": None, "unit": "mm", "raw_text": "", "confidence": 0.0, "anchor_label": ""}
 
@@ -430,7 +438,7 @@ def _model_image(bgr: np.ndarray) -> np.ndarray:
     return cv2.resize(bgr, size, interpolation=cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC)
 
 
-def _snap_polygon(polygon: Sequence[tuple[int, int]], tol_deg: float = 12.0) -> list[tuple[float, float]]:
+def _snap_polygon(polygon: Sequence[Sequence[float]], tol_deg: float = 12.0) -> list[tuple[float, float]]:
     """Make nearly horizontal / vertical edges exactly so (both ends move to the edge's middle)."""
     pts = [[float(x), float(y)] for x, y in polygon]
     n = len(pts)
@@ -442,6 +450,114 @@ def _snap_polygon(polygon: Sequence[tuple[int, int]], tol_deg: float = 12.0) -> 
         elif abs(angle - 90.0) <= tol_deg:
             a[0] = b[0] = 0.5 * (a[0] + b[0])
     return [(x, y) for x, y in pts]
+
+
+def _is_stepped(points: Sequence[tuple[float, float]]) -> bool:
+    """True if every edge is level or upright and no edge has collapsed: an L, a U, a step."""
+    n = len(points)
+    if n < 6 or n % 2:
+        return False
+    flat = [abs(points[i][1] - points[(i + 1) % n][1]) < 1e-6 for i in range(n)]
+    upright = [abs(points[i][0] - points[(i + 1) % n][0]) < 1e-6 for i in range(n)]
+    return all(a != b for a, b in zip(flat, upright)) and all(flat[i] != flat[(i + 1) % n] for i in range(n))
+
+
+@dataclass(frozen=True, slots=True)
+class Steps:
+    """An outline with steps, turned upright: a photo is seldom straight, and a tilt would move holes and corners."""
+
+    points: tuple[tuple[float, float], ...]
+    box: tuple[float, float, float, float]  # x, y, w, h of the upright outline
+    turn: np.ndarray  # 2 x 3 matrix from the photo to the upright outline
+
+    def place(self, point: tuple[float, float]) -> tuple[float, float]:
+        x, y = self.turn @ (float(point[0]), float(point[1]), 1.0)
+        return float(x), float(y)
+
+
+def _tilt_deg(points: np.ndarray) -> float:
+    """How far a shape with mostly square corners is turned; 0 for any other shape."""
+    edges = np.roll(points, -1, axis=0) - points
+    lengths = np.hypot(edges[:, 0], edges[:, 1])
+    total = np.sum(lengths * np.exp(4j * np.arctan2(edges[:, 1], edges[:, 0])))
+    tilt = math.degrees(float(np.angle(total))) / 4.0
+    return tilt if abs(total) >= 0.8 * lengths.sum() and abs(tilt) <= 15.0 else 0.0
+
+
+def trace_steps(binary_ink: np.ndarray, outline: Outline) -> Steps | None:
+    """Corners in pixels of an outline that is not a plain rectangle; ``None`` if it cannot be followed.
+
+    A pointer line that crosses the outline cuts a slit into the area inside: slits are filled before the corners
+    are taken. Thin legs, as on an angle bracket seen from the side, need a finer look than a compact shape.
+    """
+    x, y, w, h = outline.box
+    pad = max(8, round(0.03 * max(w, h)))
+    area = np.zeros((h + 2 * pad, w + 2 * pad), np.uint8)
+    shift = np.array([pad - x, pad - y])
+    cv2.drawContours(area, [(outline.contour.reshape(-1, 1, 2) + shift).astype(np.int32)], -1, 255, cv2.FILLED)
+    # A hole whose pointer touches it is cut out of the area together with the pointer
+    for bx, by, bw, bh in find_loops(binary_ink, outline.box):
+        middle, half = (round(bx + 0.5 * bw + shift[0]), round(by + 0.5 * bh + shift[1])), (round(0.5 * bw), round(0.5 * bh))
+        cv2.ellipse(area, middle, half, 0, 0, 360, 255, cv2.FILLED)
+    slit = max(7, round(0.02 * max(w, h))) | 1
+    area = cv2.morphologyEx(area, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (slit, slit)))
+    contours, _ = cv2.findContours(area, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    contour = max(contours, key=cv2.contourArea)
+    perimeter = float(cv2.arcLength(contour, True))
+    leg = 2.0 * float(cv2.contourArea(contour)) / max(perimeter, 1e-6)
+    raw = cv2.approxPolyDP(contour, min(0.02 * perimeter, 0.4 * leg), True).reshape(-1, 2) - shift
+    turn = cv2.getRotationMatrix2D((x + 0.5 * w, y + 0.5 * h), _tilt_deg(raw.astype(float)), 1.0)
+    pts = _snap_polygon(cv2.transform(raw[None].astype(np.float64), turn)[0].tolist())
+    # Corners in the middle of a straight edge say nothing
+    pts = [
+        p for i, p in enumerate(pts)
+        if abs((p[0] - pts[i - 1][0]) * (pts[(i + 1) % len(pts)][1] - p[1])
+               - (p[1] - pts[i - 1][1]) * (pts[(i + 1) % len(pts)][0] - p[0])) > 1.0
+    ]
+    if not 5 <= len(pts) <= 16 or not (_is_stepped(pts) or 0.35 <= outline.fill < 0.87):
+        return None
+    # Straightened edges lie a little inside the drawn box: stretch them back, so the overall size stays exact
+    whole = cv2.transform(outline.contour.reshape(1, -1, 2).astype(np.float64), turn)[0]
+    (x, y), (w, h) = whole.min(axis=0).tolist(), np.ptp(whole, axis=0).tolist()
+    x0, x1 = min(p[0] for p in pts), max(p[0] for p in pts)
+    y0, y1 = min(p[1] for p in pts), max(p[1] for p in pts)
+    if x1 - x0 < 0.5 * w or y1 - y0 < 0.5 * h:
+        return None
+    return Steps(tuple((x + (px - x0) * w / (x1 - x0), y + (py - y0) * h / (y1 - y0)) for px, py in pts), (x, y, w, h), turn)
+
+
+def fit_steps(
+    points: Sequence[tuple[float, float]],
+    width_mm: float,
+    height_mm: float,
+    sizes_mm: Sequence[float],
+) -> tuple[list[tuple[float, float]], set[int], bool]:
+    """Give the steps of an outline their written sizes: ``(points, indexes of the sizes used, every step written)``.
+
+    A written size belongs to a step if it says, within what a hand is off, how far the step is from a side.
+    """
+    pts = [[float(px), float(py)] for px, py in points]
+    used: set[int] = set()
+    complete = True
+    for axis, full_mm in ((0, width_mm), (1, height_mm)):
+        lo, hi = min(p[axis] for p in pts), max(p[axis] for p in pts)
+        per_mm = (hi - lo) / max(full_mm, 1e-6)
+        for level in sorted({p[axis] for p in pts} - {lo, hi}):
+            fits = [
+                (abs(drawn - size), i, lo + size * per_mm if from_lo else hi - size * per_mm)
+                for i, size in enumerate(sizes_mm)
+                for from_lo, drawn in ((True, (level - lo) / per_mm), (False, (hi - level) / per_mm))
+                if 0.0 < size < 0.97 * full_mm and abs(drawn - size) <= max(0.08 * size, 0.012 * max(width_mm, height_mm))
+            ]
+            if not fits:
+                complete = False
+                continue
+            _, _, place = min(fits)
+            used.update(i for _, i, at in fits if abs(at - place) < 1e-6)
+            for p in pts:
+                if p[axis] == level:
+                    p[axis] = place
+    return [(px, py) for px, py in pts], used, complete
 
 
 def read_view(
@@ -496,11 +612,37 @@ def read_view(
         box = model_outline or (0, 0, w_px, h_px)
         notes.append("The outline is not closed in the photo, so its shape was estimated. Check the hole positions.")
     aspect = box[2] / max(box[3], 1)
+    round_part = outline is not None and outline.roundness > 0.88 and 0.85 <= aspect <= 1.18
+    stepped: Steps | None = None
+    if outline is not None and not outline.is_rectangular and not round_part:
+        stepped = trace_steps(binary_ink, outline)
+        if stepped is None:
+            notes.append("The outline could not be followed, so it was taken as a plain rectangle. Check it against the sketch.")
+    frame: Sequence[float] = stepped.box if stepped is not None else box  # what the overall sizes measure
+    aspect = frame[2] / max(frame[3], 1)
 
     width, height, size_notes = choose_overall_size(labels, aspect if outline is not None else None)
     notes += size_notes
-    thickness = _most_common([lb for lb in labels if lb.measures == "part_thickness"])
-    used = {id(lb) for lb in (width, height) if lb is not None} | {id(lb) for lb in hole_labels}
+    steps = list(stepped.points) if stepped is not None else []
+    step_labels: list[_Label] = []
+    all_written = False
+    if steps and (width or height):
+        w_mm = width.mm if width else height.mm * aspect  # type: ignore[union-attr]
+        h_mm = height.mm if height else w_mm / max(aspect, 1e-6)
+        free = [
+            lb for lb in labels
+            if lb is not width and lb is not height and lb.measures != "hole_diameter" and not says_thickness(lb.text)
+        ]
+        steps, fitted, all_written = fit_steps(steps, w_mm, h_mm, [lb.mm for lb in free])
+        step_labels = [free[i] for i in sorted(fitted)]
+    # The model likes to call the width of a leg the thickness. Asking for the thickness beats a wrong one.
+    thickness = _most_common(
+        [lb for lb in labels if lb.measures == "part_thickness" and not any(lb is s for s in step_labels)]
+    )
+    if thickness is None:
+        for text in dict.fromkeys(lb.text for lb in step_labels if lb.measures == "part_thickness"):
+            notes.append(f"'{text}' fits a step of the outline, so it was not taken as the thickness of the part.")
+    used = {id(lb) for lb in (width, height, *step_labels) if lb is not None} | {id(lb) for lb in hole_labels}
     known = {round(lb.mm, 3) for lb in (width, height, thickness) if lb is not None}
     for lb in labels:
         if id(lb) not in used and round(lb.mm, 3) not in known:
@@ -508,10 +650,17 @@ def read_view(
             notes.append(f"Also read '{lb.text}', which was not used. Check it against the sketch.")
 
     # Millimeters per pixel, for holes without a written size
-    scales = [lb.mm / px for lb, px in ((width, box[2]), (height, box[3])) if lb is not None and px > 0]
-    mm_per_px = sum(scales) / len(scales) if scales else 100.0 / max(box[2], 1)
+    scales = [lb.mm / px for lb, px in ((width, frame[2]), (height, frame[3])) if lb is not None and px > 0]
+    mm_per_px = sum(scales) / len(scales) if scales else 100.0 / max(frame[2], 1)
 
     placed = match_holes(model_holes, find_loops(binary_ink, box, outline), box)
+    if stepped is not None:
+        # The box of an L is partly empty: a hole that is only the model's estimate must lie on the part itself
+        shape = np.array(steps, dtype=np.float32)
+        placed = [
+            p for p in placed
+            if p[1] or cv2.pointPolygonTest(shape, stepped.place(_center(p[0])), True) > 0.5 * max(p[0][2:])
+        ]
     if any(not exact for _, exact, _ in placed):
         notes.append("Some hole positions are the AI's estimate, because the circle is not closed in the photo.")
     common = _most_common(hole_labels)
@@ -525,6 +674,8 @@ def read_view(
         cx, cy = _center(hole)
         if outline is not None and outline.is_rectangular:
             cx, cy = outline.straighten((cx, cy))
+        elif stepped is not None:
+            cx, cy = stepped.place((cx, cy))
         label = common
         if several_sizes and 0 <= source < len(hole_sizes):
             named = parse_dimension_text(hole_sizes[source], default_unit)
@@ -547,7 +698,7 @@ def read_view(
             }
         )
 
-    x, y, bw, bh = box
+    x, y, bw, bh = frame
     view: dict[str, object] = {
         "role": role,
         "bbox_norm": [1000.0 * x / w_px, 1000.0 * y / h_px, 1000.0 * (x + bw) / w_px, 1000.0 * (y + bh) / h_px],
@@ -559,11 +710,11 @@ def read_view(
         "notes": [],
     }
     if outline is not None and not outline.is_rectangular:
-        if outline.roundness > 0.88 and 0.85 <= aspect <= 1.18:
+        if round_part:
             view["profile_shape"] = "circle"
-        elif 0.35 <= outline.fill < 0.87 and 5 <= len(outline.polygon) <= 16:
-            pts = _snap_polygon(outline.polygon)
-            view["profile_shape"] = "l_shape" if len(pts) == 6 else "polygon"
-            view["outline_points_norm"] = [[1000.0 * px / w_px, 1000.0 * py / h_px] for px, py in pts]
-            notes.append("The outline is not a plain rectangle. Check its step sizes: they come from the drawing.")
+        elif steps:
+            view["profile_shape"] = "l_shape" if len(steps) == 6 else "polygon"
+            view["outline_points_norm"] = [[1000.0 * px / w_px, 1000.0 * py / h_px] for px, py in steps]
+            if not all_written:
+                notes.append("The outline is not a plain rectangle. Check its step sizes: they come from the drawing.")
     return view, thickness.as_measurement() if thickness else _missing(), notes
