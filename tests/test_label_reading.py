@@ -23,7 +23,13 @@ from sketch_ingest import (
     sanity_check_callouts,
     split_label_text,
 )
-from sketch_ingest.label_ocr import GlyphShape, fix_digit_shapes, glyph_shapes, parse_tsv_pages
+from sketch_ingest.label_ocr import (
+    GlyphShape,
+    fix_digit_shapes,
+    glyph_shapes,
+    join_split_reads,
+    parse_tsv_pages,
+)
 from sketch_ingest.ocr_dimensions import consolidate_reads, parse_dimension_text
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -509,3 +515,80 @@ def test_consolidate_reads_converts_the_value_when_it_borrows_a_unit():
     lb = consolidate_reads([("25.4", 0.9), ('1"', 0.5)], Unit.MM)
     assert lb is not None and lb.value is not None
     assert Length.from_value(lb.value, lb.unit).mm == pytest.approx(25.4)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# The number read apart from its unit, and the loop check that tells a 0 from a 6 / 9
+# ---------------------------------------------------------------------------------------------------------------
+
+
+def _hand_digit(ch: str) -> np.ndarray:
+    """A pen-drawn 0 (one loop filling it) or 6 (a loop in its lower half, a tail above)."""
+    img = np.zeros((130, 90), np.uint8)
+    if ch == "0":
+        cv2.ellipse(img, (45, 65), (24, 42), 0, 0, 360, 255, 6)
+    else:
+        cv2.ellipse(img, (45, 82), (24, 25), 0, 0, 360, 255, 6)
+        cv2.ellipse(img, (62, 82), (42, 68), 0, 180, 250, 255, 6)
+    return img
+
+
+def test_a_loop_that_fills_the_glyph_is_a_zero_and_a_low_loop_is_not():
+    for turn in (None, cv2.ROTATE_90_CLOCKWISE, cv2.ROTATE_90_COUNTERCLOCKWISE):
+        zero, six = _hand_digit("0"), _hand_digit("6")
+        if turn is not None:
+            zero, six = cv2.rotate(zero, turn), cv2.rotate(six, turn)
+        (z,), (s,) = glyph_shapes(zero, 6.0), glyph_shapes(six, 6.0)
+        assert z.loops == 1 and z.loop_fills
+        assert s.loops == 1 and not s.loop_fills
+
+
+def test_fix_digit_shapes_reads_a_filled_loop_as_zero_and_two_stacked_loops_as_eight():
+    five = GlyphShape(0, 0.7, False)
+    zero = GlyphShape(1, 0.7, False, True)
+    six = GlyphShape(1, 0.7, False, False)
+    eight = GlyphShape(2, 0.7, True)
+    assert fix_digit_shapes("56 mm", [five, zero]) == "50 mm"
+    assert fix_digit_shapes("59", [five, zero]) == "50"
+    assert fix_digit_shapes("56 mm", [five, six]) == "56 mm"  # a real 6 stays a 6
+    assert fix_digit_shapes("30", [eight, zero]) == "80"
+    assert fix_digit_shapes("30", [five, zero]) == "30"  # a real 3 stays a 3
+
+
+def test_a_number_read_apart_from_its_unit_needs_a_clean_unit_and_one_glyph_per_digit():
+    five, zero, m = GlyphShape(0, 0.7, False), GlyphShape(1, 0.7, False, True), GlyphShape(0, 0.8, False)
+    shapes = [five, zero, m, m]
+    # the number ends where the rest is a clean unit: not inside the number ("0mm" read as "DMM"), not in the "mm"
+    reads = {
+        1: ([("5", 0.95)], [("DMM", 0.5), ("mm", 0.0)]),
+        2: ([("56", 0.96), ("50", 0.7)], [("mm", 0.6), ("m", 0.9)]),
+        3: ([("507", 0.6)], [("m", 0.9)]),
+    }
+    assert join_split_reads(reads, shapes) == [("50 mm", pytest.approx(0.6)), ("50 mm", pytest.approx(0.6))]
+    # the fullest unit wins: "DIA" alone would leave "mm" in the number
+    reads = {2: ([("50", 0.9)], [("MM DA", 0.3)]), 4: ([("5091", 0.9)], [("DA", 0.8)])}
+    assert join_split_reads(reads, shapes) == [("50 mm DIA", pytest.approx(0.3))]
+    # digits are never made up: two digits in one glyph, a scribble with three loops, no digits at all
+    assert join_split_reads({1: ([("49", 0.5), ("10", 0.4), ("4", 0.4)], [("MM", 0.95)])}, shapes) == []
+    assert join_split_reads({1: ([("3", 0.5)], [("MM", 0.95)])}, [GlyphShape(3, 0.8, False), m]) == []
+    assert join_split_reads({1: ([("", 0.0)], [("MM", 0.95)])}, shapes) == []
+
+
+def test_each_tesseract_launch_uses_one_thread(monkeypatch):
+    """Several launches run side by side; with threads of their own they made each other wait for seconds."""
+    import subprocess
+
+    from sketch_ingest.label_ocr import TESSERACT_CONFIGS, TesseractBatchRunner
+
+    envs = []
+
+    class _Proc:
+        def communicate(self, timeout=None):
+            return b"", b""
+
+        def poll(self):
+            return 0
+
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, **kw: envs.append(kw["env"]) or _Proc())
+    TesseractBatchRunner("tesseract").run([np.full((20, 20), 255, np.uint8)])
+    assert len(envs) == len(TESSERACT_CONFIGS) and all(e["OMP_THREAD_LIMIT"] == "1" for e in envs)

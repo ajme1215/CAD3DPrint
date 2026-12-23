@@ -7,11 +7,11 @@ state, the code map, known issues and the roadmap.
 
 ## 0. Cold-start checklist
 1. Read `GEMINI.md` (hard rules) and this file.
-2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`8502 passed`** expected (~7.7k of them are the generated click matrix).
+2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`8506 passed`** expected (~7.7k of them are the generated click matrix).
    The generated sets (`test_sketch_click_matrix`, `test_sketch_random_actions`) carry the `slow` marker:
    `-m "not slow"` gives a quick check while iterating (814 tests, 7688 deselected), but the full `pytest -v` is what must pass before a commit.
-   On Linux some OCR photo tests fail, depending on the Tesseract version, as they did before this work: `5988` and `5991` in `test_label_reading`
-   on one machine; `5992` and `5991` there plus `test_harness_settings_routing_and_non_ai_fallback` with Tesseract 5.5.6 (2026-12-22).
+   All pass on Linux with Tesseract 5.5.6 since the number of a label is read apart from its unit (branch `text-reading-fixes`,
+   2026-12-22; before, 3 OCR photo tests failed there). Not run on Windows or with other Tesseract versions yet.
 3. **Current state / resume point:** the branch **`holes-and-edges`** (2026-12-22) joins two finished pieces of work, and
    each waits for the owner's hand test. It is **not pushed**:
    - **Phase 3B run 2** (hole wizard; fillet / chamfer on picked edges), merged from `origin/wip-untested`: §4 "Hand-test
@@ -82,7 +82,7 @@ state, the code map, known issues and the roadmap.
   board is a `mitered_board` profile: long edge, width, and a short edge that follows from them, also after an edit. The owner's sheet
   reads right live with 8B (8 s, one question), and in all 30 replayed picture sizes with 8B and with 4B. `tests/test_corner_reader.py` draws
   its own desk. **Not read yet** from the same set of sketches: small frame, leg, front view.
-- **Tests:** **8502 tests** on `holes-and-edges`, the merge of run 2 with the drawing studio work (2026-12-22, Linux: 8499 passed, the 3 known OCR
+- **Tests:** **`8506 passed`** on `text-reading-fixes` (2026-12-22, Linux). **8502 tests** on `holes-and-edges`, the merge of run 2 with the drawing studio work (2026-12-22, Linux: 8499 passed, the 3 known OCR
   photo tests failed as before; not run on Windows).
   **8356 tests** after the desk top reader, the Wayland start fix (`use_x11_for_the_3d_view` in `ui_desktop/app.py`: VTK needs X11
   windows) and the Feature History crash fix (2026-12-22, Linux: 8353 passed, 3 OCR photo tests failed as before; not run on Windows).
