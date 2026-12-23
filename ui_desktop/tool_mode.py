@@ -174,18 +174,20 @@ class ToolModeMixin:
     def tool_guide_lines(self) -> list[np.ndarray]:
         """Lines the open tool draws in the view (world mm polylines): the measured distance, the
         mirror plane, the direction of a pattern."""
+        return self.tool_lines_on_top() + self._tool_plane_lines()
+
+    def tool_lines_on_top(self) -> list[np.ndarray]:
+        """Those that run inside the body, so they are drawn over it: the measured distance, a pattern's direction."""
         session = self.tool_session
         if session is None:
             return []
-        result = session.measurement()
+        result, axis = session.measurement(), session.used_axis()
         lines = [np.asarray(result.line)] if result is not None and result.line is not None else []
-        plane = session.used_plane()
-        if plane is not None:
-            lines.append(plane_outline(plane, session.last_preview.shape))
-        axis = session.used_axis()
-        if axis is not None:
-            lines.append(axis_line(session, *axis))
-        return lines
+        return lines + ([axis_line(session, *axis)] if axis is not None else [])
+
+    def _tool_plane_lines(self) -> list[np.ndarray]:
+        plane = self.tool_session.used_plane() if self.tool_session is not None else None
+        return [] if plane is None else [plane_outline(plane, self.tool_session.last_preview.shape)]
 
     def update_tool_preview(self) -> PreviewResult | None:
         """Rebuild the candidate from the panel's values and show it."""

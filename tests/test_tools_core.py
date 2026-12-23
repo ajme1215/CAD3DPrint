@@ -343,6 +343,13 @@ def test_linear_pattern_warns_about_copies_beside_the_body():
     assert s.update().warnings == ["2 of 5 copies miss the body"]
 
 
+def test_copies_that_land_on_open_places_are_not_called_beside_the_body():
+    doc = plate()  # holes at X = 10 and 30
+    s = ToolSession(doc, "mirror", source_ids=["hole_1"])
+    s.set_fields(plane=FaceRef.fixed(SketchPlane.YZ(20.0)))  # each copy falls on the other hole
+    assert s.update().warnings == ["the copies cut nothing (there is no material where they land)"]
+
+
 def test_linear_pattern_of_the_whole_body_and_bad_numbers():
     doc = plate(holes=())
     s = ToolSession(doc, "linear_pattern")

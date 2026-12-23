@@ -194,7 +194,8 @@ def copy_steps(target: TopoDS_Shape, steps: Sequence[ToolStep], moves: Sequence[
         body = Bnd_Box(gp_Pnt(*lo), gp_Pnt(*hi))
         outside = sum(1 for s in copies if body.IsOut(Bnd_Box(*(gp_Pnt(*p) for p in _bounds(s.shape)))))
         if _volume(target) - _volume(result) <= 1e-6:
-            warnings.append("the copies cut nothing (they miss the body)")
+            why = "they miss the body" if outside == len(copies) else "there is no material where they land"
+            warnings.append(f"the copies cut nothing ({why})")
         elif outside:
             warnings.append(f"{outside} of {len(copies)} copies miss the body")
     warnings.extend(_pieces_warning(target, result))

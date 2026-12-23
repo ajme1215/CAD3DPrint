@@ -273,3 +273,28 @@ def test_offset_plane_in_an_empty_part_and_sketch_from_the_menu(win):
     win.act_sketch_on_offset_plane.trigger()
     assert win.sketch_state == "editing" and win.sketch_session.plane.origin_mm == pytest.approx((10.0, 0.0, 0.0))
     win.cancel_sketch(confirm=False)
+
+
+def test_lines_inside_the_part_are_drawn_over_it(win):
+    """The measured distance and a pattern's direction run inside the part: they go to the layer above the model."""
+    vp = win.viewport
+    assert vp.overlay_renderer.HasViewProp(vp._guide_actor)
+
+    def drawn() -> tuple[int, int]:
+        return vp._guide_poly.GetNumberOfLines(), vp._guide_poly.GetNumberOfVerts()
+
+    shape = win._last_build.shape
+    win.start_tool("measure")
+    click(win, "face", round_face_at(shape, 10, 10))
+    assert drawn() == (0, 0)
+    click(win, "face", round_face_at(shape, 30, 10))
+    assert drawn() == (1, 2)
+    assert vp._guide_poly.GetBounds()[:4] == pytest.approx((10, 30, 10, 10))
+    win.cancel_tool()
+    assert drawn() == (0, 0)
+    win.start_tool("linear_pattern")
+    assert drawn() == (1, 2)
+    win.cancel_tool()
+    win.start_tool("mirror")  # a plane is drawn in place, not over the part
+    assert drawn() == (0, 0) and vp._ref_sketch_poly.GetNumberOfLines() == 1
+    win.cancel_tool()

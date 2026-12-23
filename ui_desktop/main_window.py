@@ -1511,8 +1511,9 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
                     continue
                 polys.append(f.plane.to_world(np.asarray(entity_polyline(f.sketch, eid))))
         polys.extend(self.plane_lines())
-        polys.extend(self.tool_guide_lines())
+        polys.extend(self._tool_plane_lines())
         self.viewport.set_reference_sketches(polys)
+        self.viewport.set_guide_lines(self.tool_lines_on_top())
 
     # ------------------------------------------------------------------
     # Sketch mode: tools and input

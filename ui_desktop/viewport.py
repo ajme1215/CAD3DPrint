@@ -23,7 +23,6 @@ from vtkmodules.vtkInteractionStyle import vtkInteractorStyleTrackballCamera  # 
 from vtkmodules.vtkRenderingAnnotation import vtkAxesActor  # noqa: E402
 from vtkmodules.vtkRenderingCore import (  # noqa: E402
     vtkActor,
-    vtkCellPicker,
     vtkPolyDataMapper,
     vtkRenderer,
 )
@@ -31,6 +30,7 @@ from vtkmodules.vtkInteractionWidgets import vtkOrientationMarkerWidget  # noqa:
 
 from cad_core.modeling.feature_edit import arrow_hit
 from cad_core.modeling.planes import SketchPlane
+from cad_core.sketch.model_picking import pick_edge, pick_face
 from cad_core.sketch.picking import CameraState
 from cad_core.tessellation import DisplayMesh
 from cad_core.units import MM_PER_INCH, Unit
@@ -126,6 +126,11 @@ PICKED_EDGE_COLOR = (1.0, 0.30, 0.68)
 HOVER_EDGE_COLOR = (1.0, 0.90, 0.25)
 #: Mouse moves are coalesced: the hover pick runs at most once per this many ms
 HOVER_PICK_MS = 30
+#: Lines of an open tool (measured distance, pattern direction)
+GUIDE_COLOR = (1.0, 0.82, 0.25)
+#: An edge is picked within this many pixels: while only edges are picked, and while a click can also mean a face
+EDGE_PICK_PX = 12.0
+EDGE_OR_FACE_PICK_PX = 6.0
 ARROW_COLOR = (1.0, 0.74, 0.15)
 ARROW_HOVER_COLOR = (1.0, 0.95, 0.45)
 ARROW_PICK_PX = 12.0
@@ -554,10 +559,21 @@ class CadViewportWidget(QWidget):
         self.arrow_start: tuple[float, float, float] | None = None
         self.arrow_end: tuple[float, float, float] | None = None
 
-        self._rebuild_grid()
+        # Lines of an open tool that run inside the body (measured distance, pattern direction): on the overlay layer
+        self._guide_poly = vtkPolyData()
+        guide_mapper = vtkPolyDataMapper()
+        guide_mapper.SetInputData(self._guide_poly)
+        self._guide_actor = vtkActor()
+        self._guide_actor.SetMapper(guide_mapper)
+        self._guide_actor.GetProperty().SetColor(*GUIDE_COLOR)
+        self._guide_actor.GetProperty().SetLineWidth(3.0)
+        self._guide_actor.GetProperty().SetPointSize(9.0)
+        self._guide_actor.GetProperty().LightingOff()
+        self._guide_actor.PickableOff()
+        self._guide_actor.VisibilityOff()
+        self.overlay_renderer.AddActor(self._guide_actor)
 
-        self._picker = vtkCellPicker()
-        self._picker.SetTolerance(0.008)
+        self._rebuild_grid()
 
         self._style = _CadInteractorStyle(self)
         self.vtk_widget.installEventFilter(self)  # focus-out ends a stuck arrow drag
@@ -617,12 +633,15 @@ class CadViewportWidget(QWidget):
     # Sketch-mode support
     # ------------------------------------------------------------------
 
+    def _pixel_ratio(self) -> float:
+        return float(self.vtk_widget.devicePixelRatioF()) if hasattr(self.vtk_widget, "devicePixelRatioF") else 1.0
+
     def display_size(self) -> tuple[int, int]:
         """Viewport size in display (device) pixels, the space interactor event positions live in."""
         w, h = (int(v) for v in self.vtk_widget.GetRenderWindow().GetSize())
         if self._initialized and w > 0 and h > 0:
             return w, h
-        ratio = float(self.vtk_widget.devicePixelRatioF()) if hasattr(self.vtk_widget, "devicePixelRatioF") else 1.0
+        ratio = self._pixel_ratio()
         return max(1, int(round(self.vtk_widget.width() * ratio))), max(1, int(round(self.vtk_widget.height() * ratio)))
 
     def camera_state(self) -> CameraState:
@@ -752,6 +771,13 @@ class CadViewportWidget(QWidget):
     def set_reference_sketches(self, polylines_world: list[np.ndarray]) -> None:
         """Show finished sketch curves (world (N, 3) polylines) as thin reference wires."""
         fill_polyline_polydata(self._ref_sketch_poly, polylines_world)
+        self._render()
+
+    def set_guide_lines(self, polylines_world: list[np.ndarray]) -> None:
+        """Show an open tool's lines (world (N, 3) polylines) with their ends as dots, never hidden by the model."""
+        ends = np.array([p for pl in polylines_world for p in (pl[0], pl[-1])], dtype=np.float64).reshape(-1, 3)
+        fill_polyline_polydata(self._guide_poly, polylines_world, ends)
+        self._guide_actor.SetVisibility(1 if polylines_world else 0)
         self._render()
 
     # ------------------------------------------------------------------
@@ -921,7 +947,7 @@ class CadViewportWidget(QWidget):
     ) -> SelectionInfo:
         """The B-Rep edge (first) or face of the loaded model under display pixel (x, y), honouring the selection
         mode unless ``edges`` / ``faces`` say otherwise. No highlight, no signal. A model hidden behind a preview
-        is still picked when ``pick_model_mode`` is set (the actor is shown only for the pick; nothing renders)."""
+        is still picked when ``pick_model_mode`` is set. An edge behind the model is only picked in wireframe."""
         mesh = self._display_mesh
         none = SelectionInfo(kind="none", entity_id=-1, display_xy=(float(x), float(y)))
         if mesh is None:
@@ -929,32 +955,16 @@ class CadViewportWidget(QWidget):
         want_edges = self._selection_mode in {"auto", "edge"} if edges is None else edges
         want_faces = self._selection_mode in {"auto", "face"} if faces is None else faces
 
-        def pick_on(actor: vtkActor, tol: float) -> tuple[int, tuple[float, float, float]] | None:
-            if not self._pick_target_visible(actor):
-                return None
-            was = actor.GetVisibility()
-            actor.SetVisibility(1)
-            try:
-                self._picker.InitializePickList()
-                self._picker.AddPickList(actor)
-                self._picker.PickFromListOn()
-                self._picker.SetTolerance(tol)
-                if self._picker.Pick(float(x), float(y), 0, self.renderer):
-                    pos = tuple(float(c) for c in self._picker.GetPickPosition())
-                    return int(self._picker.GetCellId()), pos  # type: ignore[return-value]
-                return None
-            finally:
-                self._picker.PickFromListOff()
-                actor.SetVisibility(was)
-
-        if want_edges:
-            hit = pick_on(self._edge_actor, 0.012)
-            if hit is not None and 0 <= hit[0] < len(mesh.edge_ids):
-                return SelectionInfo("edge", int(mesh.edge_ids[hit[0]]), (float(x), float(y)), hit[1])
-        if want_faces:
-            hit = pick_on(self._face_actor, 0.005)
-            if hit is not None and 0 <= hit[0] < len(mesh.face_ids):
-                return SelectionInfo("face", int(mesh.face_ids[hit[0]]), (float(x), float(y)), hit[1])
+        camera = self.camera_state()
+        if want_edges and self._pick_target_visible(self._edge_actor):
+            tol = (EDGE_PICK_PX if self._selection_mode == "edge" else EDGE_OR_FACE_PICK_PX) * self._pixel_ratio()
+            hit = pick_edge(mesh, camera, x, y, tol, see_through=self._display_mode == "wireframe")
+            if hit is not None:
+                return SelectionInfo("edge", hit[0], (float(x), float(y)), hit[1])
+        if want_faces and self._pick_target_visible(self._face_actor):
+            hit = pick_face(mesh, camera, x, y)
+            if hit is not None:
+                return SelectionInfo("face", hit[0], (float(x), float(y)), hit[1])
         return none
 
     def _handle_pick(self, x: int, y: int) -> None:
