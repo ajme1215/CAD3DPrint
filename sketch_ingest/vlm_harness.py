@@ -31,17 +31,20 @@ import numpy as np
 from cad_core.units import Length, Unit
 from sketch_ingest.bar_reader import Bar, find_bars, read_bar
 from sketch_ingest.blueprint import (
+    SHORT_EDGE,
     BlueprintDimension,
     BlueprintFeature,
     BlueprintProfile,
     BlueprintSection,
     BlueprintView,
     DrawingBlueprint,
+    mitered_board_vertices_mm,
     rect_vertices_mm,
     reconcile_multiview_dimensions,
     verify_blueprint_geometry,
 )
 from sketch_ingest.contracts import VectorizationConfig
+from sketch_ingest.corner_reader import CornerTop, find_corner_top, read_corner_top
 from sketch_ingest.local_ai import (
     LlamaServerConfig,
     LlamaServerManager,
@@ -459,6 +462,21 @@ def _read_bars(
     }
 
 
+def _read_corner_top(
+    prepared: PreparedHarnessImage, client: LocalVlmClient, top: CornerTop, default_unit: Unit
+) -> dict[str, object] | None:
+    boards = read_corner_top(prepared.oriented_bgr, prepared.binary_ink, top, client, default_unit=default_unit)
+    if not boards:
+        return None
+    return {
+        "drawing_mode": "single_2_5d",
+        "separate_parts": True,
+        "part_thickness": {"value": None, "unit": "mm", "raw_text": "", "confidence": 0.0, "anchor_label": ""},
+        "views": boards,
+        "warnings": [],
+    }
+
+
 def _sheet_roles(count: int) -> list[str]:
     """Usual places of the views on a sheet: Top above Front, Right beside Front."""
     return ["top", "front", "right", "left"][:count] if count > 1 else ["single_2_5d"]
@@ -504,6 +522,11 @@ def extract_raw_with_vlm(
 ) -> dict[str, object]:
     """Run Stage 2: read every view of the sheet (see ``sketch_reader``) into one normalized payload."""
     h, w = prepared.oriented_bgr.shape[:2]
+    top = find_corner_top(prepared.binary_ink)
+    if top is not None:
+        boards = _read_corner_top(prepared, client, top, default_unit)
+        if boards is not None:
+            return boards
     bars = _sheet_bars(prepared)
     if bars:
         return _read_bars(prepared, client, bars, default_unit)
@@ -722,7 +745,7 @@ def _make_dimension(
     if meas.get("estimated"):
         note = f"Not written on the sketch: estimated from the drawn {'circle' if kind == 'diameter' else 'proportions'}"
     elif meas.get("computed"):
-        note = "Added up from the sizes along the part"
+        note = "Worked out from the other sizes" if kind != "width" else "Added up from the sizes along the part"
     return BlueprintDimension(
         id=dim_id,
         view_id=view_id,
@@ -734,6 +757,7 @@ def _make_dimension(
         provenance=provenance,
         confidence=conf,
         needs_review=conf < 0.75,
+        check_value=bool(meas.get("check", False)),
         bbox_px=_anchor_bbox_px(prepared, meas.get("anchor_label")),
         note=note,
     )
@@ -795,7 +819,7 @@ def assemble_blueprint_from_vlm(
             )
             bw_px = max(1.0, (bx1 - bx0) * w_px / 1000.0)
             bh_px = max(1.0, (by1 - by0) * h_px / 1000.0)
-            drawn_ar = bw_px / bh_px
+            drawn_ar = float(raw_view.get("drawn_aspect") or bw_px / bh_px)  # the box of a board can stand upright
             drawn_aspect_ratios[view_id] = drawn_ar
 
             w_meas = raw_view.get("width") if isinstance(raw_view.get("width"), dict) else None
@@ -820,6 +844,8 @@ def assemble_blueprint_from_vlm(
                     for pt in outline_norm
                     if isinstance(pt, (list, tuple)) and len(pt) == 2
                 ]
+            elif shape == "mitered_board":
+                verts = mitered_board_vertices_mm(w_mm, h_mm)
             else:
                 verts = rect_vertices_mm(w_mm, h_mm)
 
@@ -861,6 +887,22 @@ def assemble_blueprint_from_vlm(
                         ["profile"],
                         default_unit,
                         prepared,
+                        provenance="inferred" if h_meas.get("computed") or h_meas.get("estimated") else "written",
+                    )
+                )
+            short_meas = raw_view.get("short_edge")
+            if isinstance(short_meas, dict):
+                d_counter += 1
+                dimensions.append(
+                    _make_dimension(
+                        f"{view_id}_dim_{d_counter}",
+                        view_id,
+                        "length",
+                        short_meas,
+                        [SHORT_EDGE],
+                        default_unit,
+                        prepared,
+                        provenance="inferred" if short_meas.get("computed") or short_meas.get("estimated") else "written",
                     )
                 )
 
@@ -932,9 +974,9 @@ def assemble_blueprint_from_vlm(
                 BlueprintSection(float(s["start_mm"]), float(s["end_mm"]), bool(s["notched"]))
                 for s in list(raw_view.get("sections", []))
             ]
+            quantity = max(quantity, int(raw_view.get("quantity", 1)))
+            warnings.extend(str(n) for n in raw_view.get("warnings", []) if str(n) not in warnings)
             if sections:
-                quantity = max(quantity, int(raw_view.get("quantity", 1)))
-                warnings.extend(str(n) for n in raw_view.get("warnings", []) if str(n) not in warnings)
                 bar_unit = _meas_unit(w_meas, default_unit) if w_meas is not None else default_unit
                 if h_meas is None or h_meas.get("value") is None:
                     d_counter += 1
@@ -992,7 +1034,7 @@ def assemble_blueprint_from_vlm(
                 )
             )
 
-    if any(v.sections for v in views) and all(d.unit == Unit.INCH for v in views for d in v.dimensions):
+    if any(v.is_long_part for v in views) and all(d.unit == Unit.INCH for v in views for d in v.dimensions):
         default_unit = Unit.INCH
     if len(views) > 1:
         drawing_mode = "multi_view"

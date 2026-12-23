@@ -13,7 +13,17 @@ import pytest
 from cad_core.modeling.features import OperationType
 from cad_core.units import Unit
 from sketch_ingest import DrawingBlueprint, DrawingIngestHarness, generate_drawing_variants, recheck_blueprint_after_edit
-from sketch_ingest.bar_reader import BarLabel, clean_label_text, find_bars, read_bar_notes, solve_chain
+from sketch_ingest.bar_reader import (
+    Bar,
+    BarLabel,
+    _quiet_column,
+    ask_labels,
+    clean_label_text,
+    find_bars,
+    is_doubtful,
+    read_bar_notes,
+    solve_chain,
+)
 from sketch_ingest.blueprint import blueprint_view_to_ingest_result, set_section_size, set_view_overall_size
 from sketch_ingest.pipeline import add_notches, ingest_to_part_document
 from sketch_ingest.preprocess import extract_sheet_ink
@@ -339,3 +349,86 @@ def test_a_size_with_a_repaired_leading_one_has_to_be_checked():
     assert chain.sections_mm == pytest.approx([15.0, 85.0])
     assert chain.provenance[0] == "assumed"
     assert any("Read '5' as 15" in note for note in chain.notes)
+
+
+def _inch_labels(*read) -> list[BarLabel]:
+    return [BarLabel(text, value * IN, at, value, "in") for text, value, at in read]
+
+
+def test_a_lost_one_in_front_of_a_fraction_is_put_back():
+    """Real 8B labels: 1 1/2 in a box that is too narrow for it is read as 1/2."""
+    labels = _inch_labels(('3"', 3.0, 0.02), ('3"', 3.0, 0.44), ('1/2"', 0.5, 0.99), ("54 3/4", 54.75, 0.48))
+    chain = solve_chain((0.0, 0.043, 0.444, 0.493, 0.973, 1.0), labels, middles=[0.47])
+    assert [round(s / IN, 3) for s in chain.sections_mm] == [3.0, 22.875, 3.0, 24.375, 1.5]
+    assert any("Read '1/2\"' as 1 1/2\"" in note for note in chain.notes)
+
+
+def test_a_lost_one_is_only_looked_for_when_the_labels_leave_a_doubt():
+    """Real 8B labels: 5" is a misread 3". Turning it into 15" would fit too, but nothing asks for it."""
+    ticks = (0.0, 0.036, 0.352, 0.39, 0.753, 0.779, 0.972, 1.0)
+    read = [("20 1/2", 20.5, 0.179), ('3"', 3.0, 0.374), ('3"', 3.0, 0.765), ('5"', 5.0, 0.987), ("23 1/2", 23.5, 0.162),
+            ('50"', 50.0, 0.378), ("19 1/4", 19.25, 0.871), ('3"', 3.0, 0.29)]  # fmt: skip
+    chain = solve_chain(ticks, _inch_labels(*read), lengths_nearby=[69.25 * IN])
+    assert [round(s / IN, 3) for s in chain.sections_mm] == [3.0, 20.5, 3.0, 23.5, 3.0, 13.25, 3.0]
+    assert any("'5\"', which was not used" in note for note in chain.notes)
+
+
+def test_a_stray_mark_does_not_squeeze_the_boxes():
+    """Real 8B labels: a mark beside the end is read as 1 1/4, which would leave boxes of 6 and 1/4 inches."""
+    ticks = (0.0, 0.04, 0.297, 0.345, 0.974, 1.0)
+    read = [('19 1/4"', 19.25, 0.14), ('13 1/4"', 13.25, 0.12), ('34"', 34.0, 0.45), ("54 3/4", 54.75, 0.45), ('1 1/4"', 1.25, 0.98)]
+    chain = solve_chain(ticks, _inch_labels(*read))
+    assert min(chain.sections_mm) > 1.0 * IN
+    assert not chain.adds_up and is_doubtful(chain), "the sizes contradict each other, so the model is asked again"
+    assert any("do not add up" in note for note in chain.notes)
+
+
+def test_sizes_that_add_up_but_do_not_suit_the_drawing_are_doubtful():
+    """Real misreads: 19 1/2 for 19 1/4, and a scribble taken for 3 1/2. Everything adds up all the same."""
+    ticks = (0.0, 0.036, 0.257, 0.285, 0.8, 0.829, 0.972, 1.0)
+    chain = solve_chain(ticks, _inch_labels(('19 1/2"', 19.5, 0.14), ('34"', 34.0, 0.54), ('10"', 10.0, 0.9), ('69 1/4"', 69.25, 0.45)))
+    assert chain.adds_up and chain.odd_size and is_doubtful(chain)
+    assert any("2.875 inches, finer than any size" in note for note in chain.notes)
+
+    ticks = (0.0, 0.036, 0.352, 0.39, 0.753, 0.779, 0.972, 1.0)
+    read = [('3 1/2"', 3.5, 0.02), ("20 1/2", 20.5, 0.18), ('3"', 3.0, 0.37), ('50"', 50.0, 0.38), ("23 1/2", 23.5, 0.16),
+            ('3"', 3.0, 0.28), ('3"', 3.0, 0.77), ('3"', 3.0, 0.98), ("19 1/4", 19.25, 0.87)]  # fmt: skip
+    chain = solve_chain(ticks, _inch_labels(*read))
+    assert chain.adds_up and chain.sections_mm[0] == pytest.approx(3.5 * IN) and is_doubtful(chain)
+    assert any("3.5 inches, but it is drawn like the ones of 3 inches" in note for note in chain.notes)
+
+
+class _Watched(_Recorded):
+    def __init__(self, *answers) -> None:
+        super().__init__(*answers)
+        self.sizes: list[tuple[int, int]] = []
+
+    def chat_json(self, *args, images, **kwargs):
+        self.sizes.append(images[0].shape[:2])
+        return super().chat_json(*args, **kwargs)
+
+
+def test_the_model_gets_enough_pixels_and_a_larger_picture_for_the_second_look(rails_photo):
+    """Below 1024 picture tokens of 32 x 32 pixels the model makes the places up; a flat strip had only 270."""
+    doubtful = [_label('54 3/4"', 388, 700, 478, 800)]
+    client = _Watched(TOP_ANSWER, doubtful, [], [], BOTTOM_ANSWER)
+    sheet = DrawingIngestHarness(vlm_client=client).ingest(rails_photo)
+    assert not client.answers
+    pixels = [h * w for h, w in client.sizes]
+    assert min(pixels) > 1024 * 32 * 32
+    assert pixels[4] > 1.5 * pixels[1]
+    assert _inches(sheet.other_parts[0]) == [3.0, 13.25, 3.0, 34.0, 1.5]
+
+
+def test_a_strip_is_not_halved_through_a_written_size():
+    paper = np.full((300, 1000, 3), 200, np.uint8)
+    bar = Bar(((50.0, 100.0), (950.0, 100.0), (950.0, 130.0), (50.0, 130.0)), (0.0, 1.0), (False,))
+    assert _quiet_column(paper, bar) == pytest.approx(500, abs=3)
+    cut = _quiet_column(paper, bar, [_label('54 3/4"', 440, 600, 560, 700)])
+    assert not 440 <= cut <= 560
+
+
+def test_a_label_listed_again_and_again_counts_once():
+    stuck = [_label('3"', 100, 100, 130, 150)] + [_label('2"', 390 + k % 2, 100, 420, 150) for k in range(20)]
+    read = ask_labels(np.full((300, 1000, 3), 200, np.uint8), 0, 1000, _Recorded(stuck))
+    assert [raw["handwriting"] for raw in read] == ['3"', '2"']

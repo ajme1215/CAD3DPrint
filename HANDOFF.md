@@ -10,7 +10,9 @@ state, the code map, known issues and the roadmap.
 2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`8315 passed`** expected (~7.7k of them are the generated click matrix).
    The generated sets (`test_sketch_click_matrix`, `test_sketch_random_actions`) carry the `slow` marker:
    `-m "not slow"` gives a quick check while iterating (628 tests, 7687 deselected), but the full `pytest -v` is what must pass before a commit.
-   On Linux two `test_label_reading` photo tests (`5988`, `5991`) fail, as they did before this work; everything else passes (2026-12-22).
+   On Linux some OCR photo tests fail, depending on the Tesseract version, as they did before this work: `5988` and `5991` in `test_label_reading`
+   on one machine; `5992` and `5991` there plus `test_harness_settings_routing_and_non_ai_fallback` with Tesseract 5.5.6 (2026-12-22).
+   On the owner's Linux PC `test_bodies_while_sketching_toggle_and_tree_hide_show` can also crash Python, see §5 item 12.
 3. **Current state:** the **Base Drawing Studio** (local AI drawing ingest, phases A to D) is finished and tested on
    the branch `claude/project-thread-rojqvr` and waits for the owner's **hand test on Windows** (real download, real GPU
    speed). Phase 3B run 1 is approved and on `origin/main` (`17d8e9c`).
@@ -58,7 +60,21 @@ state, the code map, known issues and the roadmap.
   which all labels agree with each other, a bar whose label places are made up is asked again in two halves, and the
   length of another part on the sheet decides when two arrangements fit equally well. 8B gets that sheet right. 4B misreads
   labels on it (5 for 3, 19 3/4 for 19 1/4), so its second rail comes out wrong, with notes: use 8B for such sheets.
-- **Tests:** **8315 tests** after the long-part work (2026-12-22, Linux: all passed but the 2 known `test_label_reading` ones). **8288 tests** with the Base Drawing Studio (2026-12-22, Linux: 8286 passed, the 2 known `test_label_reading` ones failed; not run on Windows yet). **`8182 passed`** after Phase 3B run 1 (`test_solid_ops`, `test_face_refs`, `test_rebuild_3b`,
+- **Picture size and second looks (2026-12-22, first runs on a GPU: Radeon RX 7900, Linux, Vulkan):** run live, 8B got the crowded
+  sheet wrong although the replayed answers were right. Cause: a flat strip 1024 pixels wide has about 270 picture tokens, and below
+  1024 tokens Qwen3-VL makes label places up (llama.cpp warns about it). Rail strips are now sent with 1.2 megapixels
+  (`LABEL_IMAGE_MP`), and the places are right with both models. Single labels are still misread now and then, so a doubtful result is
+  asked again in halves and then at 2 megapixels (`is_doubtful`, `certainty`). Doubtful is also: a box finer than any written size, a box
+  unlike its drawn width, or one unlike the boxes drawn the same. Replayed over 24 combinations of picture sizes for each of the four
+  rails, 8B is right in 89 of 96. Live, both sheets are right with 8B (24 to 26 s a sheet). 4B still gets the crowded sheet wrong.
+- **Desk tops that wrap a corner (2026-12-22):** `sketch_ingest/corner_reader.py` finds L-shaped lines inside each other (each line across meets one
+  line down, on the miter), which leaves the dimension lines out. Both arms then are a chain of sizes that must add up (`solve_chain`).
+  The result is a cut list: one part per board width, "make 2" when the arms are the same (a board turned over fits the other arm). A
+  board is a `mitered_board` profile: long edge, width, and a short edge that follows from them, also after an edit. The owner's sheet
+  reads right live with 8B (8 s, one question), and in all 30 replayed picture sizes with 8B and with 4B. `tests/test_corner_reader.py` draws
+  its own desk. **Not read yet** from the same set of sketches: small frame, leg, front view.
+- **Tests:** **8353 tests** after the desk top reader and the Wayland start fix (`use_x11_for_the_3d_view` in `ui_desktop/app.py`: VTK needs X11 windows) (2026-12-22, Linux: 8349 passed, 3 OCR photo tests failed, 1 crashed, all as before the change; not run on Windows).
+  **8315 tests** after the long-part work (2026-12-22, Linux: all passed but the 2 known `test_label_reading` ones). **8288 tests** with the Base Drawing Studio (2026-12-22, Linux: 8286 passed, the 2 known `test_label_reading` ones failed; not run on Windows yet). **`8182 passed`** after Phase 3B run 1 (`test_solid_ops`, `test_face_refs`, `test_rebuild_3b`,
   `test_feature_edit`, `test_ui_solids`, `test_solids_integration`). **`8039 passed`** after the **hardening pass** (313 before it: + `test_sketch_click_matrix` ~7.7k generated cases, `test_sketch_random_actions`, `test_dimension_pick_pairs`, `test_crash_guard`, `test_review_fixes`). (286 after the fix round; the label-reading work added `test_label_reading` 27. 226 after 3A.5; the fix round added `test_handtest_fixes` 21, `test_sketch_commands`
   27, `test_ui_discoverability` 9, `test_import_drive_mode` 7, plus the ingest scoop-shim test). Usually ~15–21 s;
   during the fix round every full run took **4–5 min** (the slow process-launch state, §5 item 4).
@@ -151,7 +167,8 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
   (`SketchIngestPipeline`, `SketchToCadBinder`), `editing.py` (review-dialog editing helpers, `EditHistory`).
   - **Base Drawing Studio (GUI-free):** `local_ai/` (engine + model download, hardware check, `llama-server` on
     `127.0.0.1`, the on / off setting), `vlm_harness.py` (photo preparation and crop, view splitting, answers → blueprint,
-    non-AI fallback), `bar_reader.py` (long parts with notches: `find_bars`, `solve_chain`), `sketch_reader.py` (the two questions per view and the checks against the ink: `find_outlines`,
+    non-AI fallback), `bar_reader.py` (long parts with notches: `find_bars`, `solve_chain`), `corner_reader.py` (desk tops with mitered boards:
+    `find_corner_top`, `read_corner_top`), `sketch_reader.py` (the two questions per view and the checks against the ink: `find_outlines`,
     `find_loops`, `match_holes`, `parse_labels`, `choose_overall_size`), `blueprint.py` (`DrawingBlueprint`, view
     reconciliation, geometry checks, `recheck_blueprint_after_edit`), `design_variants.py` (V1 to V4), `studio_render.py` (SVG).
 - **`ui_desktop/`** — Qt 6 GUI:
@@ -177,7 +194,7 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
   `test_ui_discoverability` (offscreen C), `test_import_drive_mode` (D); 3B: `test_solid_ops` (S1),
   `test_face_refs` + `test_rebuild_3b` (S2), `test_feature_edit` + `test_ui_solids` (S3), `test_solids_integration`
   (cross-slice, pre-3B files, STL); studio: `test_local_ai`, `test_drawing_blueprint`, `test_design_variants`,
-  `test_sketch_reader`, `test_bar_reader`, `test_ui_drawing_studio`; `conftest.py` (QSettings isolation); photos and the pre-3B project files
+  `test_sketch_reader`, `test_bar_reader`, `test_corner_reader`, `test_ui_drawing_studio`; `conftest.py` (QSettings isolation); photos and the pre-3B project files
   (`pre3b_*.cadproj.json` + `pre3b_expected.json`, saved by `1883db6`) in `tests/fixtures/`.
 
 ## 4. What Is Working
@@ -481,6 +498,10 @@ Start: `.\.venv\Scripts\python.exe -m ui_desktop.app`.
     of solids have no preview (use the panel).
 9. **Sketch-mode limitations left after 3A.5:** while editing an existing sketch the full current model is shown (not rolled back to before the sketch); the plane grid is hard to see through a solid whose face lies exactly on the sketch plane (the sketch itself is always visible via the overlay layer). Patterns are plain copies (count / spacing not editable afterwards — linked patterns are in 3B). Trim / extend work on lines, arcs and circles only (not ellipses / splines); the circular-pattern center is the sketch origin when chosen through the dialog. Glyphs are laid out in mm, so they re-space on the next edit after a zoom, not during it. The interaction is covered by offscreen tests and a real-VTK smoke run, but has not been tried by hand on a high-DPI screen.
 10. **Fix-round limitations:** the right-click menu decides "fits" by reference types (plus: no H / V again on a line that already has one); a fitting constraint can still be refused by the solver as redundant / conflicting (reported in the panel as before). Drive-mode import leaves hole *positions* free (only their diameters are dimensioned): add position dimensions in the sketcher if they matter. Drive mode is not the API default (`ingest_to_part_document` keeps `"proportional"` so older callers / tests are unchanged). The tool panel takes 2 rows (~160 px) at 1380 px width; on very small screens it takes 3. A long command-line prompt is clipped (full text in its tooltip). The 3D view stays orbit-free only while sketching (right-drag pans there).
+12. **Unticking a body in Feature History can crash the app** (seen on Linux, 2026-12-22, not fixed): the tick box
+    rebuilds the tree while Qt is still inside `QTreeWidgetItem.setCheckState` of an item of that tree. Reproduced with the code
+    before the desk top reader too (8 of 8 runs of `tests/test_handtest_fixes.py`, though some runs pass). Likely fix: change the
+    existing item, or rebuild the tree once the event has ended.
 
 ---
 

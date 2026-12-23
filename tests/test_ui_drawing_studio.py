@@ -37,7 +37,7 @@ from sketch_ingest import (
     render_blueprint_sheet_svg,
     render_view_svg,
 )
-from sketch_ingest.blueprint import BlueprintSection
+from sketch_ingest.blueprint import SHORT_EDGE, BlueprintSection, mitered_board_vertices_mm
 from sketch_ingest.local_ai import (
     DownloadCancelledError,
     DownloadProgress,
@@ -626,3 +626,40 @@ def test_one_part_shows_no_part_list_and_no_notch_box(manager):
     dlg = _studio(manager, initial_blueprint=_plate())
     assert dlg.cmb_part.isHidden() and dlg.spin_notch_depth.isHidden()
     dlg.reject()
+
+
+def test_mitered_boards_keep_their_slanted_end_when_edited_and_built(manager):
+    inch = 25.4
+
+    def board(name: str, long_edge: float, width: float) -> DrawingBlueprint:
+        dims = [
+            BlueprintDimension("long", "view_1", "width", long_edge, Unit.INCH, ["profile"]),
+            BlueprintDimension("wide", "view_1", "height", width, Unit.INCH, ["profile"]),
+            BlueprintDimension("short", "view_1", "length", long_edge - width, Unit.INCH, [SHORT_EDGE]),
+        ]
+        corners = mitered_board_vertices_mm(long_edge * inch, width * inch)
+        profile = BlueprintProfile("mitered_board", long_edge * inch, width * inch, corners)
+        view = BlueprintView(id="view_1", role="single_2_5d", profile=profile, dimensions=dims)
+        return DrawingBlueprint(name=name, default_unit=Unit.INCH, views=[view], quantity=2, part_thickness_mm=inch)
+
+    sheet = board("Top part 1", 64.0, 4.0)
+    sheet.other_parts = [board("Top part 2", 60.0, 8.0)]
+    dlg = _studio(manager, initial_blueprint=sheet)
+    assert [dlg.cmb_part.itemText(i) for i in range(2)] == ["Part 1 (make 2)", "Part 2 (make 2)"]
+    assert dlg.active_variant_id == "v1_literal"
+
+    _edit_dimension(dlg, "long", "70 1/2")
+    view = dlg.active_blueprint.views[0]
+    corners = mitered_board_vertices_mm(70.5 * inch, 4.0 * inch)
+    assert [v for corner in view.profile.vertices_mm for v in corner] == pytest.approx([v for corner in corners for v in corner])
+    assert next(d for d in view.dimensions if d.id == "short").value == pytest.approx(66.5)
+    row = next(r for r in range(dlg.dim_table.rowCount()) if dlg.dim_table.item(r, 4).text() == SHORT_EDGE)
+    assert "Follows from" in dlg.dim_table.item(row, 2).toolTip()
+    shown = [i.text() for i in dlg.blueprint_view.scene().items() if i.data(0) == "short_edge"]
+    assert shown == ['66 1/2"']
+
+    assert dlg.build_3d_part()
+    assert dlg.wait_for_idle(60000)
+    QCoreApplication.processEvents()
+    volume = dlg.generated_document.rebuild().metrics.volume_mm3 / inch**3
+    assert volume == pytest.approx(0.5 * (70.5 + 66.5) * 4.0, rel=1e-3)

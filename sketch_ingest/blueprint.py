@@ -70,8 +70,11 @@ PROFILE_SHAPES: tuple[str, ...] = (
     "rounded_rectangle",
     "circle",
     "polygon",
+    "mitered_board",
     "custom",
 )
+
+SHORT_EDGE = "short edge"  # what the third size of a mitered board measures
 
 _MISSING_THICKNESS_NOTE = "Part thickness / extrusion depth was not found on the drawing."
 
@@ -96,6 +99,12 @@ def rect_vertices_mm(width_mm: float, height_mm: float) -> list[tuple[float, flo
     w = float(width_mm)
     h = float(height_mm)
     return [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)]
+
+
+def mitered_board_vertices_mm(length_mm: float, width_mm: float) -> list[tuple[float, float]]:
+    """A board with its long edge at the bottom, a square end at x = 0 and the other end cut at 45 degrees."""
+    length, width = float(length_mm), float(width_mm)
+    return [(0.0, 0.0), (length, 0.0), (length - width, width), (0.0, width)]
 
 
 def _pt_tuple(raw: object) -> tuple[float, float]:
@@ -305,6 +314,19 @@ class BlueprintView:
     notch_depth_mm: float | None = None
 
     @property
+    def is_long_part(self) -> bool:
+        """A rail or a board, which is only a few pixels high when all of its length is shown."""
+        return bool(self.sections) or self.profile.shape == "mitered_board"
+
+    @property
+    def title(self) -> str:
+        if self.role != "single_2_5d":
+            return self.role.replace("_", " ").upper()
+        if self.profile.shape == "mitered_board":
+            return "BOARD, ONE END CUT AT 45°"
+        return "LONG FACE" if self.sections else "TOP / 2.5D VIEW"
+
+    @property
     def notches(self) -> list[BlueprintSection]:
         return [s for s in self.sections if s.notched]
 
@@ -476,9 +498,30 @@ def _dim_matches_local_axis(view_role: str, local_axis: str, dim: BlueprintDimen
     return dim.kind == "height"
 
 
+def _resize_mitered_board(view: BlueprintView, local_axis: str, target_mm: float) -> None:
+    """A board stays cut at 45 degrees whatever its size, so its short edge follows from length and width."""
+    profile = view.profile
+    if local_axis == "x":
+        profile.width_mm = float(target_mm)
+    else:
+        profile.height_mm = float(target_mm)
+    profile.vertices_mm = mitered_board_vertices_mm(profile.width_mm, profile.height_mm)
+    short_mm = profile.width_mm - profile.height_mm
+    for dim in view.dimensions:
+        if SHORT_EDGE in dim.target_ids and abs(dim.value_mm - short_mm) > 1e-3:
+            dim.value = round(Length.from_mm(short_mm).to(dim.unit), 4)
+            dim.raw_text = f"{dim.value:g} {dim.unit.value}"
+            dim.provenance = "inferred"
+            dim.check_value = dim.needs_review = False
+            dim.note = "Follows from the long edge and the width"
+
+
 def _scale_view_axis(view: BlueprintView, local_axis: str, target_mm: float) -> None:
     """Proportionally scale a view's profile and feature centers along ``'x'`` or ``'y'``."""
     if target_mm <= 1e-6:
+        return
+    if view.profile.shape == "mitered_board":
+        _resize_mitered_board(view, local_axis, target_mm)
         return
     if local_axis == "x":
         cur = float(view.profile.width_mm)
@@ -734,6 +777,16 @@ def verify_blueprint_geometry(
                 )
             )
             continue
+
+        if view.profile.shape == "mitered_board" and w <= h:
+            findings.append(
+                BlueprintConflict(
+                    code="board_too_short",
+                    severity="error",
+                    message="The board is not longer than it is wide, so nothing is left of its short edge. Check both sizes.",
+                    view_ids=[view.id],
+                )
+            )
 
         if view.id in ratios and ratios[view.id] > 1e-6:
             drawn_ar = float(ratios[view.id])

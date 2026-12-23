@@ -1557,8 +1557,8 @@ def generate_drawing_variants(
         recommended = "v3_print_practical"
     else:
         recommended = "v2_symmetric"
-    if any(v.sections for v in blueprint.views):
-        recommended = "v1_literal"  # a rail that other boards fit into: keep its corners as drawn
+    if any(v.is_long_part for v in blueprint.views):
+        recommended = "v1_literal"  # a rail or a mitered board that other boards fit against: keep its corners as drawn
 
     return VariantStudioBundle(
         source_blueprint=copy.deepcopy(blueprint),

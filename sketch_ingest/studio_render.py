@@ -298,12 +298,9 @@ def _render_view_group(
     parts: list[str] = [f'<g data-view-id="{_esc(view.id)}" data-view-role="{_esc(view.role)}">']
 
     if show_title:
-        role_title = view.role.replace("_", " ").upper()
-        if view.role == "single_2_5d":
-            role_title = "LONG FACE" if view.sections else "TOP / 2.5D VIEW"
         parts.append(
             f'<text x="{ox:.1f}" y="{max(box_y + 18.0, oy - 14.0):.1f}" '
-            f'fill="{pal["title_text"]}" font-size="12" font-weight="600">{_esc(role_title)}</text>'
+            f'fill="{pal["title_text"]}" font-size="12" font-weight="600">{_esc(view.title)}</text>'
         )
 
     res = blueprint_view_to_ingest_result(view)
@@ -504,6 +501,13 @@ def _render_view_group(
             f'<text x="{dim_x + 7.0:.1f}" y="{0.5 * (try_y + bly) + 4.0:.1f}" '
             f'fill="{pal["dim_text"]}" font-size="12" font-family="ui-monospace, monospace">{_esc(h_txt)}</text>'
         )
+        if profile.shape == "mitered_board":
+            s_mm = float(profile.width_mm) - float(profile.height_mm)
+            sx, _sy = to_svg(0.5 * s_mm, profile.height_mm)
+            parts.append(
+                f'<text x="{sx:.1f}" y="{try_y - 6.0:.1f}" text-anchor="middle" data-short-edge="1" '
+                f'fill="{pal["dim_text"]}" font-size="12" font-family="ui-monospace, monospace">{_esc(_fmt_len(s_mm, unit))}</text>'
+            )
 
         # Compact edge-inset summary line if variant_adjusted insets exist
         inset_dims: list[BlueprintDimension] = [

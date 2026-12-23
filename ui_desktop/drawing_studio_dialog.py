@@ -74,7 +74,7 @@ from sketch_ingest import (
     set_view_overall_size,
 )
 from sketch_ingest.bar_reader import clean_label_text
-from sketch_ingest.blueprint import set_section_size
+from sketch_ingest.blueprint import SHORT_EDGE, set_section_size
 from sketch_ingest.local_ai import LocalAiSettingsManager, QtSettingsAdapter
 from sketch_ingest.ocr_dimensions import parse_dimension_text
 from sketch_ingest.pipeline import add_notches
@@ -316,13 +316,12 @@ class _BlueprintCanvasView(QGraphicsView):
                     feat_sev[fid] = c.severity
 
         # View title
-        role_title = ("LONG FACE" if view.sections else "TOP / 2.5D VIEW") if view.role == "single_2_5d" else view.role.replace("_", " ").upper()
-        title_item = QGraphicsSimpleTextItem(role_title)
+        title_item = QGraphicsSimpleTextItem(view.title)
         title_font = QFont("Segoe UI", 9, QFont.Weight.DemiBold)
         title_item.setFont(title_font)
         title_item.setBrush(QBrush(title_color))
         title_item.setFlag(QGraphicsSimpleTextItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
-        if view.sections:
+        if view.is_long_part:
             # A long part is only a few pixels high on screen: keep the title a text line above it
             title_item.setTransform(QTransform.fromTranslate(0.0, -title_item.boundingRect().height() - 6.0))
             title_item.setPos(ox, oy)
@@ -476,7 +475,17 @@ class _BlueprintCanvasView(QGraphicsView):
             h_lbl.setPos(ox + w + off + 1.8, oy + 0.45 * h)
             self._scene.addItem(h_lbl)
 
-            text_room = 0.1 * w if view.sections else 0.0
+            if view.profile.shape == "mitered_board":
+                s_lbl = QGraphicsSimpleTextItem(_fmt_len_short(w - h, unit))
+                s_lbl.setFont(mono_font)
+                s_lbl.setBrush(QBrush(dim_color))
+                s_lbl.setFlag(QGraphicsSimpleTextItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
+                s_lbl.setTransform(QTransform.fromTranslate(0.0, -s_lbl.boundingRect().height() - 4.0))
+                s_lbl.setPos(ox + 0.5 * (w - h), oy)
+                s_lbl.setData(0, "short_edge")
+                self._scene.addItem(s_lbl)
+
+            text_room = 0.1 * w if view.is_long_part else 0.0
             return QRectF(ox - 6.0, oy - off - 6.0, w + off + 24.0 + text_room, h + 2.0 * off + 16.0)
         return QRectF(ox - 6.0, oy - 12.0, w + 12.0, h + 20.0)
 
@@ -1396,6 +1405,9 @@ class BaseDrawingStudioDialog(QDialog):
                     it_val = QTableWidgetItem(shown)
                     if dim.kind in _EDITABLE_DIM_KINDS and self._source_dimension(view.id, dim.id) is not None:
                         it_val.setToolTip("Double-click to type the correct value")
+                    elif SHORT_EDGE in dim.target_ids:
+                        it_val.setFlags(it_val.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                        it_val.setToolTip("Follows from the long edge (width) and the width of the board (height)")
                     else:
                         it_val.setFlags(it_val.flags() & ~Qt.ItemFlag.ItemIsEditable)
                         it_val.setToolTip("Added by this drawing version; untick its suggestion to remove it")

@@ -19,10 +19,15 @@ import numpy as np
 
 from cad_core.units import Length, Unit
 from sketch_ingest.ocr_dimensions import parse_dimension_text
-from sketch_ingest.sketch_reader import READER_SYSTEM_PROMPT, Box, VisionClient, _box_gap, _model_image
+from sketch_ingest.sketch_reader import READER_SYSTEM_PROMPT, Box, VisionClient, _box_gap
 
 MIN_BAR_ASPECT = 5.0
 STRIP_ROWS = 48  # height of a bar once it is straightened
+
+# Size of the picture for a question about places, in megapixels. Below 1024 picture tokens of 32 x 32 pixels Qwen3-VL
+# makes places up (llama.cpp warns about it): a flat strip 1024 pixels wide has only 200 to 400 of them.
+LABEL_IMAGE_MP = 1.2
+SECOND_LOOK_MP = 2.0  # another size gives another reading of a label that was misread
 
 BAR_LABELS_PROMPT = (
     "This sketch shows one long thin part with handwritten notes around it. "
@@ -237,6 +242,7 @@ class BarLabel:
     value: float  # as written, in ``unit``
     unit: str = "mm"
     doubtful: bool = False  # a bare "7" between sizes such as 3" and 20 1/2: more likely a scribble than a size
+    also_at: float | None = None  # its place along the other arm of a corner top, which has the same sizes
 
 
 @dataclass(slots=True)
@@ -253,6 +259,10 @@ class Chain:
     unit: str = "mm"  # of the written sizes
     unused: int = 0  # labels that fit nowhere
     length_known: bool = True  # written, or the sum of written sizes; otherwise estimated from the drawing
+    # A box comes out unlike the sketch: finer than anything written, much wider or narrower than it is drawn, or
+    # different from the boxes drawn the same.
+    # The sizes add up all the same, but one of them may be misread.
+    odd_size: bool = False
 
 
 def clean_label_text(text: str) -> str:
@@ -305,13 +315,30 @@ def solve_chain(
 
     ``lengths_nearby`` are the lengths in mm of the other parts on the sheet. Rails of one frame are often as long as
     each other, which tells two arrangements apart when the length of this one is not written.
+
+    A label can have lost its leading 1. That is only considered when the labels as they are read leave a doubt.
     """
+    as_read = _solve_chain(ticks, labels, middles, lengths_nearby, repair=False)
+    if not is_doubtful(as_read):
+        return as_read
+    repaired = _solve_chain(ticks, labels, middles, lengths_nearby, repair=True)
+    return repaired if certainty(repaired) > certainty(as_read) else as_read
+
+
+def _solve_chain(
+    ticks: Sequence[float],
+    labels: Sequence[BarLabel],
+    middles: Sequence[float],
+    lengths_nearby: Sequence[float],
+    *,
+    repair: bool,
+) -> Chain:
     n = len(ticks) - 1
     drawn = [b - a for a, b in zip(ticks, ticks[1:])]
     if not labels:
         return Chain(None, [], ["inferred"] * n, ["No size is written along the part."], True, length_known=False)
     notes: list[str] = []
-    placed, total = _place_labels(ticks, labels, lengths_nearby)
+    placed, total = _place_labels(ticks, labels, lengths_nearby, repair=repair)
     overall = next((label for label, span, _old in placed if span == (0, n)), None)
     if overall is not None:
         total = overall.mm
@@ -323,7 +350,7 @@ def solve_chain(
     for label in labels:
         if id(label) not in used:
             notes.append(f"Also read '{label.text}', which was not used. Check it against the sketch.")
-            fits = (_fit(ticks, (i, j), label.mm / total, label.at) for i in range(n) for j in range(i + 1, n + 1))
+            fits = (_fit(ticks, (i, j), label.mm / total, label) for i in range(n) for j in range(i + 1, n + 1))
             if not label.doubtful and min(fits) < 0.4:
                 contradicting.append(label.text)
 
@@ -382,29 +409,94 @@ def solve_chain(
     if overall is None and length_known and any(abs(sum(solved) - o) <= 0.004 * o for o in lengths_nearby):
         notes.append("The whole length is not written. The sizes make it as long as another part on this sheet.")
     unused = len(labels) - len(placed)
-    return Chain(overall, [float(v) for v in solved], provenance, notes, adds_up, labels[0].unit, unused, length_known)
+    odd = [v for v, source in zip(solved, provenance) if source == "assumed" and _finer_than_written(v, labels)]
+    if odd:
+        notes.append(
+            f"A box without a written size comes out as {odd[0] / 25.4:g} inches, finer than any size on the sketch. "
+            "One of the sizes may be misread."
+        )
+
+    def said(size_mm: float) -> str:
+        return f"{size_mm / 25.4:.4g} inches" if labels[0].unit == Unit.INCH.value else f"{size_mm:.4g} mm"
+
+    unlike = _box_unlike_drawn(drawn, solved) if adds_up else None
+    uneven = _uneven_box(drawn, solved) if adds_up else None
+    if unlike is not None:
+        notes.append(f"The sizes add up, but the stretch of {said(solved[unlike])} is drawn much wider or narrower. Check the sizes.")
+    if uneven is not None:
+        size, others = (said(v) for v in uneven)
+        notes.append(f"A box comes out as {size}, but it is drawn like the ones of {others}. Check its size against the sketch.")
+    return Chain(
+        overall, [float(v) for v in solved], provenance, notes, adds_up, labels[0].unit, unused, length_known,
+        bool(odd) or unlike is not None or uneven is not None,
+    )  # fmt: skip
 
 
-def _fit(ticks: Sequence[float], span: tuple[int, int], share: float, at: float) -> float:
-    """How badly a size (as a share of the whole length) written at ``at`` suits a stretch; 0 is perfect."""
+def _misfit(share: float, drawn: float) -> float:
+    """0 when a size is drawn to scale. Small boxes are drawn roughly: 3 inches of 69 can come out as 2, hence the 0.015."""
+    return abs(math.log((share + 0.015) / (drawn + 0.015)))
+
+
+def _box_unlike_drawn(drawn: Sequence[float], solved: Sequence[float]) -> int | None:
+    """The stretch that suits its drawn width worst, if that is a lot (real sketches stay below 0.35)."""
+    total = float(sum(solved))
+    worst = max(range(len(drawn)), key=lambda k: _misfit(solved[k] / total, drawn[k]))
+    return worst if _misfit(solved[worst] / total, drawn[worst]) > 0.5 else None
+
+
+def _uneven_box(drawn: Sequence[float], solved: Sequence[float]) -> tuple[float, float] | None:
+    """``(its size, the usual size)`` of a box that differs from at least two equal ones drawn about as wide."""
+    for k, width in enumerate(drawn):
+        alike = [solved[j] for j in range(len(drawn)) if j != k and max(width, drawn[j]) < 0.15 and abs(math.log(width / drawn[j])) < 0.35]
+        for size in alike:
+            if sum(abs(other - size) <= 0.01 * size for other in alike) >= 2 and abs(solved[k] - size) > 0.05 * size:
+                return round(float(solved[k]), 3), round(float(size), 3)
+    return None
+
+
+def _finer_than_written(size_mm: float, labels: Sequence[BarLabel]) -> bool:
+    """2 7/8 inches on a sketch with nothing finer than quarters."""
+    if any(label.unit != Unit.INCH.value for label in labels):
+        return False
+    for step in (1.0, 0.5, 0.25, 0.125, 0.0625):
+        if all(abs(label.value / step - round(label.value / step)) < 1e-6 for label in labels):
+            return abs(size_mm / 25.4 / step - round(size_mm / 25.4 / step)) > 0.01
+    return False
+
+
+def _fit(ticks: Sequence[float], span: tuple[int, int], share: float, label: BarLabel) -> float:
+    """How badly a size (as a share of the whole length) suits a stretch at the place of ``label``; 0 is perfect."""
+    if label.also_at is not None:
+        return min(_fit_at(ticks, span, share, label.at), _fit_at(ticks, span, share, label.also_at))
+    return _fit_at(ticks, span, share, label.at)
+
+
+def _fit_at(ticks: Sequence[float], span: tuple[int, int], share: float, at: float) -> float:
     a, b = ticks[span[0]], ticks[span[1]]
-    # Small boxes are drawn roughly: 3 inches of 69 can come out as 2, hence the 0.015.
     # The model places a label up to a tenth of the picture off, so its value counts for more than its place
-    away, off = abs(at - 0.5 * (a + b)), abs(math.log((share + 0.015) / (b - a + 0.015)))
+    away, off = abs(at - 0.5 * (a + b)), _misfit(share, b - a)
     if away <= 0.5 * (b - a) + 0.12:
         return off + away
     return off + away + 0.2 if away < 0.25 and off < 0.15 else math.inf  # not beside this stretch
 
 
 def _with_leading_one(label: BarLabel) -> BarLabel:
-    """The end tick of a dimension line swallows a leading 1 easily: 19 1/4 is then read as 9 1/4."""
+    """The end tick of a dimension line swallows a leading 1 easily: 19 1/4 is then read as 9 1/4, and 1 1/2 as 1/2."""
     whole = int(label.value)
-    value = label.value + 10 ** len(str(whole)) if whole else label.value
-    return BarLabel(f"1{label.text}" if whole else label.text, label.mm * value / label.value, label.at, value, label.unit)
+    if not whole and "/" not in label.text:
+        return label
+    value = label.value + (10 ** len(str(whole)) if whole else 1)
+    text = f"1{label.text}" if whole else f"1 {label.text}"
+    return BarLabel(text, label.mm * value / label.value, label.at, value, label.unit, also_at=label.also_at)
+
+
+def _written_twice(label: BarLabel, labels: Sequence[BarLabel]) -> bool:
+    """True when another place says the same: then 3" is a size of its own and not a 13" that lost its 1."""
+    return any(abs(other.mm - label.mm) < 0.01 and abs(other.at - label.at) > 0.05 for other in labels)
 
 
 def _place_labels(
-    ticks: Sequence[float], labels: Sequence[BarLabel], lengths_nearby: Sequence[float] = ()
+    ticks: Sequence[float], labels: Sequence[BarLabel], lengths_nearby: Sequence[float] = (), *, repair: bool = True
 ) -> tuple[list[tuple[BarLabel, tuple[int, int], BarLabel]], float]:
     """Put every label beside the stretch it measures, so that all of them agree with each other.
 
@@ -421,13 +513,14 @@ def _place_labels(
             most = 0.2 if label.doubtful else 1.0
             places = []
             for span in spans:
-                gain = most - _fit(ticks, span, label.mm / total, label.at) / 0.6
-                if span == (0, n) and gain > 0.0 and abs(label.at - 0.5) < 0.35:
+                gain = most - _fit(ticks, span, label.mm / total, label) / 0.6
+                if span == (0, n) and gain > 0.0 and any(abs(at - 0.5) < 0.35 for at in (label.at, label.also_at) if at is not None):
                     gain += 0.5  # nearly every sketch states the whole length
                 places.append((gain, span, label))
             longer = _with_leading_one(label)
-            if max(places, key=lambda p: p[0])[0] < 0.5 and longer.mm < 1.03 * total:
-                guesses = [(0.45 - _fit(ticks, span, longer.mm / total, label.at) / 0.6, span, longer) for span in spans]
+            fits_badly = max(places, key=lambda p: p[0])[0] < 0.5
+            if repair and fits_badly and longer.mm < 1.03 * total and not _written_twice(label, labels):
+                guesses = [(0.45 - _fit(ticks, span, longer.mm / total, label) / 0.6, span, longer) for span in spans]
                 places += [guess for guess in guesses if guess[0] > 0.2]  # a guess has to fit well
             places = sorted((p for p in places if p[0] > 0.0), key=lambda p: -p[0])[:5]
             if places:
@@ -445,9 +538,10 @@ def _place_labels(
             steps += 1
             (first, start), (last, end) = at[0], at[n]
             agrees = first == last and any(abs(end - start - other) <= 0.004 * other for other in lengths_nearby)
-            if points + 0.3 * agrees > best[0] + 1e-9:
-                best = (points + 0.3 * agrees, list(chosen), total)
-            if k == len(choices) or points + ahead[k] + 0.3 * bool(lengths_nearby) <= best[0] or steps > 4000:
+            against = sum(_unlike_drawn(ticks, s, at, total) for s in range(n))  # more sizes never make this less
+            if points + 0.3 * agrees - against > best[0] + 1e-9:
+                best = (points + 0.3 * agrees - against, list(chosen), total)
+            if k == len(choices) or points - against + ahead[k] + 0.3 * bool(lengths_nearby) <= best[0] or steps > 4000:
                 return
             old, places = choices[k]
             for gain, (i, j), label in places:
@@ -470,17 +564,25 @@ def _place_labels(
     return best[1], best[2]
 
 
+def _unlike_drawn(ticks: Sequence[float], k: int, at: dict[int, tuple[int, float]], total: float) -> float:
+    """What speaks against an arrangement that leaves a 1/4 inch for a box drawn as wide as the 3 inch ones."""
+    (group, start), (other, end) = at[k], at[k + 1]
+    if group != other:
+        return 0.0  # not settled by the sizes
+    return max(0.0, _misfit((end - start) / total, ticks[k + 1] - ticks[k]) - 0.35)
+
+
 def _likely_lengths(ticks: Sequence[float], spans: Sequence[tuple[int, int]], labels: Sequence[BarLabel]) -> list[float]:
     """Whole lengths in mm that at least one label suggests, the ones that suit most labels first."""
     options = {
         lb.mm / (ticks[j] - ticks[i])
         for lb in labels
         for i, j in spans
-        if math.isfinite(_fit(ticks, (i, j), ticks[j] - ticks[i], lb.at))
+        if math.isfinite(_fit(ticks, (i, j), ticks[j] - ticks[i], lb))
     }
 
     def score(total: float) -> float:
-        costs = (min(_fit(ticks, s, lb.mm / total, lb.at) for s in spans) for lb in labels)
+        costs = (min(_fit(ticks, s, lb.mm / total, lb) for s in spans) for lb in labels)
         # Nothing on the part is longer than the part
         return sum(max(0.0, 1.0 - cost / 0.3) for cost in costs) - sum(lb.mm > 1.03 * total for lb in labels)
 
@@ -515,14 +617,29 @@ def _determined(rows: list[list[float]], n: int) -> list[bool]:
 # ---------------------------------------------------------------------------
 
 
-def _ask_labels(bgr: np.ndarray, x0: int, x1: int, client: VisionClient) -> list[dict[str, object]]:
+def _sized_for_places(bgr: np.ndarray, megapixels: float) -> np.ndarray:
+    scale = math.sqrt(megapixels * 1e6 / (bgr.shape[0] * bgr.shape[1]))
+    size = (max(1, round(bgr.shape[1] * scale)), max(1, round(bgr.shape[0] * scale)))
+    return cv2.resize(bgr, size, interpolation=cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC)
+
+
+def ask_labels(
+    bgr: np.ndarray,
+    x0: int,
+    x1: int,
+    client: VisionClient,
+    *,
+    megapixels: float = LABEL_IMAGE_MP,
+    prompt: str = BAR_LABELS_PROMPT,
+) -> list[dict[str, object]]:
     """The model's labels for the columns ``x0`` to ``x1``, with their places in the whole picture (0..1000)."""
     said = client.chat_json(
         READER_SYSTEM_PROMPT,
-        BAR_LABELS_PROMPT,
-        images=[_model_image(bgr[:, x0:x1])],
+        prompt,
+        images=[_sized_for_places(bgr[:, x0:x1], megapixels)],
         json_schema=BAR_LABELS_JSON_SCHEMA,
         max_tokens=1600,
+        max_side_px=0,  # it has its size already
     )
     labels: list[dict[str, object]] = []
     width = bgr.shape[1]
@@ -531,8 +648,17 @@ def _ask_labels(bgr: np.ndarray, x0: int, x1: int, client: VisionClient) -> list
         if isinstance(raw, dict) and len(raw.get("bbox_2d") or []) == 4:
             a, y0, b, y1 = (float(v) for v in raw["bbox_2d"])
             place = [(x0 * 1000.0 + a * (x1 - x0)) / width, y0, (x0 * 1000.0 + b * (x1 - x0)) / width, y1]
-            labels.append({"bbox_2d": place, "handwriting": raw.get("handwriting", "")})
+            label = {"bbox_2d": place, "handwriting": raw.get("handwriting", "")}
+            if not any(_is_repeat(label, other) for other in labels):
+                labels.append(label)
     return labels
+
+
+def _is_repeat(label: dict[str, object], other: dict[str, object]) -> bool:
+    """The model sometimes gets stuck and lists the same label in the same place again and again."""
+    return label["handwriting"] == other["handwriting"] and all(
+        abs(a - b) <= 8.0 for a, b in zip(label["bbox_2d"], other["bbox_2d"])  # type: ignore[call-overload]
+    )
 
 
 def _places_made_up(raw_labels: list[dict[str, object]]) -> bool:
@@ -571,18 +697,27 @@ def _solve_labels(
     return solve_chain(bar.ticks, labels, [along(x) for x in middles], lengths_nearby), count
 
 
-def _certainty(chain: Chain) -> tuple[bool, bool, int, int]:
-    return bool(chain.sections_mm) and chain.adds_up, chain.length_known, -chain.provenance.count("inferred"), -chain.unused
+def certainty(chain: Chain) -> tuple[bool, bool, bool, int, int]:
+    """To compare readings of one part: the higher, the more of it is confirmed by its own sizes."""
+    solved = bool(chain.sections_mm) and chain.adds_up
+    return solved, chain.length_known, not chain.odd_size, -chain.provenance.count("inferred"), -chain.unused
 
 
-def _quiet_column(bgr: np.ndarray, bar: Bar) -> int:
-    """A column near the middle of the bar where no writing is cut."""
+def is_doubtful(chain: Chain) -> bool:
+    return not all(certainty(chain)[:3]) or "inferred" in chain.provenance
+
+
+def _quiet_column(bgr: np.ndarray, bar: Bar, raw_labels: Sequence[dict[str, object]] = ()) -> int:
+    """A column near the middle of the bar where no writing is cut, as far as the ink and the labels found so far tell."""
     gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
     dark = cv2.morphologyEx(gray, cv2.MORPH_BLACKHAT, np.ones((15, 15), np.uint8)) > 14
     x0, length = bar.corners[0][0], bar.corners[1][0] - bar.corners[0][0]
     lo, hi = int(x0 + 0.3 * length), int(x0 + 0.7 * length)
     window = max(5, int(0.02 * length))
     amount = np.convolve(np.count_nonzero(dark, axis=0), np.ones(window), mode="same")[lo:hi]
+    for raw in raw_labels:
+        a, _y0, b, _y1 = (float(v) * bgr.shape[1] / 1000.0 for v in raw["bbox_2d"])  # type: ignore[attr-defined]
+        amount[max(0, int(a) - window - lo) : max(0, int(b) + window - lo)] += bgr.shape[0]
     return lo + int(np.argmin(amount + 0.05 * window * np.abs(np.arange(hi - lo) - 0.5 * (hi - lo)) / max(hi - lo, 1)))
 
 
@@ -599,15 +734,20 @@ def read_bar(
     A scribbled stretch is a notch, where another board crosses. ``lengths_nearby``: see ``solve_chain``.
     """
     h_px, w_px = bgr.shape[:2]
-    raw_labels = _ask_labels(bgr, 0, w_px, client)
+    raw_labels = ask_labels(bgr, 0, w_px, client)
     chain, count = _solve_labels(raw_labels, bar, h_px, w_px, default_unit, lengths_nearby)
     lost = _places_made_up(raw_labels)
-    if lost or not chain.adds_up or not chain.length_known or "inferred" in chain.provenance:
+    if lost or is_doubtful(chain):
         # On a crowded bar the model can lose its place and repeat itself. Half the bar at twice the size reads better.
-        cut = _quiet_column(bgr, bar)
-        halves = _ask_labels(bgr, 0, cut, client) + _ask_labels(bgr, cut, w_px, client)
+        cut = _quiet_column(bgr, bar, () if lost else raw_labels)
+        halves = ask_labels(bgr, 0, cut, client) + ask_labels(bgr, cut, w_px, client)
         again = _solve_labels(halves, bar, h_px, w_px, default_unit, lengths_nearby)
-        if (lost and again[0].sections_mm) or _certainty(again[0]) > _certainty(chain):
+        if (lost and again[0].sections_mm) or certainty(again[0]) > certainty(chain):
+            chain, count = again
+    if is_doubtful(chain):
+        larger = ask_labels(bgr, 0, w_px, client, megapixels=SECOND_LOOK_MP)
+        again = _solve_labels(larger, bar, h_px, w_px, default_unit, lengths_nearby)
+        if certainty(again[0]) > certainty(chain):
             chain, count = again
     notes = list(chain.notes)
     missing: dict[str, object] = {"value": None, "unit": "mm", "raw_text": "", "confidence": 0.0, "anchor_label": ""}

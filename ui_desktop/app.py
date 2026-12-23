@@ -110,7 +110,19 @@ def create_application(argv: list[str] | None = None) -> QApplication:
     return app
 
 
+def use_x11_for_the_3d_view() -> None:
+    """On Linux under Wayland, let Qt open X11 windows (XWayland), unless the user chose a platform.
+
+    VTK draws into an X11 window. Given a native Wayland one it ends the program with "BadWindow (X_ConfigureWindow)".
+    Must run before the QApplication is made.
+    """
+    env = os.environ
+    if sys.platform.startswith("linux") and env.get("WAYLAND_DISPLAY") and env.get("DISPLAY"):
+        env.setdefault("QT_QPA_PLATFORM", "xcb")
+
+
 def main() -> int:
+    use_x11_for_the_3d_view()
     app = create_application()
     # Unhandled exceptions -> logs/cad3dprint.log + a friendly dialog (installed here only, never at import)
     guard = install_crash_guard(app)
