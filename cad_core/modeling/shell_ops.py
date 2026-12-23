@@ -7,7 +7,10 @@ the wall - and cuts openings that keep a full wall around them. Every result is 
 
 from __future__ import annotations
 
+import hashlib
+import io
 import math
+from collections import OrderedDict
 from typing import Iterator, Sequence
 
 import numpy as np
@@ -24,6 +27,7 @@ from OCP.BRepOffset import BRepOffset_Mode
 from OCP.BRepLib import BRepLib
 from OCP.BRepOffsetAPI import BRepOffsetAPI_MakeOffsetShape, BRepOffsetAPI_MakeThickSolid
 from OCP.BRepPrimAPI import BRepPrimAPI_MakePrism
+from OCP.BRepTools import BRepTools
 from OCP.GeomAbs import (
     GeomAbs_Arc,
     GeomAbs_C0,
@@ -49,6 +53,8 @@ from cad_core.tessellation import tessellate_shape
 WALL_TOL_MM = 1e-3
 #: Points per direction in the check for material left inside
 CHECK_GRID = 8
+#: Shells remembered: every change of the part rebuilds all features, and a shell can take seconds
+REMEMBER = 16
 
 
 def _compound(shapes: Sequence[TopoDS_Shape]) -> TopoDS_Shape:
@@ -374,6 +380,26 @@ def _try_shell(solid: TopoDS_Shape, open_faces: Sequence[TopoDS_Face], thickness
     return None
 
 
+_remembered: OrderedDict[tuple[str, tuple[int, ...], float], TopoDS_Shape | None] = OrderedDict()
+
+
+def _shell_of(solid: TopoDS_Shape, open_faces: Sequence[TopoDS_Face], thickness_mm: float) -> TopoDS_Shape | None:
+    """``_try_shell``, worked out once for the same body, faces and thickness."""
+    text = io.BytesIO()
+    BRepTools.Write_s(solid, text)
+    opened = tuple(i for i, f in enumerate(get_indexed_faces(solid)) if any(f.IsSame(o) for o in open_faces))
+    key = (hashlib.sha256(text.getvalue()).hexdigest(), opened, float(thickness_mm))
+    if key in _remembered:
+        _remembered.move_to_end(key)
+    else:
+        _remembered[key] = _try_shell(solid, open_faces, thickness_mm)
+        if len(_remembered) > REMEMBER:
+            _remembered.popitem(last=False)
+    result = _remembered[key]
+    # a copy: whoever gets it may put a display mesh on it, which must not come back with the next one
+    return None if result is None else BRepBuilderAPI_Copy(result, True, False).Shape()
+
+
 def _why_not(
     solid: TopoDS_Shape, open_faces: Sequence[TopoDS_Face], thickness_mm: float, rounded_by: Sequence[str]
 ) -> str:
@@ -405,7 +431,7 @@ def apply_shell(
         if not faces:
             out.append(solid)  # a separate piece without an open face stays full
             continue
-        result = _try_shell(solid, faces, thickness_mm)
+        result = _shell_of(solid, faces, thickness_mm)
         if result is None:
             raise FeatureError(_why_not(solid, faces, thickness_mm, rounded_by))
         out.append(result)

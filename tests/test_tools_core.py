@@ -624,6 +624,30 @@ def test_shell_the_sample_bracket():
     assert m.is_valid and m.volume_mm3 < 0.6 * doc.last_build.metrics.volume_mm3
 
 
+def test_an_unchanged_shell_is_not_worked_out_again(monkeypatch):
+    from cad_core.modeling import shell_ops
+    from cad_core.tessellation import tessellate_shape
+
+    calls = []
+    real = shell_ops._try_shell
+    monkeypatch.setattr(shell_ops, "_remembered", type(shell_ops._remembered)())
+    monkeypatch.setattr(shell_ops, "_try_shell", lambda *a: calls.append(1) or real(*a))
+    doc = _rounded_plate("ALL_EDGES", 2.0)
+    s = _shelled(doc, 1.0, z=10.0)
+    s.update()
+    s.commit(doc)
+    first = doc.rebuild()
+    volume, box = first.metrics.volume_mm3, _bbox(doc)
+    tessellate_shape(first.shape)  # shown in the window
+    doc.add_feature(MeasureFeature("mea_1", "Measure 1"))
+    assert len(calls) == 1 and doc.rebuild().metrics.volume_mm3 == volume and _bbox(doc) == box and len(calls) == 1
+    doc.get_feature("she_1").thickness = Length.from_mm(1.5)
+    assert doc.rebuild().metrics.volume_mm3 != pytest.approx(volume) and len(calls) == 2
+    doc.get_feature("she_1").thickness = Length.from_mm(1.0)
+    doc.get_feature("ext_1").distance = Length.from_mm(12.0)  # another body
+    assert doc.rebuild().metrics.volume_mm3 != pytest.approx(volume) and len(calls) == 3
+
+
 def test_shell_says_what_to_do_when_it_cannot():
     doc = _rounded_plate("ALL_EDGES", 2.0)
     s = _shelled(doc, 12.0, z=10.0)
