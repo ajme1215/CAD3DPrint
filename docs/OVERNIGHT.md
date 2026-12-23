@@ -7,7 +7,7 @@ Each goal is on its own branch, built on the one before. Nothing is pushed and `
 | 1. Merge of holes and edges | `holes-and-edges` | committed |
 | 2. Fix the 3 failing text-reading tests | `text-reading-fixes` | done, all tests pass |
 | 3. Stage 2 CAD tools | `cad-stage-2` | done, all tests pass |
-| 4. Small frame, leg and front view sketches | | not started |
+| 4. Small frame, leg and front view sketches | `sketch-reading-frame-leg-front` | leg and front view read; small frame has no sizes to read; the 3D sheet is only listed |
 
 ## How to test
 Start the program from the overnight folder. It has the newest branch open:
@@ -153,3 +153,47 @@ Click test:
 - The real window with its 3D view was run on a virtual screen (Xvfb) with a made-up part for Circular Pattern, Shell and Offset
   Plane: preview, picked face, axis line and plane outline are drawn. The other three were only tested without the 3D view.
 - Not checked: Windows, and your own hands on the mouse.
+
+## Goal 4: small frame, leg and front view
+I never opened the photos. I only looked at the text and numbers that the program and the local 8B model gave.
+
+What is on the three sheets that did not work (number = end of the photo name), and what comes out now:
+
+| Sheet | Before | Now |
+|---|---|---|
+| 63, small frame | "35 x 100 x 2 mm", marked as written | shape with its openings, **every size marked "not written"** |
+| 64, leg and front view | one rectangle with wrong sizes | leg: three boards, width of each read. Front view: 5 sizes read and put in the right place |
+| 68, the table drawn in 3D | an L-shape that is not there, two sizes marked as written | no shape: a note that it is drawn in 3D, and the sizes that were read. Nothing is used |
+| 65, 66, 67 (worked before) | right | **the same as before**, compared line by line after a live read |
+
+**Please check this first:** the model finds no size at all on the small frame. The "35 x 100 x 2 mm" from before came from the
+example in the program's own question. If you did write sizes on that sheet, they are too faint to read.
+
+How it works (`sketch_ingest/panel_reader.py`):
+- The lines and openings come from the ink, not from the model.
+- The model is asked twice, with two picture sizes. A size only counts when both answers agree on it, there is handwriting at
+  that place, and it fits the scale of the drawing. Anything else is listed as "Perhaps" or "Also read".
+- What is not written gets a value from the drawing, marked "Review", and is listed under "MISSING DIM".
+
+Choices:
+- A leg of boards side by side becomes a cut list: one part per board width, with "make 2" for equal boards.
+- A front view becomes one flat part with openings. An opening without a line at the bottom stays open.
+- 3D drawings are not turned into a shape. That would be guessing.
+- Now for all sheets: when no overall size is written, the size is shown and marked "Review". Before, it was 100 mm without a word.
+
+Known limits:
+- Sizes of single openings cannot be typed in the Studio, only the overall width and height (the openings go along). If that
+  changes a size that was written, it is marked "Check Value".
+- The small frame has no line at the left and at the bottom. The left edge is taken where the lines end; the bottom stays open.
+- The leg's length and the front view's overall width are not written, so they are estimates.
+
+Tests: `tests/test_panel_reader.py`, with made-up sheets. Also tried without saving it as a test: 60 variations of tilt, size, wobble and
+pencil strength of the made-up frame and table (all found), and three made-up sheets without any size, read live (nothing invented).
+
+Click test:
+1. Open the Drawing Studio (AI), choose photo ...64. Expect three parts: the two kinds of board of the leg and the front view. The leg's
+   length is marked "Review".
+2. In the front view, type the real overall width: the "MISSING DIM" line for it goes away.
+3. Choose photo ...63: a frame with openings, all sizes "Review". Type the real width and height.
+4. Choose photo ...68: a note says that it is drawn in 3D.
+5. Choose ...65, ...66 and ...67: the same as before.

@@ -15,6 +15,7 @@ GUI-free: OpenCV, NumPy and the standard library only. The model client is passe
 from __future__ import annotations
 
 import math
+import re
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -344,6 +345,9 @@ class _Label:
         }
 
 
+_OWN_WORDS_RE = re.compile(r"(overall_width|overall_height|part_thickness|hole_diameter)\s*[=:]")
+
+
 def _missing() -> dict[str, object]:
     return {"value": None, "unit": "mm", "raw_text": "", "confidence": 0.0, "anchor_label": ""}
 
@@ -355,6 +359,8 @@ def parse_labels(raw_labels: object, default_unit: Unit) -> list[_Label]:
         if not isinstance(raw, dict):
             continue
         text = str(raw.get("handwriting", "")).strip()
+        if _OWN_WORDS_RE.search(text):
+            continue  # not handwriting: without a size on the sheet the model fills in the words and examples it was given
         value = raw.get("value")
         value = float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0.0
         unit = str(raw.get("unit", "none"))

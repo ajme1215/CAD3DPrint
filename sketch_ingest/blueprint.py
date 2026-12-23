@@ -81,6 +81,8 @@ _MISSING_THICKNESS_NOTE = "Part thickness / extrusion depth was not found on the
 _MISSING_NOTCH_NOTE = "Notch depth was not found on the drawing: the notches are marked, but not cut, until it is typed in."
 _MISSING_HEIGHT_NOTE = "The height of the long face is not written on the drawing and was estimated from its proportions."
 
+_MISSING_OVERALL_NOTE = "Not written on the drawing, only estimated. Type the real size of: overall "
+
 _AUTHORITATIVE_PROVENANCE = frozenset({"written", "user_edited"})
 
 # Global orthographic axis mapping per view role: (x_global_axis, y_global_axis)
@@ -536,6 +538,7 @@ def _scale_view_axis(view: BlueprintView, local_axis: str, target_mm: float) -> 
             view.profile.center_mm = (view.profile.center_mm[0] * scale, view.profile.center_mm[1])
         for feat in view.features:
             feat.center_mm = (feat.center_mm[0] * scale, feat.center_mm[1])
+        _scale_openings(view, "x", scale)
     else:
         cur = float(view.profile.height_mm)
         scale = (target_mm / cur) if cur > 1e-6 else 1.0
@@ -548,6 +551,25 @@ def _scale_view_axis(view: BlueprintView, local_axis: str, target_mm: float) -> 
             view.profile.center_mm = (view.profile.center_mm[0], view.profile.center_mm[1] * scale)
         for feat in view.features:
             feat.center_mm = (feat.center_mm[0], feat.center_mm[1] * scale)
+        _scale_openings(view, "y", scale)
+
+
+def _scale_openings(view: BlueprintView, local_axis: str, scale: float) -> None:
+    """The openings of a frame grow with it: their sizes were taken from the same drawing."""
+    word = "width" if local_axis == "x" else "height"
+    for dim in view.dimensions:
+        if dim.kind != "length" or not any(t.endswith(f", {word}") for t in dim.target_ids):
+            continue
+        for feat in view.features:
+            if feat.kind == "rect_cutout" and f"{feat.id.replace('_', ' ')}, {word}" in dim.target_ids:
+                setattr(feat, f"{word}_mm", float(getattr(feat, f"{word}_mm") or 0.0) * scale)
+        if abs(scale - 1.0) > 1e-6:
+            dim.value = round(dim.value * scale, 4)
+            dim.raw_text = f"{dim.value:g} {dim.unit.value}"
+            if dim.provenance == "written":
+                dim.check_value = dim.needs_review = True
+                dim.note = "Was written on the sketch, but changed with the overall size: check it"
+            dim.provenance = "inferred"
 
 
 def _place_sections(view: BlueprintView, sizes: Sequence[float]) -> None:
@@ -848,7 +870,8 @@ def verify_blueprint_geometry(
                     )
                 )
             else:
-                safe_min = max(1.5, 0.25 * min(2.0 * rx, 2.0 * ry))
+                # The boards around an opening are narrow on purpose
+                safe_min = 1.5 if feat.kind == "rect_cutout" else max(1.5, 0.25 * min(2.0 * rx, 2.0 * ry))
                 if min_margin < safe_min:
                     findings.append(
                         BlueprintConflict(
@@ -911,6 +934,15 @@ def verify_blueprint_geometry(
                 _append_unique(blueprint.missing_dimensions, msg)
 
     for view in blueprint.views:
+        words = [
+            word
+            for word, axis in (("width", "x"), ("height", "y"))
+            if not view.sections
+            and any(d.provenance == "inferred" and d.needs_review and _dim_matches_local_axis(view.role, axis, d) for d in view.dimensions)
+        ]
+        if words:
+            where = f" ({view.role} view)" if len(blueprint.views) > 1 else ""
+            _append_unique(blueprint.missing_dimensions, _MISSING_OVERALL_NOTE + " and ".join(words) + where + ".")
         if view.sections and any(d.kind == "height" and d.provenance == "inferred" for d in view.dimensions):
             _append_unique(blueprint.missing_dimensions, _MISSING_HEIGHT_NOTE)
         if not view.notches:
@@ -1007,7 +1039,11 @@ def recheck_blueprint_after_edit(
     if bp.part_thickness_mm is not None:
         bp.missing_dimensions = [m for m in bp.missing_dimensions if m != _MISSING_THICKNESS_NOTE]
     # Added again by the check below while they still hold
-    bp.missing_dimensions = [m for m in bp.missing_dimensions if m not in (_MISSING_NOTCH_NOTE, _MISSING_HEIGHT_NOTE)]
+    bp.missing_dimensions = [
+        m
+        for m in bp.missing_dimensions
+        if m not in (_MISSING_NOTCH_NOTE, _MISSING_HEIGHT_NOTE) and not m.startswith(_MISSING_OVERALL_NOTE)
+    ]
     bp.conflicts = cross + kept_aspect + verify_blueprint_geometry(bp)
     return bp
 

@@ -1408,6 +1408,9 @@ class BaseDrawingStudioDialog(QDialog):
                     elif SHORT_EDGE in dim.target_ids:
                         it_val.setFlags(it_val.flags() & ~Qt.ItemFlag.ItemIsEditable)
                         it_val.setToolTip("Follows from the long edge (width) and the width of the board (height)")
+                    elif dim.kind == "length":
+                        it_val.setFlags(it_val.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                        it_val.setToolTip("Goes along with the overall width and height. Change it alone in the sketch, after the import")
                     else:
                         it_val.setFlags(it_val.flags() & ~Qt.ItemFlag.ItemIsEditable)
                         it_val.setToolTip("Added by this drawing version; untick its suggestion to remove it")

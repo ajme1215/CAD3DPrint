@@ -56,6 +56,7 @@ from sketch_ingest.local_ai import (
     get_installed_paths,
     recommend_model_tier,
 )
+from sketch_ingest.panel_reader import Panel, find_panels, is_drawn_at_an_angle, read_drawing_at_an_angle, read_panels
 from sketch_ingest.pipeline import SketchIngestPipeline
 from sketch_ingest.sketch_reader import find_loops, find_outlines, read_view
 from sketch_ingest.preprocess import (
@@ -477,6 +478,34 @@ def _read_corner_top(
     }
 
 
+def _sheet_panels(prepared: PreparedHarnessImage) -> list[Panel]:
+    """Frames and boards side by side; empty when the sheet shows round holes, which the hole reader handles."""
+    panels = find_panels(prepared.binary_ink)
+    for panel in panels:
+        for i in panel.openings or range(len(panel.areas)):
+            box = panel.areas[i]
+            if any(0.8 < w / max(h, 1) < 1.25 and w >= 0.2 * min(box[2:]) for _x, _y, w, h in find_loops(prepared.binary_ink, box)):
+                return []
+    return panels
+
+
+def _lies_in(box: tuple[int, int, int, int], outer: tuple[int, int, int, int]) -> bool:
+    """The rails of a frame look like long parts of their own, but they lie in the frame."""
+    cx, cy = box[0] + 0.5 * box[2], box[1] + 0.5 * box[3]
+    x, y, w, h = outer
+    return x <= cx <= x + w and y <= cy <= y + h
+
+
+def _as_parts(views: list[dict[str, object]]) -> dict[str, object]:
+    return {
+        "drawing_mode": "single_2_5d",
+        "separate_parts": True,
+        "part_thickness": {"value": None, "unit": "mm", "raw_text": "", "confidence": 0.0, "anchor_label": ""},
+        "views": views,
+        "warnings": [],
+    }
+
+
 def _sheet_roles(count: int) -> list[str]:
     """Usual places of the views on a sheet: Top above Front, Right beside Front."""
     return ["top", "front", "right", "left"][:count] if count > 1 else ["single_2_5d"]
@@ -528,8 +557,15 @@ def extract_raw_with_vlm(
         if boards is not None:
             return boards
     bars = _sheet_bars(prepared)
-    if bars:
+    panels = _sheet_panels(prepared)
+    if bars and not all(any(_lies_in(bar.box, panel.box) for panel in panels) for bar in bars):
         return _read_bars(prepared, client, bars, default_unit)
+    if panels:
+        return _as_parts(read_panels(prepared.oriented_bgr, prepared.binary_ink, panels, client, default_unit=default_unit))
+    if is_drawn_at_an_angle(prepared.binary_ink):
+        return _as_parts(
+            [read_drawing_at_an_angle(prepared.oriented_bgr, prepared.binary_ink, client, default_unit=default_unit)]
+        )
     regions = _view_regions(prepared)
     roles = [view_role_hint] if (view_role_hint and len(regions) == 1) else _sheet_roles(len(regions))
     views: list[dict[str, object]] = []
@@ -698,6 +734,14 @@ def _meas_value_mm(meas: dict[str, object] | None, fallback_unit: Unit) -> float
     return Length.from_value(float(val), _meas_unit(meas, fallback_unit)).mm
 
 
+def _unwritten(size_mm: float, unit: Unit) -> dict[str, object]:
+    value = round(Length.from_mm(size_mm).to(unit), 4)
+    return {
+        "value": value, "unit": unit.value, "raw_text": f"{value:g} {unit.value}", "confidence": 0.0, "anchor_label": "",
+        "estimated": True,
+    }  # fmt: skip
+
+
 def _bbox_norm_to_px(bbox_norm: Sequence[float], w_px: int, h_px: int) -> tuple[int, int, int, int]:
     x0 = max(0, min(w_px, int(round(float(bbox_norm[0]) * w_px / 1000.0))))
     y0 = max(0, min(h_px, int(round(float(bbox_norm[1]) * h_px / 1000.0))))
@@ -836,6 +880,11 @@ def assemble_blueprint_from_vlm(
                 h_mm = max(1.0, w_mm / max(drawn_ar, 1e-3))
             assert w_mm is not None and h_mm is not None
 
+            # A size that is not written is shown as an estimate that asks for the real one, never silently
+            w_meas = w_meas if _meas_value_mm(w_meas, default_unit) else _unwritten(w_mm, default_unit)
+            if h_meas is None or not _meas_value_mm(h_meas, default_unit):
+                h_meas = h_meas if raw_view.get("sections") else _unwritten(h_mm, default_unit)
+
             shape = str(raw_view.get("profile_shape", "rectangle"))
             outline_norm = raw_view.get("outline_points_norm")
             if isinstance(outline_norm, list) and len(outline_norm) >= 3:
@@ -903,6 +952,22 @@ def assemble_blueprint_from_vlm(
                         default_unit,
                         prepared,
                         provenance="inferred" if short_meas.get("computed") or short_meas.get("estimated") else "written",
+                    )
+                )
+
+            for inner in list(raw_view.get("inner_sizes", [])):
+                d_counter += 1
+                size = inner["size"]
+                dimensions.append(
+                    _make_dimension(
+                        f"{view_id}_dim_{d_counter}",
+                        view_id,
+                        "length",
+                        size,
+                        [str(inner["target"])],
+                        default_unit,
+                        prepared,
+                        provenance="inferred" if size.get("computed") or size.get("estimated") else "written",
                     )
                 )
 
