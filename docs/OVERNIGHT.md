@@ -6,7 +6,7 @@ Each goal is on its own branch, built on the one before. Nothing is pushed and `
 |---|---|---|
 | 1. Merge of holes and edges | `holes-and-edges` | committed |
 | 2. Fix the 3 failing text-reading tests | `text-reading-fixes` | done, all tests pass |
-| 3. Stage 2 CAD tools | `cad-stage-2` | in progress: Measure, Mirror done |
+| 3. Stage 2 CAD tools | `cad-stage-2` | in progress: Measure, Mirror, Linear Pattern done |
 | 4. Small frame, leg and front view sketches | | not started |
 
 ## How to test
@@ -83,3 +83,18 @@ Click test:
    rectangle. OK.
 3. Double-click "[Mirror] Mirror 1" in Feature History. Under Copy, tick only a hole and choose the YZ plane. OK.
 4. Ctrl+Z: the doubled bracket is back. Ctrl+Z again: the plain bracket.
+
+### Linear Pattern
+Choices:
+- One direction per pattern: X, Y, Z or a straight edge you click. For a grid, make a pattern of the pattern.
+- Count includes the original. Spacing is from one to the next.
+- It copies the feature selected in Feature History, otherwise the last one that can be copied.
+- It says how many copies miss the part.
+
+Click test:
+1. Make a plate: sketch a rectangle on XY, Extrude 10 mm. Solid > Hole..., click the top face, click near one corner, OK.
+2. Solid > Linear Pattern...: "Hole 1" is ticked. Set Count 4 and Spacing 10, look at the preview, OK.
+3. Solid > Linear Pattern... again: "Linear Pattern 1" is ticked. Choose Y axis, Count 2, OK: a grid of 8 holes. If the copies go
+   off the plate, tick "The other way".
+4. Double-click "[Pattern] Linear Pattern 1", change Count to 3, OK: the grid has 6 holes.
+5. Ctrl+Z: 8 holes again.

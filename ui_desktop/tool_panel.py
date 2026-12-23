@@ -11,6 +11,7 @@ from typing import Any
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDoubleSpinBox,
     QFormLayout,
@@ -19,14 +20,16 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QPushButton,
+    QSpinBox,
     QVBoxLayout,
     QWidget,
 )
 
 from cad_core.modeling.feature_edit import PreviewResult
 from cad_core.modeling.measure import Measurement
-from cad_core.modeling.tool_edit import ToolSession
-from cad_core.units import DocumentUnits
+from cad_core.modeling.tool_edit import AXIS_KINDS, ToolSession
+from cad_core.modeling.tool_features import MAX_COPIES, MIN_COPIES
+from cad_core.units import DocumentUnits, Length, Unit
 from ui_desktop.solid_panel import PREVIEW_DEBOUNCE_MS
 
 KEYS_HINT = "Enter = OK, Esc = Cancel"
@@ -107,6 +110,21 @@ class ToolPanel(QWidget):
         self.cmb_plane.currentIndexChanged.connect(lambda *_: self._touch("plane"))
         self._add_row("plane", "Mirror plane:", self.cmb_plane)
 
+        self.cmb_axis = QComboBox(self)
+        self.cmb_axis.setToolTip("X, Y or Z, or click an edge of the model")
+        self.cmb_axis.currentIndexChanged.connect(lambda *_: self._touch("axis"))
+        self._add_row("axis", "Direction:", self.cmb_axis)
+        self.chk_reverse = QCheckBox("The other way", self)
+        self.chk_reverse.toggled.connect(lambda *_: self._touch("reverse"))
+        self._add_row("reverse", "", self.chk_reverse)
+        self.spin_count = QSpinBox(self)
+        self.spin_count.setRange(MIN_COPIES, MAX_COPIES)
+        self.spin_count.setToolTip("How many there are in the end, the original included")
+        self.spin_count.valueChanged.connect(lambda *_: self._touch("count"))
+        self._add_row("count", "Count:", self.spin_count)
+        self.spins: dict[str, QDoubleSpinBox] = {}
+        self._add_length("spacing", "Spacing:", "From one to the next")
+
         self.result_label = QLabel("", self)
         self.result_label.setWordWrap(True)
         self.result_label.setStyleSheet("font-size:14px; font-weight:600;")
@@ -127,6 +145,24 @@ class ToolPanel(QWidget):
         row.addWidget(self.btn_clear_picks)
         box.addLayout(row)
         self._add_row("picks", "Picked:", picks)
+
+    def _add_length(self, key: str, label: str, tip: str) -> None:
+        spin = QDoubleSpinBox(self)
+        spin.setDecimals(3)
+        spin.setToolTip(tip)
+        spin.valueChanged.connect(lambda *_: self._touch(key))
+        self.spins[key] = spin
+        self._add_row(key, label, spin)
+
+    def _load_length(self, key: str, value: Length, *, lowest_mm: float = 0.01) -> None:
+        units, spin = self._units, self.spins[key]
+        inch = units.display_unit == Unit.INCH
+        spin.setSuffix(f" {units.display_unit.value}")
+        # the smallest value must show as non-zero with 3 decimals (0.001 in, 0.01 mm)
+        spin.setRange(max(0.001, units.to_display(lowest_mm)) if lowest_mm > 0 else units.to_display(lowest_mm),
+                      units.to_display(100000.0))
+        spin.setSingleStep(0.05 if inch else 1.0)
+        spin.setValue(units.to_display(value))
 
     def _add_row(self, key: str, label: str, widget: QWidget) -> None:
         self._rows[key] = widget
@@ -169,6 +205,27 @@ class ToolPanel(QWidget):
     def _load_measure(self, session: ToolSession) -> None:
         self._show_rows("picks", "result")
         self.show_measurement(None)
+
+    def _load_linear_pattern(self, session: ToolSession) -> None:
+        f = session.feature
+        self._show_rows("sources", "axis", "reverse", "count", "spacing")
+        self._load_sources(session)
+        self.show_axis(session)
+        self.chk_reverse.setChecked(f.reverse)
+        self.spin_count.setValue(f.count)
+        self._load_length("spacing", f.spacing)
+
+    def show_axis(self, session: ToolSession) -> None:
+        """The axis list with the session's axis selected (after a click on an edge)."""
+        was, self._loading = self._loading, True
+        try:
+            choices = session.pattern_axis_choices()
+            self.cmb_axis.clear()
+            for text, value in choices:
+                self.cmb_axis.addItem(text, value)
+            self.cmb_axis.setCurrentIndex(self.cmb_axis.findData(session.feature.axis))
+        finally:
+            self._loading = was
 
     def _load_sources(self, session: ToolSession) -> None:
         self.source_list.clear()
@@ -222,6 +279,9 @@ class ToolPanel(QWidget):
         if self.kind == "mirror":
             self._touched.discard("plane")  # the click is newer than the list
             self.show_plane(session)
+        elif self.kind in AXIS_KINDS:
+            self._touched.discard("axis")
+            self.show_axis(session)
 
     def show_picks(self, session: ToolSession) -> None:
         """The pick list (after a click)."""
@@ -249,6 +309,15 @@ class ToolPanel(QWidget):
             out["sources"] = self.sources()
         if "plane" in self._touched:
             out["plane"] = self._planes[self.cmb_plane.currentIndex()][1]
+        if "axis" in self._touched:
+            out["axis"] = self.cmb_axis.currentData()
+        if "reverse" in self._touched:
+            out["reverse"] = self.chk_reverse.isChecked()
+        if "count" in self._touched:
+            out["count"] = self.spin_count.value()
+        for key, spin in self.spins.items():
+            if key in self._touched:
+                out[key] = Length.from_value(spin.value(), self._units.display_unit).mm
         return out
 
     def set_hint(self, text: str) -> None:
@@ -266,10 +335,14 @@ class ToolPanel(QWidget):
 
     def focus_value(self) -> None:
         """The tool's main number takes the focus, its text selected."""
+        spin = {"linear_pattern": self.spin_count}.get(self.kind)
+        if spin is not None:
+            spin.setFocus(Qt.FocusReason.OtherFocusReason)
+            spin.selectAll()
 
     def flush_edits(self) -> None:
         """Read text still being typed in the number fields (Enter = OK reads the typed value)."""
-        for spin in self.findChildren(QDoubleSpinBox):
+        for spin in (self.spin_count, *self.spins.values()):
             spin.interpretText()
 
     @property

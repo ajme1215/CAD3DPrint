@@ -27,6 +27,7 @@ from cad_core.modeling.features import (
     ExtrudeFeature,
     Feature,
     HoleFeature,
+    LinearPatternFeature,
     MeasureFeature,
     MirrorFeature,
     RevolveFeature,
@@ -35,10 +36,14 @@ from cad_core.modeling.measure import Measurement
 from cad_core.modeling.operations import analyze_shape
 from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.references import FaceRef
+from cad_core.units import Length
 
-TOOL_KINDS = ("measure", "mirror")
+TOOL_KINDS = ("measure", "mirror", "linear_pattern")
 #: Tools that copy features or the whole body
-COPY_KINDS = ("mirror",)
+COPY_KINDS = ("mirror", "linear_pattern")
+#: Tools that run along / about an axis
+AXIS_KINDS = ("linear_pattern",)
+DEFAULT_SPACING_MM = 10.0
 #: The origin planes offered by the tools that need a plane
 ORIGIN_PLANES = (("XY plane", SketchPlane.XY()), ("XZ plane", SketchPlane.XZ()), ("YZ plane", SketchPlane.YZ()))
 
@@ -68,6 +73,14 @@ def plane_outline(plane: SketchPlane, shape: Any) -> np.ndarray:
         margin = 0.1 * max(10.0, float(max(hi - lo)))
         lo, hi = lo - margin, hi + margin
     return plane.to_world([(lo[0], lo[1]), (hi[0], lo[1]), (hi[0], hi[1]), (lo[0], hi[1]), (lo[0], lo[1])])
+
+
+def axis_line(session: ToolSession, point: Any, way: Any) -> np.ndarray:
+    """The line that shows a pattern's direction: from the middle of the body, as long as the row of copies."""
+    m = analyze_shape(session.pick_shape())
+    middle = 0.5 * (np.asarray(m.bbox_min_mm) + np.asarray(m.bbox_max_mm))
+    f = session.feature
+    return np.array([middle, middle + (f.count - 1) * f.spacing.mm * np.asarray(way)])
 
 
 class ToolSession(SolidFeatureSession):
@@ -108,13 +121,19 @@ class ToolSession(SolidFeatureSession):
         fid, name = next_feature_id(base_doc, kind)
         self.feature = self._new_feature(fid, name)
         if kind in COPY_KINDS:
-            self.feature.sources = [f.id for f in base_doc.features if f.id in source_ids and can_be_copied(f)]
+            copyable = [f.id for f in base_doc.features if can_be_copied(f) and not f.suppressed]
+            chosen = [fid for fid in copyable if fid in source_ids]
+            if not chosen and kind in AXIS_KINDS:
+                chosen = copyable[-1:]  # a pattern is mostly of the feature made last
+            self.feature.sources = chosen
         if hasattr(self.feature, "body_name"):
             self.feature.body_name = self._active_body_name()
 
     def _new_feature(self, fid: str, name: str) -> Any:
         if self.kind == "mirror":
             return MirrorFeature(fid, name, FaceRef.fixed(SketchPlane.YZ()))
+        if self.kind == "linear_pattern":
+            return LinearPatternFeature(fid, name, Length.from_mm(DEFAULT_SPACING_MM))
         return MeasureFeature(fid, name)
 
     # -- what the panel shows ---------------------------------------------------------------------------------------
@@ -182,9 +201,25 @@ class ToolSession(SolidFeatureSession):
         res = self.last_preview
         return res.build.tool_planes.get(self.feature.id) if res is not None and res.build is not None else None
 
+    # -- the axis of a pattern ------------------------------------------------------------------------------------
+
+    def pattern_axis_choices(self) -> list[tuple[str, str]]:
+        """(text, ``axis`` value) to choose from; a clicked edge comes last."""
+        out = [("X axis", "X"), ("Y axis", "Y"), ("Z axis", "Z")]
+        if self.feature.edge is not None:
+            out.append((f"Edge: {self._describe_pick(self.feature.edge)}", "edge"))
+        return out
+
+    def used_axis(self) -> tuple[Any, Any] | None:
+        """(point, unit direction) the last ``update`` used (patterns)."""
+        res = self.last_preview
+        return res.build.tool_axes.get(self.feature.id) if res is not None and res.build is not None else None
+
     # -- picks ------------------------------------------------------------------------------------------------------
 
     def _picks(self) -> list[Any]:
+        if self.kind in AXIS_KINDS:
+            return [self.feature.edge] if self.feature.axis == "edge" and self.feature.edge is not None else []
         return getattr(self.feature, "picks", [])
 
     def _pick_indices(self, pick: Any) -> tuple[str, list[int]]:
@@ -220,6 +255,11 @@ class ToolSession(SolidFeatureSession):
         ref = self._ref_from_index(index)
         if ref is None:
             raise FeatureError("that is the seam of a round face, not a real edge")
+        if self.kind in AXIS_KINDS:
+            if ref.curve != "line":
+                raise FeatureError("click a straight edge for the direction")
+            self.feature.axis, self.feature.edge = "edge", ref
+            return True
         return self._toggle_pick("edge", index, ref, limit=2)
 
     def click_face(self, index: int) -> bool:
@@ -261,8 +301,17 @@ class ToolSession(SolidFeatureSession):
 
     # -- fields -----------------------------------------------------------------------------------------------------
 
+    _MM_FIELDS = ("spacing",)
+    _FIELDS = ("name", "suppressed", "sources", "plane", "axis", "reverse", "count", *_MM_FIELDS)
+
     def set_fields(self, **fields: Any) -> None:
+        """Change fields without rebuilding: ``sources`` (feature ids), ``plane`` (FaceRef), ``axis``, ``reverse``,
+        ``count``, and lengths in mm (a length equal to the stored one up to round-off is the stored one)."""
         for key, value in fields.items():
-            if key not in ("name", "suppressed", "sources", "plane") or not hasattr(self.feature, key):
+            if key not in self._FIELDS or not hasattr(self.feature, key):
                 raise AttributeError(f"{type(self.feature).__name__} has no editable field {key!r}")
-            setattr(self.feature, key, list(value) if key == "sources" else value)
+            if key == "sources":
+                value = list(value)
+            elif key in self._MM_FIELDS:
+                value = self._keep_stored(key, Length.from_mm(float(value)))
+            setattr(self.feature, key, value)

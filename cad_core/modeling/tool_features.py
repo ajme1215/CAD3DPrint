@@ -8,9 +8,14 @@ from typing import Any
 from cad_core.modeling.edge_refs import EdgeRef
 from cad_core.modeling.face_picks import FacePick
 from cad_core.modeling.references import FaceRef
+from cad_core.units import Length
 
 #: An edge or a face the user clicked
 Pick = EdgeRef | FacePick
+
+#: Directions / axes of a pattern: through the origin along X, Y, Z, or a clicked edge (``edge``)
+AXES = ("X", "Y", "Z", "edge")
+MIN_COPIES, MAX_COPIES = 2, 200
 
 
 def pick_to_dict(pick: Pick) -> dict[str, Any]:
@@ -82,6 +87,54 @@ class MirrorFeature:
             id=data["id"],
             name=data["name"],
             plane=FaceRef.from_dict(data["plane"]),
+            sources=[str(s) for s in data.get("sources") or []],
+            body_name=data.get("body_name", "Main"),
+            suppressed=bool(data.get("suppressed", False)),
+        )
+
+
+@dataclass(slots=True)
+class LinearPatternFeature:
+    """``count`` times the source features (or the whole body with no sources), the original included, ``spacing``
+    apart along ``axis`` (``AXES``; "edge": the straight ``edge``), or against it when ``reverse``."""
+
+    id: str
+    name: str
+    spacing: Length
+    count: int = 2
+    axis: str = "X"
+    edge: EdgeRef | None = None
+    reverse: bool = False
+    sources: list[str] = field(default_factory=list)
+    body_name: str = "Main"
+    suppressed: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "type": "linear_pattern",
+            "id": self.id,
+            "name": self.name,
+            "spacing": self.spacing.to_dict(),
+            "count": self.count,
+            "axis": self.axis,
+            "edge": self.edge.to_dict() if self.edge is not None else None,
+            "reverse": self.reverse,
+            "sources": list(self.sources),
+            "body_name": self.body_name,
+            "suppressed": self.suppressed,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> LinearPatternFeature:
+        edge = data.get("edge")
+        return cls(
+            id=data["id"],
+            name=data["name"],
+            spacing=Length.from_dict(data["spacing"]),
+            count=int(data.get("count", 2)),
+            axis=str(data.get("axis", "X")),
+            edge=EdgeRef.from_dict(edge) if edge else None,
+            reverse=bool(data.get("reverse", False)),
             sources=[str(s) for s in data.get("sources") or []],
             body_name=data.get("body_name", "Main"),
             suppressed=bool(data.get("suppressed", False)),

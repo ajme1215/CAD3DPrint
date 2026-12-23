@@ -9,7 +9,7 @@ from typing import Any
 from cad_core.modeling.edge_refs import EdgeRef
 from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.references import FaceRef
-from cad_core.modeling.tool_features import MeasureFeature, MirrorFeature
+from cad_core.modeling.tool_features import LinearPatternFeature, MeasureFeature, MirrorFeature
 from cad_core.sketch.solver import Sketch
 from cad_core.units import Angle, Length
 
@@ -421,6 +421,7 @@ Feature = (
     | HoleFeature
     | MeasureFeature
     | MirrorFeature
+    | LinearPatternFeature
 )
 
 
@@ -444,4 +445,6 @@ def feature_from_dict(data: dict[str, Any]) -> Feature:
         return MeasureFeature.from_dict(data)
     if ftype == "mirror":
         return MirrorFeature.from_dict(data)
+    if ftype == "linear_pattern":
+        return LinearPatternFeature.from_dict(data)
     raise ValueError(f"Unknown feature type: {ftype!r}")

@@ -65,6 +65,7 @@ from cad_core.modeling.features import (
     FilletFeature,
     HoleFeature,
     HoleType,
+    LinearPatternFeature,
     MeasureFeature,
     MirrorFeature,
     OperationType,
@@ -123,6 +124,7 @@ _KIND_NAMING: dict[str, tuple[str, str, type]] = {
     # stage 2 tools (edited by ``tool_edit.ToolSession``)
     "measure": ("mea", "Measure", MeasureFeature),
     "mirror": ("mir", "Mirror", MirrorFeature),
+    "linear_pattern": ("lin", "Linear Pattern", LinearPatternFeature),
 }
 
 #: Face roles in words (see cad_core/modeling/references.py)

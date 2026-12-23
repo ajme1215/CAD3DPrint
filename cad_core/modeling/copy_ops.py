@@ -7,25 +7,32 @@ whole body is copied and joined.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Callable, Sequence
 
 from OCP.Bnd import Bnd_Box
+from OCP.BRepAdaptor import BRepAdaptor_Curve
 from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
 from OCP.BRepBndLib import BRepBndLib
 from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
 from OCP.BRepGProp import BRepGProp
 from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
+from OCP.GeomAbs import GeomAbs_Circle, GeomAbs_Line
 from OCP.GProp import GProp_GProps
 from OCP.TopAbs import TopAbs_SOLID
 from OCP.TopExp import TopExp_Explorer
-from OCP.TopoDS import TopoDS_Shape
+from OCP.TopoDS import TopoDS_Edge, TopoDS_Shape
 from OCP.TopTools import TopTools_ListOfShape
-from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt, gp_Trsf
+from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
 
+from cad_core.modeling.edge_refs import EdgeRef
 from cad_core.modeling.errors import FeatureError
 from cad_core.modeling.operations import _run_boolean
 from cad_core.modeling.planes import SketchPlane
+from cad_core.modeling.tool_features import MAX_COPIES, MIN_COPIES
+
+Vec3 = tuple[float, float, float]
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +73,46 @@ def mirror_move(plane: SketchPlane) -> gp_Trsf:
     trsf = gp_Trsf()
     trsf.SetMirror(gp_Ax2(gp_Pnt(*plane.origin_mm), gp_Dir(*plane.normal), gp_Dir(*plane.x_dir)))
     return trsf
+
+
+def linear_moves(direction: Vec3, spacing_mm: float, count: int) -> list[gp_Trsf]:
+    """Where the copies 2 .. ``count`` of a linear pattern go."""
+    if not MIN_COPIES <= count <= MAX_COPIES:
+        raise FeatureError(f"The number of copies must be {MIN_COPIES} to {MAX_COPIES} (the original counts as one)")
+    if not math.isfinite(spacing_mm) or spacing_mm <= 0.0:
+        raise FeatureError("The spacing must be greater than zero")
+    out = []
+    for i in range(1, count):
+        trsf = gp_Trsf()
+        trsf.SetTranslation(gp_Vec(*(i * spacing_mm * d for d in direction)))
+        out.append(trsf)
+    return out
+
+
+def axis_of(axis: str, edge: TopoDS_Edge | None, picked: EdgeRef | None, *, round_ok: bool) -> tuple[Vec3, Vec3]:
+    """(point, unit direction) of a pattern's axis: X / Y / Z through the origin, or the found ``edge``: along a
+    straight one, or (``round_ok``) through the centre of a round one. A straight edge keeps the direction it had when
+    it was picked."""
+    if axis in ("X", "Y", "Z"):
+        i = "XYZ".index(axis)
+        return (0.0, 0.0, 0.0), (float(i == 0), float(i == 1), float(i == 2))
+    if edge is None:
+        raise FeatureError("Click an edge for the direction")
+    curve = BRepAdaptor_Curve(edge)
+    if curve.GetType() == GeomAbs_Line:
+        line = curve.Line()
+        p, d = line.Location(), line.Direction()
+        v = (d.X(), d.Y(), d.Z())
+        want = [b - a for a, b in zip(picked.start_mm, picked.end_mm)] if picked is not None else v
+        sign = -1.0 if sum(a * b for a, b in zip(v, want)) < 0.0 else 1.0
+    elif round_ok and curve.GetType() == GeomAbs_Circle:
+        pos = curve.Circle().Position()
+        p, d = pos.Location(), pos.Direction()
+        v = (d.X(), d.Y(), d.Z())
+        sign = -1.0 if max(v, key=abs) < 0.0 else 1.0
+    else:
+        raise FeatureError("Click a straight or a round edge" if round_ok else "The direction needs a straight edge")
+    return (p.X(), p.Y(), p.Z()), (sign * v[0], sign * v[1], sign * v[2])
 
 
 def moved(shape: TopoDS_Shape, move: gp_Trsf) -> TopoDS_Shape:

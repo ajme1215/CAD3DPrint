@@ -22,6 +22,7 @@ from cad_core.modeling.features import (
     Feature,
     FilletFeature,
     HoleFeature,
+    LinearPatternFeature,
     MeasureFeature,
     MirrorFeature,
     OperationType,
@@ -43,8 +44,10 @@ from cad_core.modeling.operations import (
 from cad_core.modeling.copy_ops import (
     CopyResult,
     ToolStep,
+    axis_of,
     copy_body,
     copy_steps,
+    linear_moves,
     mirror_move,
     reach_box,
     reach_mm,
@@ -80,6 +83,7 @@ _FEATURE_KINDS: dict[type, str] = {
     HoleFeature: "hole",
     MeasureFeature: "measurement",
     MirrorFeature: "mirror",
+    LinearPatternFeature: "linear pattern",
 }
 
 
@@ -135,6 +139,8 @@ class BuildResult:
     measurements: dict[str, Measurement] = field(default_factory=dict, repr=False, compare=False)
     # Stage 2: feature id -> the plane it uses (mirror)
     tool_planes: dict[str, SketchPlane] = field(default_factory=dict, repr=False, compare=False)
+    # Stage 2: pattern id -> (point, unit direction) of its axis
+    tool_axes: dict[str, tuple[Any, Any]] = field(default_factory=dict, repr=False, compare=False)
     _face_refs: dict[int, FaceRef] | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self, face_refs: dict[int, FaceRef] | None) -> None:
@@ -229,6 +235,7 @@ class PartDocument:
         descriptors: dict[str, list[FaceMatcher]] = {}
         measurements: dict[str, Measurement] = {}
         tool_planes: dict[str, SketchPlane] = {}
+        tool_axes: dict[str, tuple[Any, Any]] = {}
         # what each feature that built added / cut, for mirrors and patterns of it
         steps: dict[str, list[ToolStep]] = {}
 
@@ -424,6 +431,16 @@ class PartDocument:
                     warning = "; ".join(w for w in (warning, copied.warning) if w)
                     msg = f"Mirrored {self._sources_text(feat.sources)}"
 
+                elif isinstance(feat, LinearPatternFeature):
+                    target = self._tool_body(feat, bodies)
+                    point, way = self._pattern_axis(feat, target, descriptors, round_ok=False)
+                    tool_axes[feat.id] = (point, way)
+                    copied = self._copy(feat, target, linear_moves(way, feat.spacing.mm, feat.count), steps)
+                    bodies[feat.body_name] = copied.shape
+                    active_body_name = feat.body_name
+                    warning = copied.warning
+                    msg = f"{feat.count} x {self._sources_text(feat.sources)}, {feat.spacing.mm:.3f} mm apart"
+
                 else:
                     raise TypeError(f"Unsupported feature type: {type(feat)}")
 
@@ -499,6 +516,7 @@ class PartDocument:
             face_matchers=dict(descriptors),
             measurements=measurements,
             tool_planes=tool_planes,
+            tool_axes=tool_axes,
         )
         self.last_build = result
         return result
@@ -625,6 +643,16 @@ class PartDocument:
             feat, extent=ExtrudeExtent.BLIND, depth=Length.from_mm(reach_mm(target)), drill_point=False
         )
         return ToolStep(True, tool, lambda: build_hole(sketch, long, target).tool)
+
+    def _pattern_axis(
+        self, feat: Any, target: TopoDS_Shape, descriptors: dict[str, list[FaceMatcher]], *, round_ok: bool
+    ) -> tuple[Any, Any]:
+        """(point, unit direction) a pattern runs along / turns about, turned round when ``feat.reverse``."""
+        edge = None
+        if feat.axis == "edge" and feat.edge is not None:
+            edge = self._find_pick(feat.edge, target, self._face_refs_on(target, descriptors, feat), descriptors)
+        point, way = axis_of(feat.axis, edge, feat.edge, round_ok=round_ok)
+        return point, tuple(-c for c in way) if feat.reverse else way
 
     def _sources_text(self, sources: list[str]) -> str:
         names = [f.name for f in self.features if f.id in sources]

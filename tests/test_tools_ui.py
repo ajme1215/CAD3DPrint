@@ -141,3 +141,40 @@ def test_mirror_copies_the_feature_selected_in_the_history(win):
     assert win.tool_panel.sources() == ["hole_1"]
     click(win, "face", round_face_at(win.tool_session.pick_shape(), 10, 10))
     assert "not flat" in win._status_label.text()
+
+
+def test_linear_pattern_type_edit_undo_reload(win, tmp_path):
+    win.load_document(plate(holes=((5.0, 5.0),)))
+    vol = volume(win)
+    hole = 40.0 * 20.0 * 10.0 - vol
+    win.tool_actions["linear_pattern"].trigger()
+    p = win.tool_panel
+    assert p.sources() == ["hole_1"] and p.cmb_axis.currentText() == "X axis"
+    p.spin_count.setValue(4)
+    assert p.preview_pending and win.update_tool_preview().ok
+    p.btn_ok.click()
+    assert volume(win) == pytest.approx(vol - 3 * hole)
+    assert win.feature_tree.item_for_feature("lin_1").text(0) == "[Pattern] Linear Pattern 1"
+    check_undo_redo_reload(win, "lin_1", tmp_path)
+
+    open_from_history(win, "lin_1")
+    assert p.spin_count.value() == 4 and p.spins["spacing"].value() == pytest.approx(10.0)
+    click(win, "edge", edge_at(win.tool_session.pick_shape(), 0, 10, 10))
+    assert p.cmb_axis.currentText().startswith("Edge: ")
+    p.chk_reverse.setChecked(win.tool_session.used_axis()[1][1] < 0)
+    p.spin_count.setValue(2)
+    p.spins["spacing"].setValue(10.0)
+    assert win.commit_tool() == "lin_1"  # Enter right after typing: the last values count
+    assert volume(win) == pytest.approx(vol - hole) and win.undo() and volume(win) == pytest.approx(vol - 3 * hole)
+
+
+def test_a_pattern_opened_in_inches_and_closed_is_not_changed(win):
+    win.document.get_feature("ext_1")
+    win.start_tool("linear_pattern")
+    win.tool_panel.spins["spacing"].setValue(7.77)
+    win.commit_tool()
+    depth, data = win.doc_history.undo_depth, win.document.to_dict()["features"]
+    win._cmb_units.setCurrentIndex(win._cmb_units.findData("in"))
+    open_from_history(win, "lin_1")
+    win.commit_tool()
+    assert win.document.to_dict()["features"] == data and win.doc_history.undo_depth == depth

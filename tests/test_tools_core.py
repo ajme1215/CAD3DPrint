@@ -284,3 +284,101 @@ def test_mirror_survives_save_and_reload(tmp_path):
     assert vol == pytest.approx(2 * (PLATE - 2 * HOLE))
     again = PartDocument.load_json(doc.save_json(tmp_path / "m.cadproj.json"))
     assert again.to_dict() == doc.to_dict() and again.rebuild().metrics.volume_mm3 == pytest.approx(vol)
+
+
+# -- Linear Pattern ----------------------------------------------------------------------------------------------------
+
+
+def test_linear_pattern_of_a_hole_along_an_axis():
+    doc = plate(holes=((5.0, 5.0),))
+    s = ToolSession(doc, "linear_pattern")
+    assert s.feature.sources == ["hole_1"]  # the feature made last
+    s.set_fields(count=4, spacing=10.0)
+    assert s.update().ok and not s.last_preview.warnings
+    assert s.last_preview.feature_status.message == "4 x Hole 1, 10.000 mm apart"
+    s.commit(doc)
+    m = doc.rebuild().metrics
+    assert m.is_valid and m.volume_mm3 == pytest.approx(PLATE - 4 * HOLE)
+    assert _round_faces(doc) == {(5.0, 5.0), (15.0, 5.0), (25.0, 5.0), (35.0, 5.0)}
+
+
+def test_linear_pattern_of_a_pattern_makes_a_grid():
+    doc = plate(holes=((5.0, 5.0),))
+    s = ToolSession(doc, "linear_pattern")
+    s.set_fields(count=4, spacing=10.0)
+    s.commit(doc)
+    doc.rebuild()
+    s = ToolSession(doc, "linear_pattern")
+    assert s.feature.sources == ["lin_1"]
+    s.set_fields(axis="Y", count=2, spacing=10.0)
+    s.commit(doc)
+    assert doc.rebuild().metrics.volume_mm3 == pytest.approx(PLATE - 8 * HOLE)
+    assert _round_faces(doc) == {(5.0 + 10 * i, 5.0 + 10 * j) for i in range(4) for j in range(2)}
+
+
+def test_linear_pattern_along_a_clicked_edge_and_reversed():
+    doc = plate(holes=((10.0, 5.0),))
+    s = ToolSession(doc, "linear_pattern")
+    with pytest.raises(FeatureError, match="straight edge"):
+        s.click_edge(rim_at(s.pick_shape(), 10, 5, 10))
+    s.click_edge(edge_at(s.pick_shape(), 0, 10, 10))  # along Y
+    assert s.feature.axis == "edge" and s.pattern_axis_choices()[-1][0].startswith("Edge: Extrude 1")
+    s.set_fields(count=2, spacing=10.0)
+    s.update()
+    if s.used_axis()[1][1] < 0:  # which way an edge runs is up to the kernel: Reverse turns it round
+        s.set_fields(reverse=True)
+    fid, _ = s.commit(doc)
+    doc.rebuild()
+    assert _round_faces(doc) == {(10.0, 5.0), (10.0, 15.0)}
+    feat = doc.get_feature(fid)
+    feat.reverse = not feat.reverse
+    build = doc.rebuild()
+    assert status(doc, fid).warning == "the copies cut nothing (they miss the body)" and build.success
+
+
+def test_linear_pattern_warns_about_copies_beside_the_body():
+    doc = plate(holes=((5.0, 5.0),))
+    s = ToolSession(doc, "linear_pattern")
+    s.set_fields(count=6, spacing=10.0)
+    assert s.update().warnings == ["2 of 5 copies miss the body"]
+
+
+def test_linear_pattern_of_the_whole_body_and_bad_numbers():
+    doc = plate(holes=())
+    s = ToolSession(doc, "linear_pattern")
+    s.set_fields(sources=[], axis="Z", count=3, spacing=10.0)
+    s.commit(doc)
+    assert doc.rebuild().metrics.volume_mm3 == pytest.approx(3 * PLATE) and _bbox(doc)[5] == pytest.approx(30, abs=1e-6)
+    s = ToolSession(doc, "linear_pattern", feature_id="lin_1")
+    s.set_fields(spacing=0.0)
+    assert not s.update().ok and "greater than zero" in s.last_preview.message
+    s.set_fields(spacing=1.0, count=1)
+    assert not s.update().ok and "2 to 200" in s.last_preview.message
+    s.set_fields(count=2, axis="edge")
+    assert not s.update().ok and "Click an edge" in s.last_preview.message
+
+
+def test_linear_pattern_adds_and_cuts_in_the_order_of_the_history():
+    """A boss with a hole through it: every copy has its hole."""
+    doc = plate(holes=())
+    for fid, r, op in (("a", 4.0, OperationType.ADD), ("b", 2.0, OperationType.CUT)):
+        sk = Sketch(id=f"sk_{fid}", name=fid)
+        sk.add_circle(sk.add_point(5.0, 10.0), r)
+        doc.add_feature(SketchFeature(f"sk_{fid}", fid, SketchPlane.XY(10.0), sk))
+        doc.add_feature(ExtrudeFeature(f"ext_{fid}", fid, f"sk_{fid}", Length.from_mm(5.0), operation=op))
+    doc.rebuild()
+    s = ToolSession(doc, "linear_pattern", source_ids=["ext_a", "ext_b"])
+    s.set_fields(count=3, spacing=12.0)
+    s.commit(doc)
+    assert doc.rebuild().metrics.volume_mm3 == pytest.approx(PLATE + 3 * math.pi * (16 - 4) * 5)
+
+
+def test_linear_pattern_survives_save_and_reload(tmp_path):
+    doc = plate(holes=((5.0, 5.0),))
+    s = ToolSession(doc, "linear_pattern")
+    s.click_edge(edge_at(s.pick_shape(), 20, 0, 0))
+    s.set_fields(count=3, spacing=7.123456)
+    s.commit(doc)
+    vol = doc.rebuild().metrics.volume_mm3
+    again = PartDocument.load_json(doc.save_json(tmp_path / "m.cadproj.json"))
+    assert again.to_dict() == doc.to_dict() and again.rebuild().metrics.volume_mm3 == pytest.approx(vol)
