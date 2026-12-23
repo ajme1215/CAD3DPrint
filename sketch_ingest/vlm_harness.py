@@ -383,45 +383,63 @@ def _sheet_bars(prepared: PreparedHarnessImage) -> list[Bar]:
     """The long parts on the sheet, top to bottom; empty when the sheet shows anything else."""
     ink = prepared.binary_ink
     bars = find_bars(ink)
+    longest = max((bar.length_px for bar in bars), default=0.0)
+    bars = [bar for bar in bars if bar.length_px >= 0.4 * longest]  # a short one is a side of some other drawing
     if not any(len(bar.ticks) > 2 for bar in bars):
         return []
     for bar in bars:
         height = bar.height_px
-        for _x, _y, lw, lh in find_loops(ink, bar.box):
-            if 0.8 < lw / max(lh, 1) < 1.25 and lh > 0.25 * height:
+        left, length = bar.corners[0][0], bar.corners[1][0] - bar.corners[0][0]
+        for lx, _y, lw, lh in find_loops(ink, bar.box):
+            at = (lx + 0.5 * lw - left) / length
+            box = next((b - a for a, b in zip(bar.ticks, bar.ticks[1:]) if a <= at <= b), 0.0) * length
+            if box < 1.5 * height:
+                continue  # inside a notch box: a scribble, not a hole
+            if 0.8 < lw / max(lh, 1) < 1.25 and 0.25 * height < lh < 0.8 * height:
                 return []  # a plate with round holes: the hole reader handles it
-    tallest = max(bar.height_px for bar in bars)
-    for out in find_outlines(ink):
-        ox, oy, ow, oh = out.box
-        inside = any(x <= ox + 0.5 * ow <= x + bw and y <= oy + 0.5 * oh <= y + bh for x, y, bw, bh in (b.box for b in bars))
-        if not inside and min(ow, oh) > 1.5 * tallest:
-            return []
+    if any(max(out.box[2:]) > longest for out in find_outlines(ink) if not _on_a_bar(out.box, bars)):
+        return []
     return sorted(bars, key=lambda b: b.box[1])
+
+
+def _on_a_bar(box: tuple[int, int, int, int], bars: Sequence[Bar]) -> bool:
+    cx, cy = box[0] + 0.5 * box[2], box[1] + 0.5 * box[3]
+    return any(x <= cx <= x + w and y <= cy <= y + h for x, y, w, h in (bar.box for bar in bars))
+
+
+def _bar_bands(ink: np.ndarray, bars: Sequence[Bar]) -> list[tuple[int, int]]:
+    """``(top, bottom)`` rows of the picture for each bar with its labels, cut where the least pencil is."""
+    rows = np.count_nonzero(ink, axis=1).astype(np.float64)
+    reach = [0.2 * bar.length_px for bar in bars]
+    cuts = [max(0, int(bars[0].box[1] - reach[0]))]
+    for above, below in zip(bars, bars[1:]):
+        a, b = above.box[1] + above.box[3], below.box[1]
+        lo, hi = int(a + 0.2 * (b - a)), int(b - 0.2 * (b - a))
+        if hi <= lo:
+            cuts.append(int(0.5 * (a + b)))
+            continue
+        # The emptiest place, and of several the one closest to the middle
+        quiet = np.convolve(rows, np.ones(5), mode="same")[lo:hi]
+        cuts.append(lo + int(np.argmin(quiet + 0.01 * np.abs(np.arange(hi - lo) - 0.5 * (hi - lo)))))
+    cuts.append(min(len(rows), int(bars[-1].box[1] + bars[-1].box[3] + reach[-1])))
+    return list(zip(cuts, cuts[1:]))
 
 
 def _read_bars(
     prepared: PreparedHarnessImage, client: LocalVlmClient, bars: Sequence[Bar], default_unit: Unit
 ) -> dict[str, object]:
-    h, w = prepared.oriented_bgr.shape[:2]
+    h = prepared.oriented_bgr.shape[0]
+    others = [out for out in find_outlines(prepared.binary_ink) if not _on_a_bar(out.box, bars)]
+    others += [bar for bar in find_bars(prepared.binary_ink) if not _on_a_bar(bar.box, bars)]  # type: ignore[misc]
     views: list[dict[str, object]] = []
-    for bar in bars:
-        rx, ry, rw, rh = next(
-            r for r in _split_regions([b.box for b in bars], w, h) if r[1] <= bar.box[1] + 0.5 * bar.box[3] <= r[1] + r[3]
-            and r[0] <= bar.box[0] + 0.5 * bar.box[2] <= r[0] + r[2]
-        )
-        here = Bar(tuple((x - rx, y - ry) for x, y in bar.corners), bar.ticks)
-        view = read_bar(
-            prepared.oriented_bgr[ry : ry + rh, rx : rx + rw],
-            prepared.binary_ink[ry : ry + rh, rx : rx + rw],
-            here,
-            client,
-            default_unit=default_unit,
-        )
-        x0, y0, x1, y1 = view["bbox_norm"]  # type: ignore[misc]
-        view["bbox_norm"] = [
-            (rx + x0 * rw / 1000.0) * 1000.0 / w, (ry + y0 * rh / 1000.0) * 1000.0 / h,
-            (rx + x1 * rw / 1000.0) * 1000.0 / w, (ry + y1 * rh / 1000.0) * 1000.0 / h,
-        ]
+    for bar, (y0, y1) in zip(bars, _bar_bands(prepared.binary_ink, bars)):
+        here = Bar(tuple((x, y - y0) for x, y in bar.corners), bar.ticks, bar.scribbled)
+        view = read_bar(prepared.oriented_bgr[y0:y1], here, client, default_unit=default_unit)
+        x_from, y_from, x_to, y_to = view["bbox_norm"]  # type: ignore[misc]
+        k = (y1 - y0) / h
+        view["bbox_norm"] = [x_from, 1000.0 * y0 / h + y_from * k, x_to, 1000.0 * y0 / h + y_to * k]
+        if others:
+            view["warnings"].append("There is more drawn on this sheet. Only the long notched parts were read.")  # type: ignore[attr-defined]
         views.append(view)
     return {
         "drawing_mode": "single_2_5d",
@@ -693,7 +711,9 @@ def _make_dimension(
     conf = float(meas.get("confidence", 0.0) or 0.0)
     note = "Verified on zoomed crop" if meas.get("verified_from_crop") else ""
     if meas.get("estimated"):
-        note = "Not written on the sketch: estimated from the drawn circle"
+        note = f"Not written on the sketch: estimated from the drawn {'circle' if kind == 'diameter' else 'proportions'}"
+    elif meas.get("computed"):
+        note = "Added up from the sizes along the part"
     return BlueprintDimension(
         id=dim_id,
         view_id=view_id,
@@ -818,6 +838,7 @@ def assemble_blueprint_from_vlm(
                         ["profile"],
                         default_unit,
                         prepared,
+                        provenance="inferred" if w_meas.get("computed") or w_meas.get("estimated") else "written",
                     )
                 )
             if h_meas is not None and _meas_value_mm(h_meas, default_unit) is not None:

@@ -13,7 +13,7 @@ import pytest
 from cad_core.modeling.features import OperationType
 from cad_core.units import Unit
 from sketch_ingest import DrawingBlueprint, DrawingIngestHarness, generate_drawing_variants, recheck_blueprint_after_edit
-from sketch_ingest.bar_reader import BarLabel, find_bars, read_bar_notes, solve_chain
+from sketch_ingest.bar_reader import BarLabel, clean_label_text, find_bars, read_bar_notes, solve_chain
 from sketch_ingest.blueprint import blueprint_view_to_ingest_result, set_section_size, set_view_overall_size
 from sketch_ingest.pipeline import add_notches, ingest_to_part_document
 from sketch_ingest.preprocess import extract_sheet_ink
@@ -213,3 +213,69 @@ def test_a_plate_is_still_read_as_a_plate():
     for x, y in ((210, 160), (690, 160), (210, 420), (690, 420)):
         cv2.circle(img, (x, y), 25, 255, 3)
     assert find_bars(img) == []
+
+
+def test_the_bigger_model_places_labels_less_exactly_and_still_reads_right(rails_photo):
+    # Real Qwen3-VL 8B answers: the middle labels are up to a tenth of the picture too far left
+    top = [
+        _label('3"', 87, 230, 120, 340),
+        _label('3"', 330, 230, 365, 340),
+        _label('1 1/2"', 700, 170, 760, 340),
+        _label("5 4 3/4", 300, 470, 450, 550),
+        _label("Half", 340, 600, 420, 700),
+        _label("x 4", 850, 280, 960, 450),
+    ]
+    bottom = [
+        _label('19 1/4"', 157, 270, 270, 350),
+        _label('13 1/4"', 157, 430, 270, 510),
+        _label('34"', 320, 430, 480, 510),
+        _label('54 3/4"', 270, 600, 480, 700),
+        _label("x2", 870, 480, 950, 600),
+        _label("H", 750, 270, 800, 430),
+    ]
+    sheet = DrawingIngestHarness(vlm_client=_Recorded(top, bottom)).ingest(rails_photo)
+    assert _inches(sheet) == [3.0, 22.875, 3.0, 24.375, 1.5]
+    assert _inches(sheet.other_parts[0]) == [3.0, 13.25, 3.0, 34.0, 1.5]
+    assert (sheet.quantity, sheet.other_parts[0].quantity) == (4, 2)
+
+
+def test_a_length_that_is_not_written_is_added_up():
+    ticks = [t / 69.25 for t in (0.0, 3.1, 23.4, 26.6, 49.8, 53.1, 66.2, 69.25)]
+    sizes = [(3.0, 0.02), (20.5, 0.2), (3.0, 0.36), (50.0, 0.36), (23.5, 0.17), (3.0, 0.74), (3.0, 0.97), (19.25, 0.86)]
+    labels = [BarLabel(f"{v:g}", v * IN, at, v, "in") for v, at in sizes]
+    chain = solve_chain(ticks, labels)
+    assert chain.length is None and chain.length_known and chain.adds_up
+    assert [s / IN for s in chain.sections_mm] == pytest.approx([3.0, 20.5, 3.0, 23.5, 3.0, 13.25, 3.0])
+    unknown = solve_chain((0.0, 0.3, 1.0), [BarLabel("30", 30.0, 0.15, 30.0)])
+    assert unknown.sections_mm == pytest.approx([30.0, 70.0], rel=0.01)
+    assert not unknown.length_known
+
+
+def test_a_gap_and_a_bend_in_a_pencil_line_do_not_hide_the_board():
+    img = np.zeros((700, 1200), np.uint8)
+    cv2.polylines(img, [np.array([[100, 300], [430, 300]], np.int32), np.array([[465, 300], [1100, 322]], np.int32)], False, 255, 3)
+    cv2.polylines(img, [np.array([[100, 335], [600, 338], [1100, 357]], np.int32)], False, 255, 3)
+    for x, y0, y1 in ((100, 300, 335), (150, 300, 335), (1100, 322, 357)):
+        cv2.line(img, (x, y0), (x, y1), 255, 3)
+    (bar,) = find_bars(img)
+    assert bar.ticks == pytest.approx((0.0, 0.05, 1.0), abs=0.004)
+    assert bar.scribbled == (False, False)
+
+
+def test_an_empty_box_beside_scribbled_ones_is_a_notch_with_a_note(rails_photo):
+    photo = cv2.imread(str(rails_photo))
+    # Wipe the scribble out of the last box of the lower rail
+    photo[1205:1234, 1320:1337] = (196, 198, 198)
+    path = rails_photo.with_name("empty.png")
+    cv2.imwrite(str(path), photo)
+    part = DrawingIngestHarness(vlm_client=_Recorded(TOP_ANSWER, BOTTOM_ANSWER)).ingest(path).other_parts[0]
+    assert [s.notched for s in part.views[0].sections] == [True, False, True, False, True]
+    assert any("Box 5 from the left is empty" in w for w in part.warnings)
+
+
+@pytest.mark.parametrize(
+    ("written", "clean"),
+    [("1½\"", '1 1/2"'), ("5 4 3/4", "54 3/4"), ("54 3/4", "54 3/4"), ("69 1/4 -11", '69 1/4"'), ('.19 1/4"', '19 1/4"'), ("34''", '34"')],
+)
+def test_label_text_is_cleaned(written, clean):
+    assert clean_label_text(written) == clean
