@@ -15,6 +15,7 @@ from cad_core.modeling.features import (
     Feature,
     FilletFeature,
     HoleFeature,
+    PlaneFeature,
     RevolveFeature,
     SketchFeature,
 )
@@ -27,7 +28,7 @@ EDITABLE_KINDS = ("extrude", "revolve", "hole", "fillet", "chamfer", *TOOL_KINDS
 #: Tree prefix of the stage 2 tools
 TOOL_PREFIXES = {
     "measure": "[Measure]", "mirror": "[Mirror]", "linear_pattern": "[Pattern]", "circular_pattern": "[Pattern]",
-    "shell": "[Shell]",
+    "shell": "[Shell]", "plane": "[Plane]",
 }
 
 
@@ -43,7 +44,7 @@ class FeatureTreeWidget(QWidget):
     feature_deleted = Signal(str)  # feature_id
     rebuild_requested = Signal()
     feature_edit_requested = Signal(str)  # feature_id (double-click / Edit Feature: sketches and solid features)
-    plane_sketch_requested = Signal(str)  # "XY" | "XZ" | "YZ" (double-click on an origin plane)
+    plane_sketch_requested = Signal(str)  # "XY" | "XZ" | "YZ" (double-click on an origin plane) or the id of an offset plane
     body_visibility_toggled = Signal(str, bool)  # body name, visible
     sketch_visibility_toggled = Signal(str, bool)  # sketch feature id, visible
 
@@ -121,7 +122,7 @@ class FeatureTreeWidget(QWidget):
             else:
                 badge = "Error"
 
-            hidden_sk = isinstance(feat, SketchFeature) and feat.id in hidden_sketches
+            hidden_sk = isinstance(feat, (SketchFeature, PlaneFeature)) and feat.id in hidden_sketches
             item = QTreeWidgetItem(root, [f"{prefix} {feat.name}" + (" (hidden)" if hidden_sk else ""), badge])
             item.setData(0, Qt.ItemDataRole.UserRole, feat.id)
             item.setData(0, self.KIND_ROLE, self.feature_kind(feat))
@@ -274,9 +275,16 @@ class FeatureTreeWidget(QWidget):
             act_edit.triggered.connect(lambda: self.feature_edit_requested.emit(feature_id))
             menu.addAction(act_edit)
             menu.addSeparator()
-        if item.text(0).startswith("[Sketch]"):
+        is_plane = item.data(0, self.KIND_ROLE) == "plane"
+        if is_plane:
+            act_sketch = QAction("New Sketch on This Plane", menu)
+            act_sketch.setEnabled(not is_suppressed)
+            act_sketch.triggered.connect(lambda: self.plane_sketch_requested.emit(feature_id))
+            menu.addAction(act_sketch)
+        if item.text(0).startswith("[Sketch]") or is_plane:
             hidden = feature_id in self._hidden_sketches
-            act_vis = QAction("Show Sketch" if hidden else "Hide Sketch", menu)
+            word = "Plane" if is_plane else "Sketch"
+            act_vis = QAction(f"Show {word}" if hidden else f"Hide {word}", menu)
             act_vis.triggered.connect(lambda: self.sketch_visibility_toggled.emit(feature_id, hidden))
             menu.addAction(act_vis)
             menu.addSeparator()

@@ -13,6 +13,7 @@ from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QDockWidget, QMenu
 
 from cad_core.modeling.feature_edit import PreviewResult, kind_of
+from cad_core.modeling.features import PlaneFeature
 from cad_core.modeling.tool_edit import TOOL_KINDS, ToolSession, axis_line, plane_outline
 from cad_core.tessellation import tessellate_shape
 from ui_desktop.crash_guard import log_handled_exception
@@ -24,11 +25,12 @@ TOOL_MENU: dict[str, tuple[str, str]] = {
     "measure": ("Measure...", "Click one or two edges / faces: length, diameter, area, distance, angle"),
     "mirror": ("Mirror...", "Choose what to copy and the mirror plane, or click a flat face to mirror about it"),
     "linear_pattern": ("Linear Pattern...", "Choose what to copy, the direction (or click a straight edge), count and spacing"),
-    "circular_pattern": ("Circular Pattern...", "Choose what to copy, the axis (or click an edge: a round one gives its centre), count and angle"),
+    "circular_pattern": ("Circular Pattern...", "Choose what to copy and the axis, or click a round edge"),
     "shell": ("Shell...", "Hollow the part: click the face(s) to leave open and type the wall thickness"),
+    "plane": ("Offset Plane...", "Choose a plane or click a flat face, and type the offset"),
 }
 #: What a tool picks on the model: "auto" (edges and faces), "face" or "edge"
-PICK_MODES = {"measure": "auto", "mirror": "face", "linear_pattern": "edge", "circular_pattern": "edge", "shell": "face"}
+PICK_MODES = {"measure": "auto", "mirror": "face", "linear_pattern": "edge", "circular_pattern": "edge", "shell": "face", "plane": "face"}
 #: Tools that need a body to start
 NEED_BODY = ("measure", "mirror", "linear_pattern", "circular_pattern", "shell")
 
@@ -153,6 +155,21 @@ class ToolModeMixin:
         if session is None:
             return ""
         return f"{session.feature.name}: {TOOL_MENU[session.kind][1]}. Enter = OK, Esc = Cancel."
+
+    def plane_lines(self) -> list[np.ndarray]:
+        """Outlines of the offset planes of the document that are not hidden (the open tool draws its own)."""
+        build = self._last_build
+        if build is None:
+            return []
+        open_id = self.tool_session.feature_id if self.tool_session is not None else None
+        return [
+            plane_outline(build.tool_planes[f.id], build.shape)
+            for f in self.document.features
+            if isinstance(f, PlaneFeature)
+            and f.id in build.tool_planes
+            and f.id not in self.hidden_sketches
+            and f.id != open_id
+        ]
 
     def tool_guide_lines(self) -> list[np.ndarray]:
         """Lines the open tool draws in the view (world mm polylines): the measured distance, the

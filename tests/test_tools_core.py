@@ -560,3 +560,110 @@ def test_a_sketch_on_a_shelled_part_can_still_find_its_face():
     build = doc.rebuild()
     ref = build.face_ref(face_at(build.shape, x=40.0))
     assert ref is not None and ref.feature_id == "ext_1"
+
+
+# -- Offset Plane ------------------------------------------------------------------------------------------------------
+
+
+def _plane(doc: PartDocument, offset: float, base=None, face=None) -> str:
+    s = ToolSession(doc, "plane")
+    s.set_fields(offset=offset)
+    if base is not None:
+        s.set_fields(base=next(ref for name, ref in s.plane_choices() if name == base))
+    if face is not None:
+        s.click_face(face)
+    assert s.update().ok, s.last_preview.message
+    fid, _ = s.commit(doc)
+    doc.rebuild()
+    return fid
+
+
+def _circle_on(doc: PartDocument, plane_id: str, fid: str, r: float = 3.0) -> SketchFeature:
+    sk = Sketch(id=fid, name=fid)
+    sk.add_circle(sk.add_point(10.0, 10.0), r)
+    plane = doc.last_build.tool_planes[plane_id]
+    return doc.add_feature(SketchFeature(fid, fid, plane, sk, face_ref=FaceRef(plane_id, "plane", plane)))
+
+
+def test_offset_plane_without_a_body_and_on_another_plane():
+    doc = PartDocument()
+    a = _plane(doc, 12.0)
+    b = _plane(doc, -5.0, base="Plane 1")
+    planes = doc.last_build.tool_planes
+    build = doc.last_build
+    assert build.shape is None and all(st.success and not st.warning for st in build.feature_statuses)
+    assert planes[a].origin_mm == (0, 0, 12) and planes[a].normal == (0, 0, 1) and planes[a].name == "Plane 1"
+    assert planes[b].origin_mm == (0, 0, 7)
+    doc.get_feature(a).offset = Length.from_mm(20.0)
+    assert doc.rebuild().tool_planes[b].origin_mm == (0, 0, 15)  # it goes along
+
+
+def test_offset_plane_follows_its_face_and_carries_the_sketch_and_the_solid_on_it():
+    doc = plate(holes=())
+    top = _plane(doc, 5.0, face=face_at(doc.last_build.shape, z=10))
+    _circle_on(doc, top, "sk_top")
+    doc.add_feature(ExtrudeFeature("ext_2", "Extrude 2", "sk_top", Length.from_mm(4.0), operation=OperationType.ADD))
+    assert doc.rebuild().success and _bbox(doc)[5] == pytest.approx(19.0, abs=1e-6)
+    doc.get_feature("ext_1").distance = Length.from_mm(30.0)
+    doc.rebuild()
+    assert doc.last_build.tool_planes[top].origin_mm[2] == pytest.approx(35.0) and _bbox(doc)[5] == pytest.approx(39.0, abs=1e-6)
+    doc.get_feature(top).offset = Length.from_mm(-2.0)  # into the part: joined with it
+    doc.rebuild()
+    assert doc.get_feature("sk_top").plane.origin_mm[2] == pytest.approx(28.0)
+    assert _bbox(doc)[5] == pytest.approx(32.0, abs=1e-6)
+
+
+def test_deleting_an_offset_plane_keeps_the_sketch_where_it_was():
+    doc = plate(holes=())
+    fid = _plane(doc, 25.0)
+    _circle_on(doc, fid, "sk_top")
+    doc.rebuild()
+    doc.remove_feature(fid)
+    assert doc.rebuild().success and doc.get_feature("sk_top").plane.origin_mm[2] == pytest.approx(25.0)
+    assert "was deleted" in status(doc, "sk_top").warning
+
+
+def test_mirror_about_an_offset_plane_follows_it():
+    doc = plate(holes=((10.0, 10.0),))
+    mid = _plane(doc, 20.0, base="YZ plane")
+    s = ToolSession(doc, "mirror", source_ids=["hole_1"])
+    s.set_fields(plane=next(ref for name, ref in s.plane_choices() if name == "Plane 1"))
+    fid, _ = s.commit(doc)
+    doc.rebuild()
+    assert _round_faces(doc) == {(10.0, 10.0), (30.0, 10.0)}
+    doc.get_feature(mid).offset = Length.from_mm(15.0)
+    doc.rebuild()
+    assert _round_faces(doc) == {(10.0, 10.0), (20.0, 10.0)}
+    s = ToolSession(doc, "mirror", feature_id=fid)  # listed once, although the plane has moved since it was chosen
+    assert [name for name, _ in s.plane_choices()] == ["XY plane", "XZ plane", "YZ plane", "Plane 1"] and not s.dirty
+
+
+def test_a_face_in_an_offset_plane_is_not_taken_for_the_plane():
+    doc = plate(holes=())
+    _plane(doc, 10.0)  # exactly in the top face
+    build = doc.last_build
+    assert build.face_ref(face_at(build.shape, z=10)).feature_id == "ext_1"
+
+
+def test_a_cut_from_an_offset_plane_starts_in_the_normal_direction():
+    """On a face a new cut goes into the body (Reverse); an offset plane may lie on any side of it."""
+    from cad_core.modeling.feature_edit import SolidFeatureSession
+
+    doc = plate(holes=())
+    fid = _plane(doc, -5.0)
+    _circle_on(doc, fid, "sk_low")
+    doc.rebuild()
+    s = SolidFeatureSession(doc, "extrude", sketch_id="sk_low")
+    s.set_fields(operation="cut")
+    assert s.feature.direction.value == "normal"
+    hole = SolidFeatureSession(doc, "hole", sketch_id="sk_low")
+    assert hole.feature.direction.value == "normal"  # towards the body
+
+
+def test_offset_plane_survives_save_and_reload(tmp_path):
+    doc = plate(holes=())
+    fid = _plane(doc, 5.4321, face=face_at(doc.last_build.shape, x=40))
+    _circle_on(doc, fid, "sk_side")
+    doc.rebuild()
+    again = PartDocument.load_json(doc.save_json(tmp_path / "p.cadproj.json"))
+    assert again.to_dict() == doc.to_dict() and again.rebuild().tool_planes == doc.last_build.tool_planes

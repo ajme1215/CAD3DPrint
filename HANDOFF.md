@@ -7,12 +7,16 @@ state, the code map, known issues and the roadmap.
 
 ## 0. Cold-start checklist
 1. Read `GEMINI.md` (hard rules) and this file.
-2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`8506 passed`** expected (~7.7k of them are the generated click matrix).
+2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`8557 passed`** expected (~7.7k of them are the generated click matrix).
    The generated sets (`test_sketch_click_matrix`, `test_sketch_random_actions`) carry the `slow` marker:
    `-m "not slow"` gives a quick check while iterating (814 tests, 7688 deselected), but the full `pytest -v` is what must pass before a commit.
    All pass on Linux with Tesseract 5.5.6 since the number of a label is read apart from its unit (branch `text-reading-fixes`,
    2026-12-22; before, 3 OCR photo tests failed there). Not run on Windows or with other Tesseract versions yet.
-3. **Current state / resume point:** the branch **`holes-and-edges`** (2026-12-22) joins two finished pieces of work, and
+3. **Newest work (2026-12-22, night):** branches `text-reading-fixes` and then `cad-stage-2`, on top of `holes-and-edges`. Stage 2
+   tools in the Solid menu: Measure, Mirror, Linear Pattern, Circular Pattern, Shell, Offset Plane. Not pushed, waiting for the
+   owner's hand test. Choices, limits and click tests: **`docs/OVERNIGHT.md`**. What the branches stand on:
+
+   **Current state / resume point:** the branch **`holes-and-edges`** (2026-12-22) joins two finished pieces of work, and
    each waits for the owner's hand test. It is **not pushed**:
    - **Phase 3B run 2** (hole wizard; fillet / chamfer on picked edges), merged from `origin/wip-untested`: §4 "Hand-test
      checklist — Phase 3B run 2".
@@ -82,7 +86,7 @@ state, the code map, known issues and the roadmap.
   board is a `mitered_board` profile: long edge, width, and a short edge that follows from them, also after an edit. The owner's sheet
   reads right live with 8B (8 s, one question), and in all 30 replayed picture sizes with 8B and with 4B. `tests/test_corner_reader.py` draws
   its own desk. **Not read yet** from the same set of sketches: small frame, leg, front view.
-- **Tests:** **`8506 passed`** on `text-reading-fixes` (2026-12-22, Linux). **8502 tests** on `holes-and-edges`, the merge of run 2 with the drawing studio work (2026-12-22, Linux: 8499 passed, the 3 known OCR
+- **Tests:** **`8557 passed`** on `cad-stage-2` (2026-12-22, Linux; stage 2 tools: `test_tools_core`, `test_tools_ui`). **`8506 passed`** on `text-reading-fixes` (2026-12-22, Linux). **8502 tests** on `holes-and-edges`, the merge of run 2 with the drawing studio work (2026-12-22, Linux: 8499 passed, the 3 known OCR
   photo tests failed as before; not run on Windows).
   **8356 tests** after the desk top reader, the Wayland start fix (`use_x11_for_the_3d_view` in `ui_desktop/app.py`: VTK needs X11
   windows) and the Feature History crash fix (2026-12-22, Linux: 8353 passed, 3 OCR photo tests failed as before; not run on Windows).
@@ -140,6 +144,9 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
     - `modeling/document.py` — rebuild resolves face-linked sketch planes (written into `SketchFeature.plane`),
       `up_to_face`, revolve `axis_ref`; `FeatureBuildStatus.warning` ("Not following its face: …"); plain error
       messages (other exceptions are logged and summarised).
+    - Stage 2 tools: `modeling/tool_features.py` (the feature classes), `tool_edit.py` (`ToolSession`, the open tool without GUI),
+      `copy_ops.py` (mirror / pattern moves and copies), `shell_ops.py` (checked hollowing), `measure.py`, `face_picks.py` (a
+      picked face found again after a change). An offset plane is a `FaceRef` with role `"plane"`.
     - `modeling/feature_edit.py` — `SolidFeatureSession` (create / edit an Extrude or Revolve on a copy of the
       document, preview, commit = one undo step, cancel = nothing), `axis_choices`, depth-arrow math
       (`drag_distance`, `arrow_hit`), `sketch_profile_anchor`, `describe_face_ref`. Run 2: also Hole / Fillet /
@@ -208,6 +215,8 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
   - `sketch_ui.py` (fix round) — code-drawn icons, `FlowLayout`, `SketchRibbon` (the grouped tool panel),
     `CommandLine` (prompt line), `HoverTip`, `QuickTipsPanel`.
   - `sketch_import_dialog.py` — Phase 2 import & review dialog (+ import mode choice, Edit in Sketch Mode).
+  - `tool_mode.py` + `tool_panel.py` (stage 2) — window state `"tool"` and its one panel for all stage 2 tools; the Extrude ... Chamfer
+    panel below is separate;
   - `solid_panel.py` (3B) — `SolidFeaturePanel`, the Extrude / Revolve property dock (tabbed with the Inspector);
     `main_window.py` adds the Solid menu / toolbar, `sketch_state == "feature"`, the up-to-face pick and the depth
     arrow wiring; `viewport.py` the tinted preview and the draggable arrow. Run 2: the Hole and Fillet / Chamfer

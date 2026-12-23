@@ -6,7 +6,7 @@ Each goal is on its own branch, built on the one before. Nothing is pushed and `
 |---|---|---|
 | 1. Merge of holes and edges | `holes-and-edges` | committed |
 | 2. Fix the 3 failing text-reading tests | `text-reading-fixes` | done, all tests pass |
-| 3. Stage 2 CAD tools | `cad-stage-2` | in progress: Measure, Mirror, Linear Pattern, Circular Pattern, Shell done |
+| 3. Stage 2 CAD tools | `cad-stage-2` | done, all tests pass |
 | 4. Small frame, leg and front view sketches | | not started |
 
 ## How to test
@@ -132,3 +132,24 @@ Click test:
 3. Double-click "[Shell] Shell 1", also click a side face, OK: that side is open too.
 4. Double-click it again and type 50: an error in red, and OK does nothing. Cancel.
 5. Ctrl+Z: only the top is open again.
+
+### Offset Plane
+Choices:
+- It starts from an origin plane, a flat face you click, or another offset plane. A negative offset goes the other way.
+- It works in an empty part too.
+- A sketch on it stays on it: change the offset and the sketch, and what was made from it, go along. The same for a mirror about
+  it. If you delete the plane, they stay where they were, with a warning.
+- It is drawn as an outline. Right-click it in Feature History to hide it.
+
+Click test:
+1. Sketch a rectangle on XY, Extrude 10 mm. Solid > Offset Plane..., click the top face, type 15, OK: an outline floats above.
+2. Right-click "[Plane] Plane 1" > New Sketch on This Plane (or Sketch > New Sketch on Offset Plane). Draw a circle, finish the
+   sketch, Extrude 5 mm.
+3. Double-click "[Plane] Plane 1", type 5, OK: the cylinder moves down with it.
+4. Ctrl+Z: it is back up.
+5. Right-click the plane > Hide Plane: the outline is gone.
+
+### Checked for all tools
+- The real window with its 3D view was run on a virtual screen (Xvfb) with a made-up part for Circular Pattern, Shell and Offset
+  Plane: preview, picked face, axis line and plane outline are drawn. The other three were only tested without the 3D view.
+- Not checked: Windows, and your own hands on the mouse.

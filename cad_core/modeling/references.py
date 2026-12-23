@@ -40,7 +40,8 @@ from cad_core.modeling.planes import SketchPlane
 
 #: Extrude end cap (far side), extrude start cap (on the sketch plane side), extrude side face made from a sketch
 #: line (``entity_id`` = that line), the start / end faces of a partial revolve, and an unlinked plane copy.
-FACE_ROLES: tuple[str, ...] = ("end_cap", "start_cap", "side", "revolve_start", "revolve_end", "fixed")
+#: ``"plane"``: not a face but the plane of an offset plane feature.
+FACE_ROLES: tuple[str, ...] = ("end_cap", "start_cap", "side", "revolve_start", "revolve_end", "plane", "fixed")
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,6 +214,8 @@ class FaceMatcher:
 
     def matches(self, normal: tuple[float, float, float], points: np.ndarray) -> bool:
         """True when a planar face with unit ``normal`` and sample ``points`` (N, 3) lies on this descriptor."""
+        if self.kind == "plane":
+            return False  # a reference plane makes no faces
         dp = self.descriptor.plane
         n = _v(dp.normal)
         if abs(float(np.dot(n, _v(normal)))) < 1.0 - NORMAL_TOL:
@@ -261,6 +264,8 @@ class FaceMatcher:
         (``resolve_plane``: origin and X projected).
         """
         d = self.descriptor
+        if self.kind == "plane":
+            return d.plane  # what lies on a reference plane keeps its place on it
         want = self.face_sign * _v(d.plane.normal)
         o, n, x = _v(fallback.origin_mm), _v(fallback.normal), _v(fallback.x_dir)
 
@@ -290,6 +295,11 @@ class FaceMatcher:
         moved = _plane_from(o, n, x, fallback.name)
         target = SketchPlane(d.plane.origin_mm, _t3(want), d.plane.x_dir, d.plane.name)
         return resolve_plane(moved, target)
+
+
+def plane_matcher(feature_id: str, plane: SketchPlane) -> FaceMatcher:
+    """What lets a sketch (or a mirror, ...) follow the offset plane feature ``feature_id``."""
+    return FaceMatcher(FaceDescriptor(feature_id, "plane", plane), "plane", plane, [])
 
 
 def _offset_plane(plane: SketchPlane, offset_mm: float, outward_sign: float) -> SketchPlane:

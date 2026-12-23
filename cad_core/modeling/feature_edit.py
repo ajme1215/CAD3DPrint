@@ -70,6 +70,7 @@ from cad_core.modeling.features import (
     MeasureFeature,
     MirrorFeature,
     OperationType,
+    PlaneFeature,
     RevolveFeature,
     ShellFeature,
     SketchFeature,
@@ -129,6 +130,7 @@ _KIND_NAMING: dict[str, tuple[str, str, type]] = {
     "linear_pattern": ("lin", "Linear Pattern", LinearPatternFeature),
     "circular_pattern": ("cir", "Circular Pattern", CircularPatternFeature),
     "shell": ("she", "Shell", ShellFeature),
+    "plane": ("pln", "Plane", PlaneFeature),
 }
 
 #: Face roles in words (see cad_core/modeling/references.py)
@@ -138,6 +140,7 @@ FACE_ROLE_LABELS: dict[str, str] = {
     "side": "side face",
     "revolve_start": "start face",
     "revolve_end": "end face",
+    "plane": "plane",
     "fixed": "fixed plane",
 }
 
@@ -371,6 +374,8 @@ def describe_face_ref(doc: PartDocument, ref: FaceRef | None) -> str:
         return "fixed plane (not linked)"
     feat = doc.get_feature(ref.feature_id)
     owner = feat.name if feat is not None else f"{ref.feature_id} (missing)"
+    if ref.role == "plane":
+        return f"{owner} (linked)"
     role = FACE_ROLE_LABELS.get(ref.role, ref.role)
     if ref.role == "side" and ref.entity_id:
         role += f" ({pretty_id(ref.entity_id)})"
@@ -420,6 +425,11 @@ def _next_body_name(doc: PartDocument) -> str:
     while f"Body {n}" in used:
         n += 1
     return f"Body {n}"
+
+
+def _on_face(sketch: SketchFeature) -> bool:
+    """The sketch lies on a face of the body (outward normal), not on an origin or offset plane."""
+    return sketch.face_ref is not None and sketch.face_ref.role != "plane"
 
 
 def _copy_feature(feat: Feature) -> Feature:
@@ -569,7 +579,7 @@ class SolidFeatureSession:
             sk_of = sk
         # Face sketches have outward normals, so a cut goes into the body in Reverse: a new Cut defaults to it
         # until the user picks a direction (an edited feature keeps its stored direction).
-        self._face_sketch = isinstance(sk_of, SketchFeature) and sk_of.face_ref is not None
+        self._face_sketch = isinstance(sk_of, SketchFeature) and _on_face(sk_of)
         self.direction_chosen = not self.is_new
         self._auto_reversed = False
         self._new_body_name = _next_body_name(base_doc)
@@ -621,7 +631,7 @@ class SolidFeatureSession:
             if isinstance(sk, SketchFeature):
                 target = self.pick_build().bodies.get(self.feature.body_name)
                 self.feature.direction = (
-                    ExtrudeDirection.REVERSE if sk.face_ref is not None else default_direction(sk, target)
+                    ExtrudeDirection.REVERSE if _on_face(sk) else default_direction(sk, target)
                 )
             return
         cls = FilletFeature if kind == "fillet" else ChamferFeature

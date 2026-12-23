@@ -224,7 +224,8 @@ class PropertyInspectorWidget(QWidget):
                 text = "not linked (fixed plane)"
             face_lbl = QLabel(text, self._form_widget)
             face_lbl.setWordWrap(True)
-            self._form_layout.addRow("On face:", face_lbl)
+            on_plane = feat.face_ref.role == "plane"
+            self._form_layout.addRow("On plane:" if on_plane else "On face:", face_lbl)
         dims = feat.sketch.get_named_dimensions()
         if not dims:
             self._form_layout.addRow("Dimensions:", QLabel("(No named dimensions)", self._form_widget))

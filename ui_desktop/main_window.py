@@ -52,6 +52,7 @@ from cad_core.modeling.features import (
     ExtrudeExtent,
     ExtrudeFeature,
     HoleFeature,
+    PlaneFeature,
     RevolveFeature,
     SketchFeature,
 )
@@ -460,6 +461,11 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         self.act_sketch_on_face.triggered.connect(self.start_sketch_on_face)
         sketch_menu.addAction(self.act_sketch_on_face)
         self._sketch_locked.append(self.act_sketch_on_face)
+        self.act_sketch_on_offset_plane = QAction("New Sketch on Offset Plane", self)
+        self.act_sketch_on_offset_plane.setToolTip("On the plane selected in Feature History, else on the latest one")
+        self.act_sketch_on_offset_plane.triggered.connect(lambda: self.start_sketch_on_latest_plane())
+        sketch_menu.addAction(self.act_sketch_on_offset_plane)
+        self._sketch_locked.append(self.act_sketch_on_offset_plane)
         sketch_menu.addSeparator()
         self.act_finish_sketch = QAction(command_icon("finish"), "Finish Sketch", self)
         self.act_finish_sketch.setToolTip(rich_tooltip("finish"))
@@ -1209,9 +1215,11 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         return f"sk_{n}", f"Sketch {n}"
 
     def start_sketch_on_plane(self, plane_name: str) -> bool:
-        """New Sketch on a datum plane ("XY", "XZ" or "YZ")."""
+        """New Sketch on a datum plane ("XY", "XZ" or "YZ") or on an offset plane (its feature id)."""
         if self.sketch_state != "idle":
             return False
+        if isinstance(self.document.get_feature(plane_name), PlaneFeature):
+            return self._start_sketch_on_offset_plane(plane_name)
         factory = DATUM_PLANES.get(plane_name.strip().upper())
         if factory is None:
             self._status_label.setText(f"Unknown datum plane {plane_name!r}")
@@ -1220,6 +1228,25 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         self._sketch_face_ref = None  # datum planes are not face links
         self._enter_sketch(SketchEditSession(factory(), name=name), f"{name} (new)")
         return True
+
+    def _start_sketch_on_offset_plane(self, feature_id: str) -> bool:
+        plane = self._last_build.tool_planes.get(feature_id) if self._last_build is not None else None
+        if plane is None:
+            self._status_label.setText("That plane is suppressed or could not be built.")
+            return False
+        self._sketch_face_ref = FaceRef(feature_id, "plane", plane)  # the sketch follows the plane
+        _, name = self._next_sketch_id()
+        self._enter_sketch(SketchEditSession(plane, name=name), f"{name} (new, on {plane.name})")
+        return True
+
+    def start_sketch_on_latest_plane(self) -> bool:
+        """Sketch > New Sketch on Offset Plane: the plane selected in Feature History, else the latest one."""
+        planes = [f.id for f in self.document.features if isinstance(f, PlaneFeature) and not f.suppressed]
+        if not planes:
+            self._status_label.setText("There is no offset plane yet: make one with Solid > Offset Plane...")
+            return False
+        selected = self.feature_tree.selected_feature_id()
+        return self.start_sketch_on_plane(selected if selected in planes else planes[-1])
 
     def start_sketch_on_face(self) -> bool:
         """Sketch on Face: the next viewport click must pick a planar face (Esc cancels)."""
@@ -1483,6 +1510,7 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
                 if ent.construction:
                     continue
                 polys.append(f.plane.to_world(np.asarray(entity_polyline(f.sketch, eid))))
+        polys.extend(self.plane_lines())
         polys.extend(self.tool_guide_lines())
         self.viewport.set_reference_sketches(polys)
 

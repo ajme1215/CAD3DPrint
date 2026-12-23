@@ -229,3 +229,47 @@ def test_shell_click_type_edit_undo_reload(win, tmp_path):
     assert win.commit_tool() == "she_1"
     assert volume(win) == pytest.approx(8000 - 36 * 16 * 10) and win.undo()
     assert volume(win) == pytest.approx(8000 - 38 * 18 * 9)
+
+
+def test_offset_plane_sketch_on_it_edit_undo_reload(win, tmp_path):
+    win.load_document(plate(holes=()))
+    assert not win.start_sketch_on_latest_plane() and "no offset plane yet" in win._status_label.text()
+    win.tool_actions["plane"].trigger()
+    p = win.tool_panel
+    assert p.cmb_plane.currentText() == "XY plane" and p.btn_ok.isEnabled() and not win.viewport.preview_active
+    click(win, "face", face_at(win.tool_session.pick_shape(), z=10))
+    assert p.cmb_plane.currentText() == "Face: Extrude 1 end cap"
+    p.spins["offset"].setValue(15.0)
+    p.btn_ok.click()
+    item = win.feature_tree.item_for_feature("pln_1")
+    assert item.text(0) == "[Plane] Plane 1" and len(win.plane_lines()) == 1
+    assert win.plane_lines()[0][:, 2] == pytest.approx([25.0] * 5)
+    check_undo_redo_reload(win, "pln_1", tmp_path)
+
+    menu = win.feature_tree.context_menu_for(win.feature_tree.item_for_feature("pln_1"))
+    texts = {a.text(): a for a in menu.actions()}
+    assert {"Edit Feature...", "New Sketch on This Plane", "Hide Plane"} <= set(texts)
+    texts["New Sketch on This Plane"].trigger()
+    assert win.sketch_state == "editing" and win.sketch_session.plane.origin_mm[2] == pytest.approx(25.0)
+    sk = win.sketch_session.sketch
+    sk.add_circle(sk.add_point(10.0, 10.0), 3.0)
+    sid = win.finish_sketch()
+    assert win.document.get_feature(sid).face_ref.feature_id == "pln_1"
+
+    open_from_history(win, "pln_1")
+    p.spins["offset"].setValue(-4.0)
+    assert win.commit_tool() == "pln_1"
+    assert win.document.get_feature(sid).plane.origin_mm[2] == pytest.approx(6.0)
+    assert win.undo() and win.document.get_feature(sid).plane.origin_mm[2] == pytest.approx(25.0)
+    win.set_sketch_visible("pln_1", False)
+    assert win.plane_lines() == [] and "(hidden)" in win.feature_tree.item_for_feature("pln_1").text(0)
+
+
+def test_offset_plane_in_an_empty_part_and_sketch_from_the_menu(win):
+    win.load_document(PartDocument())
+    win.start_tool("plane")
+    win.tool_panel.cmb_plane.setCurrentIndex(2)
+    assert win.commit_tool() == "pln_1"
+    win.act_sketch_on_offset_plane.trigger()
+    assert win.sketch_state == "editing" and win.sketch_session.plane.origin_mm == pytest.approx((10.0, 0.0, 0.0))
+    win.cancel_sketch(confirm=False)

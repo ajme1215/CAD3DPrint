@@ -12,7 +12,7 @@ from typing import Any, Sequence
 import numpy as np
 
 from cad_core.modeling.document import PartDocument
-from cad_core.modeling.edge_refs import EdgeRef, describe_edge_ref, face_edge_indices
+from cad_core.modeling.edge_refs import EdgeRef, describe_edge_ref, face_edge_indices, same_face
 from cad_core.modeling.errors import FeatureError
 from cad_core.modeling.face_picks import FacePick, face_pick, find_face
 from cad_core.modeling.feature_edit import (
@@ -31,6 +31,7 @@ from cad_core.modeling.features import (
     LinearPatternFeature,
     MeasureFeature,
     MirrorFeature,
+    PlaneFeature,
     RevolveFeature,
     ShellFeature,
 )
@@ -40,13 +41,16 @@ from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.references import FaceRef
 from cad_core.units import Angle, Length
 
-TOOL_KINDS = ("measure", "mirror", "linear_pattern", "circular_pattern", "shell")
+TOOL_KINDS = ("measure", "mirror", "linear_pattern", "circular_pattern", "shell", "plane")
 #: Tools that copy features or the whole body
 COPY_KINDS = ("mirror", "linear_pattern", "circular_pattern")
 #: Tools that run along / about an axis
 AXIS_KINDS = ("linear_pattern", "circular_pattern")
 DEFAULT_SPACING_MM = 10.0
 DEFAULT_WALL_MM = 2.0
+DEFAULT_PLANE_OFFSET_MM = 10.0
+#: Tools that start from a plane -> the field that names it
+PLANE_FIELDS = {"mirror": "plane", "plane": "base"}
 #: The origin planes offered by the tools that need a plane
 ORIGIN_PLANES = (("XY plane", SketchPlane.XY()), ("XZ plane", SketchPlane.XZ()), ("YZ plane", SketchPlane.YZ()))
 
@@ -148,6 +152,8 @@ class ToolSession(SolidFeatureSession):
             return CircularPatternFeature(fid, name)
         if self.kind == "shell":
             return ShellFeature(fid, name, Length.from_mm(DEFAULT_WALL_MM))
+        if self.kind == "plane":
+            return PlaneFeature(fid, name, FaceRef.fixed(SketchPlane.XY()), Length.from_mm(DEFAULT_PLANE_OFFSET_MM))
         return MeasureFeature(fid, name)
 
     # -- what the panel shows ---------------------------------------------------------------------------------------
@@ -159,7 +165,7 @@ class ToolSession(SolidFeatureSession):
     @property
     def changes_model(self) -> bool:
         """False for a tool that leaves the body as it is (nothing to preview)."""
-        return self.kind != "measure"
+        return self.kind not in ("measure", "plane")
 
     def missing_input(self) -> str:
         return MSG_TOOL_INPUT[self.kind] if self.kind in MSG_TOOL_INPUT and not self._picks() else ""
@@ -184,12 +190,22 @@ class ToolSession(SolidFeatureSession):
         known = {fid for fid, _, _ in out}
         return out + [(fid, f"{fid} (missing)", True) for fid in chosen if fid not in known]
 
-    # -- the plane of a mirror ------------------------------------------------------------------------------------
+    # -- the plane of a mirror, the base of an offset plane --------------------------------------------------------
+
+    @property
+    def plane_ref(self) -> FaceRef:
+        return getattr(self.feature, PLANE_FIELDS[self.kind])
 
     def plane_choices(self) -> list[tuple[str, FaceRef]]:
         """The planes to choose from; a face that was clicked comes last."""
         out = [(name, FaceRef.fixed(plane)) for name, plane in ORIGIN_PLANES]
-        ref = self.feature.plane
+        planes = self.pick_build().tool_planes
+        for f in self.base_document().features[: self.index]:
+            if isinstance(f, PlaneFeature) and f.id in planes:
+                out.append((f.name, FaceRef(f.id, "plane", planes[f.id])))
+        ref = self.plane_ref
+        # the chosen one exactly as it is stored (the plane it names may have moved since)
+        out = [(name, ref if same_face(r, ref) else r) for name, r in out]
         if all(ref != r for _, r in out):
             text = "Clicked face" if not ref.is_linked else "Face: " + describe_face_ref(
                 self.base_document(), ref
@@ -209,7 +225,7 @@ class ToolSession(SolidFeatureSession):
         return FaceRef.fixed(plane) if ref is None else FaceRef(ref.feature_id, ref.role, plane, ref.entity_id)
 
     def used_plane(self) -> SketchPlane | None:
-        """The plane the last ``update`` used (mirror)."""
+        """The plane the last ``update`` used (mirror) or made (offset plane)."""
         res = self.last_preview
         return res.build.tool_planes.get(self.feature.id) if res is not None and res.build is not None else None
 
@@ -279,8 +295,8 @@ class ToolSession(SolidFeatureSession):
 
     def click_face(self, index: int) -> bool:
         """A click on face ``index`` of the pick model (see ``click_edge``)."""
-        if self.kind == "mirror":
-            self.feature.plane = self._plane_from_face(index)
+        if self.kind in PLANE_FIELDS:
+            setattr(self.feature, PLANE_FIELDS[self.kind], self._plane_from_face(index))
             return True
         return self._toggle_pick("face", index, self._face_pick(index), limit=2 if self.kind == "measure" else None)
 
@@ -316,11 +332,11 @@ class ToolSession(SolidFeatureSession):
 
     # -- fields -----------------------------------------------------------------------------------------------------
 
-    _MM_FIELDS = ("spacing", "thickness")
-    _FIELDS = ("name", "suppressed", "sources", "plane", "axis", "reverse", "count", "angle", *_MM_FIELDS)
+    _MM_FIELDS = ("spacing", "thickness", "offset")
+    _FIELDS = ("name", "suppressed", "sources", "plane", "base", "axis", "reverse", "count", "angle", *_MM_FIELDS)
 
     def set_fields(self, **fields: Any) -> None:
-        """Change fields without rebuilding: ``sources`` (feature ids), ``plane`` (FaceRef), ``axis``, ``reverse``,
+        """Change fields without rebuilding: ``sources`` (feature ids), ``plane`` / ``base`` (FaceRef), ``axis``, ``reverse``,
         ``count``, ``angle`` (degrees) and lengths in mm (a value equal to the stored one up to round-off is the stored one)."""
         for key, value in fields.items():
             if key not in self._FIELDS or not hasattr(self.feature, key):

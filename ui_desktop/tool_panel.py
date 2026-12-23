@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
 
 from cad_core.modeling.feature_edit import PreviewResult
 from cad_core.modeling.measure import Measurement
-from cad_core.modeling.tool_edit import AXIS_KINDS, ToolSession
+from cad_core.modeling.tool_edit import AXIS_KINDS, PLANE_FIELDS, ToolSession
 from cad_core.modeling.tool_features import MAX_COPIES, MIN_COPIES
 from cad_core.units import DocumentUnits, Length, Unit
 from ui_desktop.solid_panel import PREVIEW_DEBOUNCE_MS
@@ -125,6 +125,7 @@ class ToolPanel(QWidget):
         self.spins: dict[str, QDoubleSpinBox] = {}
         self._add_length("spacing", "Spacing:", "From one to the next")
         self._add_length("thickness", "Wall thickness:", "Measured to the inside: the outside stays as it is")
+        self._add_length("offset", "Offset:", "Away from the face or plane; a negative number goes the other way")
         self.spin_angle = QDoubleSpinBox(self)
         self.spin_angle.setDecimals(2)
         self.spin_angle.setRange(0.01, 360.0)
@@ -236,6 +237,11 @@ class ToolPanel(QWidget):
         self._show_rows("picks", "thickness")
         self._load_length("thickness", session.feature.thickness)
 
+    def _load_plane(self, session: ToolSession) -> None:
+        self._show_rows("plane", "offset")
+        self.show_plane(session)
+        self._load_length("offset", session.feature.offset, lowest_mm=-100000.0)
+
     def show_axis(self, session: ToolSession) -> None:
         """The axis list with the session's axis selected (after a click on an edge)."""
         was, self._loading = self._loading, True
@@ -292,14 +298,16 @@ class ToolPanel(QWidget):
             self._planes = session.plane_choices()
             self.cmb_plane.clear()
             self.cmb_plane.addItems([name for name, _ in self._planes])
-            self.cmb_plane.setCurrentIndex([ref for _, ref in self._planes].index(session.feature.plane))
+            self.cmb_plane.setCurrentIndex([ref for _, ref in self._planes].index(session.plane_ref))
+            label = "Mirror plane:" if self.kind == "mirror" else "From:"
+            self.form.labelForField(self.cmb_plane).setText(label)
         finally:
             self._loading = was
 
     def refresh_picks(self, session: ToolSession) -> None:
         """Show what the last click on the model chose."""
         self.show_picks(session)
-        if self.kind == "mirror":
+        if self.kind in PLANE_FIELDS:
             self._touched.discard("plane")  # the click is newer than the list
             self.show_plane(session)
         elif self.kind in AXIS_KINDS:
@@ -331,7 +339,7 @@ class ToolPanel(QWidget):
         if "sources" in self._touched:
             out["sources"] = self.sources()
         if "plane" in self._touched:
-            out["plane"] = self._planes[self.cmb_plane.currentIndex()][1]
+            out[PLANE_FIELDS[self.kind]] = self._planes[self.cmb_plane.currentIndex()][1]
         if "axis" in self._touched:
             out["axis"] = self.cmb_axis.currentData()
         if "reverse" in self._touched:
@@ -361,7 +369,7 @@ class ToolPanel(QWidget):
     def focus_value(self) -> None:
         """The tool's main number takes the focus, its text selected."""
         spin = {"linear_pattern": self.spin_count, "circular_pattern": self.spin_count,
-                "shell": self.spins["thickness"]}.get(self.kind)
+                "shell": self.spins["thickness"], "plane": self.spins["offset"]}.get(self.kind)
         if spin is not None:
             spin.setFocus(Qt.FocusReason.OtherFocusReason)
             spin.selectAll()

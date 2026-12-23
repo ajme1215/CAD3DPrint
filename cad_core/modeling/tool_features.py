@@ -222,3 +222,35 @@ class ShellFeature:
             body_name=data.get("body_name", "Main"),
             suppressed=bool(data.get("suppressed", False)),
         )
+
+
+@dataclass(slots=True)
+class PlaneFeature:
+    """A plane ``offset`` away from ``base`` (an origin plane, a flat face or another offset plane), along the base's
+    normal; negative goes the other way. It is there to sketch on and to mirror about; it never changes a body."""
+
+    id: str
+    name: str
+    base: FaceRef
+    offset: Length
+    suppressed: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "type": "plane",
+            "id": self.id,
+            "name": self.name,
+            "base": self.base.to_dict(),
+            "offset": self.offset.to_dict(),
+            "suppressed": self.suppressed,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PlaneFeature:
+        return cls(
+            id=data["id"],
+            name=data["name"],
+            base=FaceRef.from_dict(data["base"]),
+            offset=Length.from_dict(data["offset"]),
+            suppressed=bool(data.get("suppressed", False)),
+        )

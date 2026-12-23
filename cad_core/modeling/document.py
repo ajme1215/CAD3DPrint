@@ -27,6 +27,7 @@ from cad_core.modeling.features import (
     MeasureFeature,
     MirrorFeature,
     OperationType,
+    PlaneFeature,
     RevolveFeature,
     ShellFeature,
     SketchFeature,
@@ -67,6 +68,7 @@ from cad_core.modeling.references import (
     extrude_face_matchers,
     find_matcher,
     identify_faces,
+    plane_matcher,
     revolve_face_matchers,
 )
 from cad_core.modeling.shell_ops import apply_shell
@@ -90,6 +92,7 @@ _FEATURE_KINDS: dict[type, str] = {
     LinearPatternFeature: "linear pattern",
     CircularPatternFeature: "circular pattern",
     ShellFeature: "shell",
+    PlaneFeature: "plane",
 }
 
 
@@ -143,7 +146,7 @@ class BuildResult:
     face_matchers: dict[str, list[FaceMatcher]] = field(default_factory=dict, repr=False, compare=False)
     # Stage 2: measure feature id -> its result (only the ones that could be measured)
     measurements: dict[str, Measurement] = field(default_factory=dict, repr=False, compare=False)
-    # Stage 2: feature id -> the plane it uses (mirror)
+    # Stage 2: feature id -> the plane it uses (mirror) or makes (offset plane)
     tool_planes: dict[str, SketchPlane] = field(default_factory=dict, repr=False, compare=False)
     # Stage 2: pattern id -> (point, unit direction) of its axis
     tool_axes: dict[str, tuple[Any, Any]] = field(default_factory=dict, repr=False, compare=False)
@@ -468,6 +471,15 @@ class PartDocument:
                     bodies[feat.body_name] = apply_shell(target, open_faces, feat.thickness.mm)
                     active_body_name = feat.body_name
                     msg = f"Hollowed, walls {feat.thickness.mm:.3f} mm, {len(open_faces)} face(s) open"
+
+                elif isinstance(feat, PlaneFeature):
+                    base, warning = self._follow_face_ref(
+                        feat.base, idx, index_of, built_ok, descriptors, feat.base.fallback_plane,
+                        "the place it was picked at",
+                    )
+                    tool_planes[feat.id] = base.offset(feat.offset, name=feat.name)
+                    descriptors[feat.id] = [plane_matcher(feat.id, tool_planes[feat.id])]
+                    msg = f"Plane {feat.offset.mm:.3f} mm from its base"
 
                 else:
                     raise TypeError(f"Unsupported feature type: {type(feat)}")
