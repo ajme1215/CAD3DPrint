@@ -421,7 +421,10 @@ def _bar_bands(ink: np.ndarray, bars: Sequence[Bar]) -> list[tuple[int, int]]:
         # The emptiest place, and of several the one closest to the middle
         quiet = np.convolve(rows, np.ones(5), mode="same")[lo:hi]
         cuts.append(lo + int(np.argmin(quiet + 0.01 * np.abs(np.arange(hi - lo) - 0.5 * (hi - lo)))))
-    cuts.append(min(len(rows), int(bars[-1].box[1] + bars[-1].box[3] + reach[-1])))
+    # Below the last bar another drawing can follow: end at the last empty row within reach
+    end = bars[-1].box[1] + bars[-1].box[3]
+    below = rows[int(end + 0.5 * reach[-1]) : int(end + reach[-1])]
+    cuts.append(int(end + 0.5 * reach[-1]) + (len(below) - int(np.argmin(below[::-1])) if len(below) else 0))
     return list(zip(cuts, cuts[1:]))
 
 
@@ -432,9 +435,15 @@ def _read_bars(
     others = [out for out in find_outlines(prepared.binary_ink) if not _on_a_bar(out.box, bars)]
     others += [bar for bar in find_bars(prepared.binary_ink) if not _on_a_bar(bar.box, bars)]  # type: ignore[misc]
     views: list[dict[str, object]] = []
+    lengths: list[float] = []  # mm, of the bars read so far
     for bar, (y0, y1) in zip(bars, _bar_bands(prepared.binary_ink, bars)):
         here = Bar(tuple((x, y - y0) for x, y in bar.corners), bar.ticks, bar.scribbled)
-        view = read_bar(prepared.oriented_bgr[y0:y1], here, client, default_unit=default_unit)
+        view = read_bar(
+            prepared.oriented_bgr[y0:y1], here, client, default_unit=default_unit, lengths_nearby=lengths
+        )
+        width: dict[str, object] = view["width"]  # type: ignore[assignment]
+        if width["value"] is not None and not width.get("estimated"):
+            lengths.append(float(width["value"]) * (25.4 if width["unit"] == Unit.INCH.value else 1.0))  # type: ignore[arg-type]
         x_from, y_from, x_to, y_to = view["bbox_norm"]  # type: ignore[misc]
         k = (y1 - y0) / h
         view["bbox_norm"] = [x_from, 1000.0 * y0 / h + y_from * k, x_to, 1000.0 * y0 / h + y_to * k]
@@ -956,10 +965,14 @@ def assemble_blueprint_from_vlm(
                             target_ids=[f"{'notch' if section.notched else 'plain'}, {i} from left"],
                             raw_text=f"{value:g} {bar_unit.value}",
                             provenance="written" if source == "written" else "inferred",
-                            confidence=0.95 if source != "inferred" else 0.5,
-                            needs_review=source == "inferred",
+                            confidence={"inferred": 0.5, "assumed": 0.7}.get(source, 0.95),
+                            needs_review=source in ("inferred", "assumed"),
                             check_value=not raw_view.get("sections_add_up", True),
-                            note={"computed": "Worked out from the other sizes", "inferred": "Estimated from the drawing"}.get(source, ""),
+                            note={
+                                "computed": "Worked out from the other sizes",
+                                "assumed": "Not written on the sketch: taken as wide as a similar box",
+                                "inferred": "Estimated from the drawing",
+                            }.get(source, ""),
                         )
                     )
 

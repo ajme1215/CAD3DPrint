@@ -7,9 +7,9 @@ state, the code map, known issues and the roadmap.
 
 ## 0. Cold-start checklist
 1. Read `GEMINI.md` (hard rules) and this file.
-2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`8309 passed`** expected (~7.7k of them are the generated click matrix).
+2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`8315 passed`** expected (~7.7k of them are the generated click matrix).
    The generated sets (`test_sketch_click_matrix`, `test_sketch_random_actions`) carry the `slow` marker:
-   `-m "not slow"` gives a quick check while iterating (622 tests, 7687 deselected), but the full `pytest -v` is what must pass before a commit.
+   `-m "not slow"` gives a quick check while iterating (628 tests, 7687 deselected), but the full `pytest -v` is what must pass before a commit.
    On Linux two `test_label_reading` photo tests (`5988`, `5991`) fail, as they did before this work; everything else passes (2026-12-22).
 3. **Current state:** the **Base Drawing Studio** (local AI drawing ingest, phases A to D) is finished and tested on
    the branch `claude/project-thread-rojqvr` and waits for the owner's **hand test on Windows** (real download, real GPU
@@ -54,7 +54,11 @@ state, the code map, known issues and the roadmap.
   "Part:" list in the studio. A notch is cut in 3D (`add_notches`) only once its depth is typed: it is never guessed.
   The owner's sketches are not in the repo (no permission from the person who drew them); `tests/test_bar_reader.py`
   draws its own sheet and uses label answers the real 4B and 8B models gave (8B places labels up to a tenth off).
-- **Tests:** **8309 tests** after the long-part work (2026-12-22, Linux: all passed but the 2 known `test_label_reading` ones). **8288 tests** with the Base Drawing Studio (2026-12-22, Linux: 8286 passed, the 2 known `test_label_reading` ones failed; not run on Windows yet). **`8182 passed`** after Phase 3B run 1 (`test_solid_ops`, `test_face_refs`, `test_rebuild_3b`,
+  A crowded second sheet (two rails with eight cross lines each) added three things: `_place_labels` searches for the arrangement in
+  which all labels agree with each other, a bar whose label places are made up is asked again in two halves, and the
+  length of another part on the sheet decides when two arrangements fit equally well. 8B gets that sheet right. 4B misreads
+  labels on it (5 for 3, 19 3/4 for 19 1/4), so its second rail comes out wrong, with notes: use 8B for such sheets.
+- **Tests:** **8315 tests** after the long-part work (2026-12-22, Linux: all passed but the 2 known `test_label_reading` ones). **8288 tests** with the Base Drawing Studio (2026-12-22, Linux: 8286 passed, the 2 known `test_label_reading` ones failed; not run on Windows yet). **`8182 passed`** after Phase 3B run 1 (`test_solid_ops`, `test_face_refs`, `test_rebuild_3b`,
   `test_feature_edit`, `test_ui_solids`, `test_solids_integration`). **`8039 passed`** after the **hardening pass** (313 before it: + `test_sketch_click_matrix` ~7.7k generated cases, `test_sketch_random_actions`, `test_dimension_pick_pairs`, `test_crash_guard`, `test_review_fixes`). (286 after the fix round; the label-reading work added `test_label_reading` 27. 226 after 3A.5; the fix round added `test_handtest_fixes` 21, `test_sketch_commands`
   27, `test_ui_discoverability` 9, `test_import_drive_mode` 7, plus the ingest scoop-shim test). Usually ~15–21 s;
   during the fix round every full run took **4–5 min** (the slow process-launch state, §5 item 4).

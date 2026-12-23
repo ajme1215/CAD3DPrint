@@ -279,3 +279,63 @@ def test_an_empty_box_beside_scribbled_ones_is_a_notch_with_a_note(rails_photo):
 )
 def test_label_text_is_cleaned(written, clean):
     assert clean_label_text(written) == clean
+
+
+def test_a_length_that_is_not_written_is_checked_against_the_other_parts_on_the_sheet():
+    """Real labels of the 8B model: does the 50 start at the end of the rail or after the first box?"""
+    ticks = (0.0, 0.036, 0.352, 0.39, 0.753, 0.779, 0.972, 1.0)
+    read = [
+        ("20 1/2", 20.5, 0.171), ('3"', 3.0, 0.363), ("2", 2.0, 0.014), ("7", 7.0, 0.363), ('50"', 50.0, 0.373),
+        ("23 1/2", 23.5, 0.171), ('3"', 3.0, 0.284), ('3"', 3.0, 0.793), ('5"', 5.0, 1.048), ("19 1/4", 19.25, 0.919),
+    ]  # fmt: skip
+    labels = [BarLabel(text, value * IN, at, value, "in", doubtful=text.isdigit()) for text, value, at in read]
+    chain = solve_chain(ticks, labels, lengths_nearby=[69.25 * IN])
+    assert [round(s / IN, 3) for s in chain.sections_mm] == [3.0, 20.5, 3.0, 23.5, 3.0, 13.25, 3.0]
+    assert chain.length is None and chain.length_known
+    assert any("as long as another part" in note for note in chain.notes)
+    assert any("'5\"', which was not used" in note for note in chain.notes)
+
+
+def test_another_part_never_overrules_the_written_sizes():
+    labels = [BarLabel("100", 100.0, 0.5, 100.0), BarLabel("30", 30.0, 0.15, 30.0)]
+    chain = solve_chain((0.0, 0.3, 1.0), labels, lengths_nearby=[120.0])
+    assert chain.sections_mm == pytest.approx([30.0, 70.0]) and not chain.notes
+
+
+def test_nothing_on_a_part_is_longer_than_the_part():
+    """9 1/4 and 13 1/4 fit a part of 37 inches better, but 54 3/4 is written on it."""
+    read = [('9 1/4"', 9.25, 0.173), ('13 1/4"', 13.25, 0.173), ('34"', 34.0, 0.554), ('54 3/4"', 54.75, 0.463)]
+    labels = [BarLabel(text, value * IN, at, value, "in") for text, value, at in read]
+    chain = solve_chain((0.0, 0.055, 0.296, 0.352, 0.972, 1.0), labels)
+    assert [round(s / IN, 3) for s in chain.sections_mm] == [3.0, 13.25, 3.0, 34.0, 1.5]
+
+
+def test_a_rail_whose_label_places_are_made_up_is_read_again_in_two_halves(rails_photo):
+    """On a crowded rail the real model put its labels on a round grid and repeated some of them."""
+    made_up = [
+        _label('3"', 100, 100, 150, 200), _label("22 7/8", 150, 100, 200, 200), _label('3"', 200, 100, 250, 200),
+        _label('8"', 250, 100, 300, 200), _label("x4", 300, 100, 350, 200), _label("54 3/4", 100, 300, 200, 400),
+    ]  # fmt: skip
+    left = [_label('3"', 197, 270, 243, 330), _label("22 7/8", 470, 270, 610, 330), _label('3"', 890, 270, 930, 330)]
+    right = [_label("24 3/8", 270, 270, 390, 330), _label('1 1/2"', 560, 270, 610, 330), _label("x4", 740, 330, 880, 460)]
+    client = _Recorded(made_up, left, right, BOTTOM_ANSWER)
+    top = DrawingIngestHarness(vlm_client=client).ingest(rails_photo, name="Rails")
+    assert not client.answers
+    assert _inches(top) == [3.0, 22.875, 3.0, 24.375, 1.5] and top.quantity == 4
+    assert top.views[0].profile.width_mm == pytest.approx(LENGTH * IN), "the sum, because the length is not written"
+
+
+def test_boxes_without_a_size_are_taken_as_wide_as_the_similar_ones_and_marked():
+    labels = [BarLabel(text, value * IN, at, value, "in") for text, value, at in (('3"', 3.0, 0.03), ('54"', 54.0, 0.5))]
+    chain = solve_chain((0.0, 0.055, 0.47, 0.53, 0.945, 1.0), labels)
+    assert [round(s / IN, 2) for s in chain.sections_mm][::2] == [3.0, 3.0, 3.0]
+    assert chain.provenance[::2] == ["written", "assumed", "assumed"]
+    assert any("as wide as the similar ones" in note for note in chain.notes)
+
+
+def test_a_size_with_a_repaired_leading_one_has_to_be_checked():
+    labels = [BarLabel("100", 100.0, 0.5, 100.0), BarLabel("5", 5.0, 0.07, 5.0)]
+    chain = solve_chain((0.0, 0.15, 1.0), labels)
+    assert chain.sections_mm == pytest.approx([15.0, 85.0])
+    assert chain.provenance[0] == "assumed"
+    assert any("Read '5' as 15" in note for note in chain.notes)
