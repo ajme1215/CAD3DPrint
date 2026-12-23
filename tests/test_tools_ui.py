@@ -1,5 +1,6 @@
 """Stage 2 tools in the window (offscreen): menu, clicks, OK as one undo step, editing from Feature History, reload."""
 
+import math
 import os
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -10,7 +11,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from cad_core import PartDocument
-from tests.test_tools_core import edge_at, face_at, plate, rim_at, round_face_at
+from tests.test_tools_core import disc, edge_at, face_at, plate, rim_at, round_face_at
 from ui_desktop.app import create_application
 from ui_desktop.main_window import CadMainWindow
 from ui_desktop.viewport import SelectionInfo
@@ -178,3 +179,27 @@ def test_a_pattern_opened_in_inches_and_closed_is_not_changed(win):
     open_from_history(win, "lin_1")
     win.commit_tool()
     assert win.document.to_dict()["features"] == data and win.doc_history.undo_depth == depth
+
+
+def test_circular_pattern_type_edit_undo_reload(win, tmp_path):
+    win.load_document(disc())
+    vol = volume(win)
+    hole = math.pi * 4 * 10
+    win.tool_actions["circular_pattern"].trigger()
+    p = win.tool_panel
+    assert p.sources() == ["hole_1"] and p.cmb_axis.currentText() == "Z axis" and p.spin_angle.value() == 360.0
+    assert p.row_visible("angle") and not p.row_visible("spacing") and len(win.tool_guide_lines()) == 1
+    p.spin_count.setValue(6)
+    p.btn_ok.click()
+    assert volume(win) == pytest.approx(vol - 5 * hole)
+    check_undo_redo_reload(win, "cir_1", tmp_path)
+
+    open_from_history(win, "cir_1")
+    click(win, "edge", rim_at(win.tool_session.pick_shape(), 0, 0, 10))
+    assert p.cmb_axis.currentText().startswith("Edge: ")
+    p.spin_count.setValue(3)
+    p.spin_angle.setValue(90.0)
+    assert win.commit_tool() == "cir_1"
+    feat = win.document.get_feature("cir_1")
+    assert feat.axis == "edge" and feat.angle.degrees == 90.0
+    assert volume(win) == pytest.approx(vol - 2 * hole) and win.undo() and volume(win) == pytest.approx(vol - 5 * hole)

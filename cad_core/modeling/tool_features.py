@@ -8,7 +8,7 @@ from typing import Any
 from cad_core.modeling.edge_refs import EdgeRef
 from cad_core.modeling.face_picks import FacePick
 from cad_core.modeling.references import FaceRef
-from cad_core.units import Length
+from cad_core.units import Angle, Length
 
 #: An edge or a face the user clicked
 Pick = EdgeRef | FacePick
@@ -133,6 +133,55 @@ class LinearPatternFeature:
             spacing=Length.from_dict(data["spacing"]),
             count=int(data.get("count", 2)),
             axis=str(data.get("axis", "X")),
+            edge=EdgeRef.from_dict(edge) if edge else None,
+            reverse=bool(data.get("reverse", False)),
+            sources=[str(s) for s in data.get("sources") or []],
+            body_name=data.get("body_name", "Main"),
+            suppressed=bool(data.get("suppressed", False)),
+        )
+
+
+@dataclass(slots=True)
+class CircularPatternFeature:
+    """``count`` times the source features (or the whole body with no sources), the original included, spread over
+    ``angle`` about ``axis`` (``AXES``; "edge": along a straight ``edge`` or through the centre of a round one). A full
+    turn spaces them evenly all round; a smaller angle goes from the first to the last."""
+
+    id: str
+    name: str
+    angle: Angle = field(default_factory=lambda: Angle.from_degrees(360.0))
+    count: int = 4
+    axis: str = "Z"
+    edge: EdgeRef | None = None
+    reverse: bool = False
+    sources: list[str] = field(default_factory=list)
+    body_name: str = "Main"
+    suppressed: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "type": "circular_pattern",
+            "id": self.id,
+            "name": self.name,
+            "angle": self.angle.to_dict(),
+            "count": self.count,
+            "axis": self.axis,
+            "edge": self.edge.to_dict() if self.edge is not None else None,
+            "reverse": self.reverse,
+            "sources": list(self.sources),
+            "body_name": self.body_name,
+            "suppressed": self.suppressed,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CircularPatternFeature:
+        edge = data.get("edge")
+        return cls(
+            id=data["id"],
+            name=data["name"],
+            angle=Angle.from_dict(data["angle"]),
+            count=int(data.get("count", 4)),
+            axis=str(data.get("axis", "Z")),
             edge=EdgeRef.from_dict(edge) if edge else None,
             reverse=bool(data.get("reverse", False)),
             sources=[str(s) for s in data.get("sources") or []],

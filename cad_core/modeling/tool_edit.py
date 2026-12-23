@@ -24,6 +24,7 @@ from cad_core.modeling.feature_edit import (
     next_feature_id,
 )
 from cad_core.modeling.features import (
+    CircularPatternFeature,
     ExtrudeFeature,
     Feature,
     HoleFeature,
@@ -36,13 +37,13 @@ from cad_core.modeling.measure import Measurement
 from cad_core.modeling.operations import analyze_shape
 from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.references import FaceRef
-from cad_core.units import Length
+from cad_core.units import Angle, Length
 
-TOOL_KINDS = ("measure", "mirror", "linear_pattern")
+TOOL_KINDS = ("measure", "mirror", "linear_pattern", "circular_pattern")
 #: Tools that copy features or the whole body
-COPY_KINDS = ("mirror", "linear_pattern")
+COPY_KINDS = ("mirror", "linear_pattern", "circular_pattern")
 #: Tools that run along / about an axis
-AXIS_KINDS = ("linear_pattern",)
+AXIS_KINDS = ("linear_pattern", "circular_pattern")
 DEFAULT_SPACING_MM = 10.0
 #: The origin planes offered by the tools that need a plane
 ORIGIN_PLANES = (("XY plane", SketchPlane.XY()), ("XZ plane", SketchPlane.XZ()), ("YZ plane", SketchPlane.YZ()))
@@ -76,10 +77,16 @@ def plane_outline(plane: SketchPlane, shape: Any) -> np.ndarray:
 
 
 def axis_line(session: ToolSession, point: Any, way: Any) -> np.ndarray:
-    """The line that shows a pattern's direction: from the middle of the body, as long as the row of copies."""
+    """The line that shows a pattern's direction (from the middle of the body, as long as the row of copies) or its
+    axis."""
     m = analyze_shape(session.pick_shape())
     middle = 0.5 * (np.asarray(m.bbox_min_mm) + np.asarray(m.bbox_max_mm))
     f = session.feature
+    if isinstance(f, CircularPatternFeature):  # the axis itself, past both ends of the body
+        point, way = np.asarray(point), np.asarray(way)
+        half = 0.6 * float(np.linalg.norm(np.subtract(m.bbox_max_mm, m.bbox_min_mm)))
+        foot = point + float((middle - point) @ way) * way
+        return np.array([foot - half * way, foot + half * way])
     return np.array([middle, middle + (f.count - 1) * f.spacing.mm * np.asarray(way)])
 
 
@@ -134,6 +141,8 @@ class ToolSession(SolidFeatureSession):
             return MirrorFeature(fid, name, FaceRef.fixed(SketchPlane.YZ()))
         if self.kind == "linear_pattern":
             return LinearPatternFeature(fid, name, Length.from_mm(DEFAULT_SPACING_MM))
+        if self.kind == "circular_pattern":
+            return CircularPatternFeature(fid, name)
         return MeasureFeature(fid, name)
 
     # -- what the panel shows ---------------------------------------------------------------------------------------
@@ -256,8 +265,9 @@ class ToolSession(SolidFeatureSession):
         if ref is None:
             raise FeatureError("that is the seam of a round face, not a real edge")
         if self.kind in AXIS_KINDS:
-            if ref.curve != "line":
-                raise FeatureError("click a straight edge for the direction")
+            if ref.curve != "line" and (self.kind == "linear_pattern" or ref.curve != "circle"):
+                round_ = " or a round" if self.kind == "circular_pattern" else ""
+                raise FeatureError(f"click a straight{round_} edge")
             self.feature.axis, self.feature.edge = "edge", ref
             return True
         return self._toggle_pick("edge", index, ref, limit=2)
@@ -302,11 +312,11 @@ class ToolSession(SolidFeatureSession):
     # -- fields -----------------------------------------------------------------------------------------------------
 
     _MM_FIELDS = ("spacing",)
-    _FIELDS = ("name", "suppressed", "sources", "plane", "axis", "reverse", "count", *_MM_FIELDS)
+    _FIELDS = ("name", "suppressed", "sources", "plane", "axis", "reverse", "count", "angle", *_MM_FIELDS)
 
     def set_fields(self, **fields: Any) -> None:
         """Change fields without rebuilding: ``sources`` (feature ids), ``plane`` (FaceRef), ``axis``, ``reverse``,
-        ``count``, and lengths in mm (a length equal to the stored one up to round-off is the stored one)."""
+        ``count``, ``angle`` (degrees) and lengths in mm (a value equal to the stored one up to round-off is the stored one)."""
         for key, value in fields.items():
             if key not in self._FIELDS or not hasattr(self.feature, key):
                 raise AttributeError(f"{type(self.feature).__name__} has no editable field {key!r}")
@@ -314,4 +324,6 @@ class ToolSession(SolidFeatureSession):
                 value = list(value)
             elif key in self._MM_FIELDS:
                 value = self._keep_stored(key, Length.from_mm(float(value)))
+            elif key == "angle":
+                value = self._keep_stored(key, Angle.from_degrees(float(value)))
             setattr(self.feature, key, value)

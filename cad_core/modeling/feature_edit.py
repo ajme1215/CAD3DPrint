@@ -57,6 +57,7 @@ from cad_core.modeling.edge_refs import (
 from cad_core.modeling.errors import FeatureError
 from cad_core.modeling.features import (
     ChamferFeature,
+    CircularPatternFeature,
     EdgeSelector,
     ExtrudeDirection,
     ExtrudeExtent,
@@ -125,6 +126,7 @@ _KIND_NAMING: dict[str, tuple[str, str, type]] = {
     "measure": ("mea", "Measure", MeasureFeature),
     "mirror": ("mir", "Mirror", MirrorFeature),
     "linear_pattern": ("lin", "Linear Pattern", LinearPatternFeature),
+    "circular_pattern": ("cir", "Circular Pattern", CircularPatternFeature),
 }
 
 #: Face roles in words (see cad_core/modeling/references.py)

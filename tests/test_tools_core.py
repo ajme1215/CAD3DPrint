@@ -319,7 +319,7 @@ def test_linear_pattern_of_a_pattern_makes_a_grid():
 def test_linear_pattern_along_a_clicked_edge_and_reversed():
     doc = plate(holes=((10.0, 5.0),))
     s = ToolSession(doc, "linear_pattern")
-    with pytest.raises(FeatureError, match="straight edge"):
+    with pytest.raises(FeatureError, match="click a straight edge"):
         s.click_edge(rim_at(s.pick_shape(), 10, 5, 10))
     s.click_edge(edge_at(s.pick_shape(), 0, 10, 10))  # along Y
     assert s.feature.axis == "edge" and s.pattern_axis_choices()[-1][0].startswith("Edge: Extrude 1")
@@ -378,6 +378,107 @@ def test_linear_pattern_survives_save_and_reload(tmp_path):
     s = ToolSession(doc, "linear_pattern")
     s.click_edge(edge_at(s.pick_shape(), 20, 0, 0))
     s.set_fields(count=3, spacing=7.123456)
+    s.commit(doc)
+    vol = doc.rebuild().metrics.volume_mm3
+    again = PartDocument.load_json(doc.save_json(tmp_path / "m.cadproj.json"))
+    assert again.to_dict() == doc.to_dict() and again.rebuild().metrics.volume_mm3 == pytest.approx(vol)
+
+
+# -- Circular Pattern --------------------------------------------------------------------------------------------------
+
+
+def disc(*, hole_at=(15.0, 0.0)) -> PartDocument:
+    """A disc of radius 20 and height 10 about Z, with a bore of radius 5 and one 4 mm through hole."""
+    doc = PartDocument(name="Disc")
+    sk = Sketch(id="sk_1", name="Sketch 1")
+    centre = sk.add_point(0.0, 0.0)
+    sk.add_circle(centre, 20.0)
+    sk.add_circle(centre, 5.0)
+    doc.add_feature(SketchFeature("sk_1", "Sketch 1", SketchPlane.XY(), sk))
+    doc.add_feature(ExtrudeFeature("ext_1", "Extrude 1", "sk_1", Length.from_mm(10.0)))
+    sk2 = Sketch(id="sk_2", name="Sketch 2")
+    sk2.add_circle(sk2.add_point(*hole_at), 1.0)
+    doc.add_feature(SketchFeature("sk_2", "Sketch 2", SketchPlane.XY(10.0), sk2))
+    doc.add_feature(HoleFeature("hole_1", "Hole 1", "sk_2", Length.from_mm(4.0), extent=ExtrudeExtent.THROUGH_ALL))
+    assert doc.rebuild().success
+    return doc
+
+
+DISC = math.pi * (400 - 25) * 10
+
+
+def _angles(doc: PartDocument) -> list[float]:
+    """Where the small holes are, as angles about Z."""
+    return sorted(round(math.degrees(math.atan2(y, x)) % 360.0, 4) for x, y in _round_faces(doc) if math.hypot(x, y) > 1)
+
+
+def test_circular_pattern_full_turn_is_even():
+    doc = disc()
+    s = ToolSession(doc, "circular_pattern")
+    assert s.feature.sources == ["hole_1"] and s.feature.axis == "Z"
+    s.set_fields(count=6)
+    assert s.update().ok and not s.last_preview.warnings
+    s.commit(doc)
+    m = doc.rebuild().metrics
+    assert m.is_valid and m.volume_mm3 == pytest.approx(DISC - 6 * HOLE)
+    assert _angles(doc) == pytest.approx([0, 60, 120, 180, 240, 300])
+
+
+def test_circular_pattern_part_of_a_turn_goes_from_first_to_last_and_reverses():
+    doc = disc()
+    s = ToolSession(doc, "circular_pattern")
+    s.set_fields(count=4, angle=90.0)
+    fid, _ = s.commit(doc)
+    doc.rebuild()
+    assert _angles(doc) == pytest.approx([0, 30, 60, 90])
+    doc.get_feature(fid).reverse = True
+    doc.rebuild()
+    assert _angles(doc) == pytest.approx([0, 270, 300, 330])
+
+
+def test_circular_pattern_about_the_centre_of_a_round_edge():
+    doc = plate(holes=((30.0, 10.0),), dia=2.0)
+    sk = Sketch(id="sk_3", name="Sketch 3")
+    sk.add_circle(sk.add_point(35.0, 10.0), 1.0)
+    doc.add_feature(SketchFeature("sk_3", "Sketch 3", SketchPlane.XY(10.0), sk))
+    doc.add_feature(HoleFeature("hole_2", "Hole 2", "sk_3", Length.from_mm(2.0), extent=ExtrudeExtent.THROUGH_ALL))
+    assert doc.rebuild().success
+    s = ToolSession(doc, "circular_pattern", source_ids=["hole_2"])
+    s.click_edge(rim_at(s.pick_shape(), 30, 10, 10))
+    s.set_fields(count=4)
+    s.commit(doc)
+    assert doc.rebuild().success
+    assert _round_faces(doc) == {(30.0, 10.0), (35.0, 10.0), (30.0, 15.0), (25.0, 10.0), (30.0, 5.0)}
+
+
+def test_circular_pattern_turns_a_through_all_cut_that_would_be_too_short():
+    """A slot cut along X through the 20 mm wide side of a 20 x 80 plate goes 80 mm when it is turned by 90 degrees."""
+    doc = PartDocument(name="Bar")
+    sk = Sketch(id="sk_1", name="Sketch 1")
+    sk.add_rectangle(-10.0, -40.0, 20.0, 80.0)
+    doc.add_feature(SketchFeature("sk_1", "Sketch 1", SketchPlane.XY(), sk))
+    doc.add_feature(ExtrudeFeature("ext_1", "Extrude 1", "sk_1", Length.from_mm(10.0)))
+    sk = Sketch(id="sk_c", name="Cut")
+    sk.add_circle(sk.add_point(0.0, 5.0), 2.0)
+    doc.add_feature(SketchFeature("sk_c", "Cut", SketchPlane.YZ(), sk))
+    doc.add_feature(ExtrudeFeature("ext_c", "Cut", "sk_c", Length.from_mm(1.0), operation=OperationType.CUT,
+                                   extent=ExtrudeExtent.THROUGH_ALL))
+    assert doc.rebuild().metrics.volume_mm3 == pytest.approx(16000 - math.pi * 4 * 10)
+    s = ToolSession(doc, "circular_pattern", source_ids=["ext_c"])
+    s.set_fields(count=2, angle=90.0)
+    s.commit(doc)
+    doc.rebuild()
+    shape = doc.last_build.shape
+    ends = [inspect_edge(shape, i) for i in range(len(get_indexed_edges(shape)))]
+    assert any(e.curve_type == "Circle/Arc" and abs(e.start_mm[1] - 40.0) < 1e-6 for e in ends)  # out at Y = 40
+
+
+def test_circular_pattern_bad_numbers_and_save(tmp_path):
+    doc = disc()
+    s = ToolSession(doc, "circular_pattern")
+    s.set_fields(angle=0.0)
+    assert not s.update().ok and "at most 360" in s.last_preview.message
+    s.set_fields(angle=123.456, count=3)
     s.commit(doc)
     vol = doc.rebuild().metrics.volume_mm3
     again = PartDocument.load_json(doc.save_json(tmp_path / "m.cadproj.json"))

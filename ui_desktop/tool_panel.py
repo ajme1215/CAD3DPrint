@@ -124,6 +124,13 @@ class ToolPanel(QWidget):
         self._add_row("count", "Count:", self.spin_count)
         self.spins: dict[str, QDoubleSpinBox] = {}
         self._add_length("spacing", "Spacing:", "From one to the next")
+        self.spin_angle = QDoubleSpinBox(self)
+        self.spin_angle.setDecimals(2)
+        self.spin_angle.setRange(0.01, 360.0)
+        self.spin_angle.setSuffix(" deg")
+        self.spin_angle.setToolTip("360: evenly all round. Less: from the first to the last.")
+        self.spin_angle.valueChanged.connect(lambda *_: self._touch("angle"))
+        self._add_row("angle", "Angle:", self.spin_angle)
 
         self.result_label = QLabel("", self)
         self.result_label.setWordWrap(True)
@@ -215,11 +222,22 @@ class ToolPanel(QWidget):
         self.spin_count.setValue(f.count)
         self._load_length("spacing", f.spacing)
 
+    def _load_circular_pattern(self, session: ToolSession) -> None:
+        f = session.feature
+        self._show_rows("sources", "axis", "reverse", "count", "angle")
+        self._load_sources(session)
+        self.show_axis(session)
+        self.chk_reverse.setChecked(f.reverse)
+        self.spin_count.setValue(f.count)
+        self.spin_angle.setValue(f.angle.degrees)
+
     def show_axis(self, session: ToolSession) -> None:
         """The axis list with the session's axis selected (after a click on an edge)."""
         was, self._loading = self._loading, True
         try:
             choices = session.pattern_axis_choices()
+            label = "Direction:" if self.kind == "linear_pattern" else "Axis:"
+            self.form.labelForField(self.cmb_axis).setText(label)
             self.cmb_axis.clear()
             for text, value in choices:
                 self.cmb_axis.addItem(text, value)
@@ -315,6 +333,8 @@ class ToolPanel(QWidget):
             out["reverse"] = self.chk_reverse.isChecked()
         if "count" in self._touched:
             out["count"] = self.spin_count.value()
+        if "angle" in self._touched:
+            out["angle"] = self.spin_angle.value()
         for key, spin in self.spins.items():
             if key in self._touched:
                 out[key] = Length.from_value(spin.value(), self._units.display_unit).mm
@@ -335,14 +355,14 @@ class ToolPanel(QWidget):
 
     def focus_value(self) -> None:
         """The tool's main number takes the focus, its text selected."""
-        spin = {"linear_pattern": self.spin_count}.get(self.kind)
+        spin = {"linear_pattern": self.spin_count, "circular_pattern": self.spin_count}.get(self.kind)
         if spin is not None:
             spin.setFocus(Qt.FocusReason.OtherFocusReason)
             spin.selectAll()
 
     def flush_edits(self) -> None:
         """Read text still being typed in the number fields (Enter = OK reads the typed value)."""
-        for spin in (self.spin_count, *self.spins.values()):
+        for spin in (self.spin_count, self.spin_angle, *self.spins.values()):
             spin.interpretText()
 
     @property

@@ -16,6 +16,7 @@ from cad_core.modeling.features import (
     BooleanFeature,
     BooleanOp,
     ChamferFeature,
+    CircularPatternFeature,
     EdgeSelector,
     ExtrudeExtent,
     ExtrudeFeature,
@@ -45,6 +46,7 @@ from cad_core.modeling.copy_ops import (
     CopyResult,
     ToolStep,
     axis_of,
+    circular_moves,
     copy_body,
     copy_steps,
     linear_moves,
@@ -84,6 +86,7 @@ _FEATURE_KINDS: dict[type, str] = {
     MeasureFeature: "measurement",
     MirrorFeature: "mirror",
     LinearPatternFeature: "linear pattern",
+    CircularPatternFeature: "circular pattern",
 }
 
 
@@ -440,6 +443,18 @@ class PartDocument:
                     active_body_name = feat.body_name
                     warning = copied.warning
                     msg = f"{feat.count} x {self._sources_text(feat.sources)}, {feat.spacing.mm:.3f} mm apart"
+
+                elif isinstance(feat, CircularPatternFeature):
+                    target = self._tool_body(feat, bodies)
+                    point, way = self._pattern_axis(feat, target, descriptors, round_ok=True)
+                    tool_axes[feat.id] = (point, way)
+                    copied = self._copy(
+                        feat, target, circular_moves(point, way, feat.angle.degrees, feat.count), steps
+                    )
+                    bodies[feat.body_name] = copied.shape
+                    active_body_name = feat.body_name
+                    warning = copied.warning
+                    msg = f"{feat.count} x {self._sources_text(feat.sources)} over {feat.angle.degrees:g} deg"
 
                 else:
                     raise TypeError(f"Unsupported feature type: {type(feat)}")

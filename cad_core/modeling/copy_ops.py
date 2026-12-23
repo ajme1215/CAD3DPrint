@@ -24,7 +24,7 @@ from OCP.TopAbs import TopAbs_SOLID
 from OCP.TopExp import TopExp_Explorer
 from OCP.TopoDS import TopoDS_Edge, TopoDS_Shape
 from OCP.TopTools import TopTools_ListOfShape
-from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
+from OCP.gp import gp_Ax1, gp_Ax2, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
 
 from cad_core.modeling.edge_refs import EdgeRef
 from cad_core.modeling.errors import FeatureError
@@ -75,10 +75,29 @@ def mirror_move(plane: SketchPlane) -> gp_Trsf:
     return trsf
 
 
-def linear_moves(direction: Vec3, spacing_mm: float, count: int) -> list[gp_Trsf]:
-    """Where the copies 2 .. ``count`` of a linear pattern go."""
+def _check_count(count: int) -> None:
     if not MIN_COPIES <= count <= MAX_COPIES:
         raise FeatureError(f"The number of copies must be {MIN_COPIES} to {MAX_COPIES} (the original counts as one)")
+
+
+def circular_moves(point: Vec3, direction: Vec3, angle_deg: float, count: int) -> list[gp_Trsf]:
+    """Where the copies 2 .. ``count`` of a circular pattern go: a full turn is divided evenly, a smaller angle is
+    from the first to the last."""
+    _check_count(count)
+    if not math.isfinite(angle_deg) or not 0.0 < angle_deg <= 360.0 + 1e-9:
+        raise FeatureError("The angle must be more than 0 and at most 360 degrees")
+    step = angle_deg / (count if angle_deg >= 360.0 - 1e-9 else count - 1)
+    out = []
+    for i in range(1, count):
+        trsf = gp_Trsf()
+        trsf.SetRotation(gp_Ax1(gp_Pnt(*point), gp_Dir(*direction)), math.radians(i * step))
+        out.append(trsf)
+    return out
+
+
+def linear_moves(direction: Vec3, spacing_mm: float, count: int) -> list[gp_Trsf]:
+    """Where the copies 2 .. ``count`` of a linear pattern go."""
+    _check_count(count)
     if not math.isfinite(spacing_mm) or spacing_mm <= 0.0:
         raise FeatureError("The spacing must be greater than zero")
     out = []

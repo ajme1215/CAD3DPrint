@@ -6,7 +6,7 @@ Each goal is on its own branch, built on the one before. Nothing is pushed and `
 |---|---|---|
 | 1. Merge of holes and edges | `holes-and-edges` | committed |
 | 2. Fix the 3 failing text-reading tests | `text-reading-fixes` | done, all tests pass |
-| 3. Stage 2 CAD tools | `cad-stage-2` | in progress: Measure, Mirror, Linear Pattern done |
+| 3. Stage 2 CAD tools | `cad-stage-2` | in progress: Measure, Mirror, Linear Pattern, Circular Pattern done |
 | 4. Small frame, leg and front view sketches | | not started |
 
 ## How to test
@@ -98,3 +98,18 @@ Click test:
    off the plate, tick "The other way".
 4. Double-click "[Pattern] Linear Pattern 1", change Count to 3, OK: the grid has 6 holes.
 5. Ctrl+Z: 8 holes again.
+
+### Circular Pattern
+Choices:
+- The axis is X, Y or Z through the origin, or an edge you click: a round edge gives the axis through its centre, a straight
+  edge is the axis itself.
+- 360 degrees spaces the copies evenly all round. A smaller angle goes from the first copy to the last.
+- A Through All cut is made longer for its copies, so that it still goes through when it is turned.
+
+Click test:
+1. Make a disc: sketch a circle of radius 20 at the origin on XY, Extrude 10 mm. Solid > Hole..., click the top face, click near
+   the rim, OK.
+2. Solid > Circular Pattern...: "Hole 1" is ticked and the axis is Z. Set Count 6, OK: six holes evenly round.
+3. Double-click "[Pattern] Circular Pattern 1", set Angle 90 and Count 3, OK: three holes within a quarter turn.
+4. Double-click it again and click the rim of the disc: the Axis list shows that edge. Cancel.
+5. Ctrl+Z: six holes again.
