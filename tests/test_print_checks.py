@@ -638,3 +638,12 @@ def test_the_checks_are_fast_on_a_big_mesh():
     too_big(mesh, LIMITS)
     thin_walls(mesh, LIMITS)
     assert time.perf_counter() - start < 3.0
+
+
+@pytest.mark.parametrize("dia", [0.3, 0.5, 0.7])
+def test_a_thin_round_pin_is_thin(dia):
+    """All its triangles are narrow, which is no reason to leave them out."""
+    pin = BRepAlgoAPI_Fuse(_solid(-5, -5, 0, 10, 10, 3), _rod(0, 0, 2, dia / 2, 12, (0, 0, 1))).Shape()
+    display, mesh = tessellate_shape(pin)
+    for found in (thin_walls(mesh, LIMITS), thin_walls(mesh, LIMITS, pin, display)):
+        assert [round(p.size_mm, 1) for p in found] == [dia]

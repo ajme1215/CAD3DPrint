@@ -11,10 +11,13 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import numpy as np
+from OCP.BRep import BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Surface
-from OCP.GeomAbs import GeomAbs_Cylinder
+from OCP.GeomAbs import GeomAbs_BSplineSurface, GeomAbs_Cylinder
+from OCP.ShapeAnalysis import ShapeAnalysis_Surface
 from OCP.TopAbs import TopAbs_REVERSED
 from OCP.TopoDS import TopoDS_Shape
+from OCP.gp import gp_Pnt, gp_Vec
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import ConvexHull, QhullError, cKDTree
@@ -35,8 +38,8 @@ ANGLE_SLACK_DEG = 1.0
 _LENGTH_SLACK_MM = 0.05
 _SAME_MM = 1e-3
 _FLAT_MM = 1e-5
-#: A triangle narrower than this is the rough edge of a round face in the mesh: which way it looks says nothing
-_SLIVER_MM = 0.05
+#: Where the mesh of a computed face (a thread) looks more than this another way than the face itself, it says nothing
+_ROUGH_DEG = 10.0
 _LEVEL = 0.1  # an edge that rises less than this share of its length starts in one layer
 _ON_PLATE_MM = 0.05
 _BED_SLACK_MM = 0.01
@@ -44,6 +47,7 @@ _BED_SLACK_MM = 0.01
 _WALL_ANGLE_DEG = 15.0
 _WALL_STEP_MM = 1.0  # distance of the points where the thickness is measured,
 _WALL_POINTS = 60_000  # and about how many at most: on a big part they lie farther apart
+_AIR_ROWS = 5
 _SAME_PLACE_STEPS = 5.0  # a narrow thin strip has few points
 _JUST_INSIDE_MM = 1e-3
 #: Round walls that go this far around are a hole; the end of a slot goes half around, a pocket corner a quarter
@@ -73,7 +77,7 @@ class Problem:
     part_mm: tuple[float, float, float] = (0.0, 0.0, 0.0)
     bed_mm: tuple[float, float, float] = (0.0, 0.0, 0.0)
     turn_deg: float = 0.0
-    count: int = 1  # how many such holes
+    count: int = 1  # how many such holes or places
     areas: np.ndarray = field(default_factory=lambda: np.zeros((0, 3, 3)))  # triangles to mark, mm
     points: np.ndarray = field(default_factory=lambda: np.zeros((0, 3)))  # dots to mark, mm
     lines: tuple[np.ndarray, ...] = ()  # to draw beside the part, (N, 3) each
@@ -101,6 +105,11 @@ def problem_text(problem: Problem, length: Callable[[float], str]) -> str:
         return f"A steep overhang sticks out {size} with nothing under it. {support}"
     if problem.kind == "ceiling":
         return f"A ceiling {size} wide between its walls has nothing under it. {support}"
+    if problem.kind == "air" and problem.count > 1:
+        return (
+            f"{problem.count} places start in the air, with nothing under them. The part may need supports, or lay it on another "
+            "side. A thread prints best standing up."
+        )
     if problem.kind == "air":
         return f"This place starts in the air, with nothing under it. {support}"
     if problem.kind == "thin":
@@ -346,7 +355,7 @@ def steep_overhangs(mesh: PrintMesh, limits: Limits) -> list[Problem]:
     edges = _edges(points, tris)
     air = _starts_in_the_air(points, tris, shape, edges, steep, on_plate)
     if not steep.any():
-        return air
+        return _in_one_row(air)
 
     a, b = edges.sides.T
     area_of = _joined(edges.sides[steep[a] & steep[b]], len(tris))
@@ -381,7 +390,15 @@ def steep_overhangs(mesh: PrintMesh, limits: Limits) -> list[Problem]:
         is_held[holding] = on_plate[holding]
         inner = np.vstack([spots[spot_area == area], points[corners]])[:, :2]
         found += _ledge_or_ceiling(ledge, max(bridge, 2.0 * float(near.query(inner)[0].max())), marks)
-    return found + air
+    return _in_one_row(found + air)
+
+
+def _in_one_row(found: list[Problem]) -> list[Problem]:
+    """Many places that start in the air (every turn of a thread that lies down) are one row."""
+    air = [p for p in found if p.kind == "air"]
+    if len(air) <= _AIR_ROWS:
+        return found
+    return [p for p in found if p.kind != "air"] + [Problem("air", count=len(air), areas=np.concatenate([p.areas for p in air]))]
 
 
 # ---- Thin walls ----------------------------------------------------------------------------------------
@@ -417,17 +434,44 @@ def _first_hits(mesh: PrintMesh, start: np.ndarray, end: np.ndarray) -> tuple[np
     return shares, hit
 
 
-def thin_walls(mesh: PrintMesh, limits: Limits) -> list[Problem]:
-    """Places with less material than ``limits.wall_mm`` between two sides, the thinnest first."""
+def _is_rough(triangles: np.ndarray, normals: np.ndarray, part: TopoDS_Shape, display: DisplayMesh) -> np.ndarray:
+    """Which triangles ((K, 3, 3) corners) look another way than the computed face they stand for: slivers at the end of a thread."""
+    faces = [BRepAdaptor_Surface(face, False) for face in get_indexed_faces(part)]
+    computed = {i: ShapeAnalysis_Surface(BRep_Tool.Surface_s(face)) for i, face in enumerate(get_indexed_faces(part))
+                if faces[i].GetType() == GeomAbs_BSplineSurface}
+    rough = np.zeros(len(triangles), dtype=bool)
+    if not computed or not len(triangles):
+        return rough
+    middles = triangles.mean(axis=1)
+    face_of = display.face_ids[cKDTree(display.vertices[display.triangles].mean(axis=1)).query(middles)[1]]
+    for k in np.nonzero(np.isin(face_of, list(computed)))[0]:
+        surface = computed[int(face_of[k])]
+        uv = surface.ValueOfUV(gp_Pnt(*middles[k].tolist()), _SAME_MM)
+        point, du, dv = gp_Pnt(), gp_Vec(), gp_Vec()
+        surface.Surface().D1(uv.X(), uv.Y(), point, du, dv)
+        n = du.Crossed(dv)
+        size = n.Magnitude()
+        if size > 1e-12:
+            along = abs(n.X() * normals[k, 0] + n.Y() * normals[k, 1] + n.Z() * normals[k, 2]) / size
+            rough[k] = along < math.cos(math.radians(_ROUGH_DEG))
+    return rough
+
+
+def thin_walls(mesh: PrintMesh, limits: Limits, part: TopoDS_Shape | None = None, display: DisplayMesh | None = None) -> list[Problem]:
+    """Places with less material than ``limits.wall_mm`` between two sides, the thinnest first. With ``part`` and its ``display``
+    mesh, places that are only in the mesh and not on the part are left out."""
     shape = _triangles(mesh)
     points, of, step = _wall_points(shape)
     into = -shape.normals[of]
     share, hit = _first_hits(mesh, points + _JUST_INSIDE_MM * into, points + (_JUST_INSIDE_MM + limits.wall_mm) * into)
     thick = _JUST_INSIDE_MM + share * limits.wall_mm
     faces_it = np.einsum("ij,ij->i", into, shape.normals[hit]) >= math.cos(math.radians(_WALL_ANGLE_DEG))
-    sides = np.linalg.norm(shape.corners - np.roll(shape.corners, 1, axis=1), axis=2).max(axis=1)
-    wide = (2.0 * shape.areas >= _SLIVER_MM * sides)[of]
-    thin = (hit >= 0) & wide & faces_it & (thick < limits.wall_mm - _LENGTH_SLACK_MM)
+    thin = (hit >= 0) & faces_it & (thick < limits.wall_mm - _LENGTH_SLACK_MM)
+    if part is not None and display is not None:
+        for side in (of, hit):
+            found_thin = np.nonzero(thin)[0]
+            one, back = np.unique(side[found_thin], return_inverse=True)
+            thin[found_thin] = ~_is_rough(shape.corners[one], shape.normals[one], part, display)[back]
     if not thin.any():
         return []
     points, thick = points[thin], thick[thin]
@@ -522,5 +566,6 @@ def check_part(shape: TopoDS_Shape, display: DisplayMesh, mesh: PrintMesh, limit
     if not report.is_print_ready:
         raise CannotCheck(f"The part could not be checked, and it cannot be exported either: {'; '.join(report.issues)}.")
     return [
-        *too_big(mesh, limits), *steep_overhangs(mesh, limits), *thin_walls(mesh, limits), *small_holes(shape, display, limits),
+        *too_big(mesh, limits), *steep_overhangs(mesh, limits), *thin_walls(mesh, limits, shape, display),
+        *small_holes(shape, display, limits),
     ]
