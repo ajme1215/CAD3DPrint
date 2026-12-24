@@ -29,8 +29,9 @@ state, the code map, known issues and the roadmap.
    print([(d.kind, d.raw_text, d.provenance) for v in b.views for d in v.dimensions])
    PY
    ```
-4. **Current state (2026-12-23): start here.** The newest branch is **`bracket-to-stl`**, checked out in `.claude/worktrees/overnight`. It contains
-   all the branches below and is on GitHub as a backup, up to the plan for solid parts. It is **not merged into `main`**; merging needs the owner's OK. The main project folder
+4. **Current state (2026-12-24): start here.** The newest branch is **`named-sizes`**, checked out in `.claude/worktrees/overnight`. It sits on
+   `bracket-to-stl` and contains all the branches below. Both are on GitHub as a backup. Nothing is half done: **next is what the owner reports from
+   `docs/CLICK_TESTS.md`**, fixed before anything new. It is **not merged into `main`**; merging needs the owner's OK. The main project folder
    is still on the older `holes-and-edges`. The worktree has no venv of its own: run `../../../.venv/bin/python` from there.
    - **Test copy:** the owner runs the app only from `.claude/worktrees/test` (detached; start:
      `cd ~/Projects/CAD3DPrint/.claude/worktrees/test && ../../../.venv/bin/python -m ui_desktop.app`). Move it to a new commit
@@ -44,10 +45,11 @@ state, the code map, known issues and the roadmap.
      - **3: done** (whole page for the naming question, better question, sizes that cannot fit are marked; numbers in `docs/SOLIDS_PLAN.md`).
      - **4: done** (rim, round and hex head, `8b0ba99`; review fixes `af4b936`). Left as it is: a fillet on the bottom edge of a blind hole is lost, with a
        message, when the hole changes; a hexagon head must be wider between its flat sides than the round part.
-     - **5: built and reviewed** on the branch `named-sizes`, not pushed (`docs/NAMED_SIZES_PLAN.md`). The click test is open;
+     - **5: built and reviewed** on the branch `named-sizes`, pushed as a backup (`docs/NAMED_SIZES_PLAN.md`). The click test is open;
        the state of each step is at the top of the plan.
-     - **The owner's first click test** is worked in (`c781a68`, §1). The test copy has it; the retest is open.
-   - **Waiting for the owner:** the hand test of the solid parts (§1), and the rest of the hand test in
+     - **The owner's first click test** is worked in (`c781a68`, §1). The retest is open.
+     - **Test copy:** at `aa8c2ef` (`named-sizes`), moved 2026-12-24.
+   - **Waiting for the owner:** the click tests in `docs/CLICK_TESTS.md` (bracket and rim, Sizes panel, names and formulas), and the rest of the hand test in
      `docs/OVERNIGHT.md` (parts A to E). Fix what is reported there first.
    - What the local model read on the owner's sketches is in `Sketch Pics/solid_reading_results.md` in the main project folder (git-ignored, text only).
      No real sizes go into the public repo.
@@ -139,7 +141,7 @@ state, the code map, known issues and the roadmap.
   board is a `mitered_board` profile: long edge, width, and a short edge that follows from them, also after an edit. The owner's sheet
   reads right live with 8B (8 s, one question), and in all 30 replayed picture sizes with 8B and with 4B. `tests/test_corner_reader.py` draws
   its own desk. Small frame, leg and front view: next point.
-- **Bracket sketch to STL** (branch `bracket-to-stl`, 2026-12-23, on top of `tools-hand-test-fixes`; not pushed, waiting for hand test D in
+- **Bracket sketch to STL** (branch `bracket-to-stl`, 2026-12-23, on top of `tools-hand-test-fixes`; waiting for hand test D in
   `docs/OVERNIGHT.md`): `sketch_reader.trace_steps` / `fit_steps` follow an L or stepped outline (turned upright, steps set to their written
   sizes) for both readers; a size that fits a step is not the thickness. The studio asks for a missing thickness (`send_to_3d`).
   Tests: `test_bracket_to_stl`. Known: the 3D part is built from one view only.
