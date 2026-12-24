@@ -15,7 +15,7 @@ def test_every_everyday_letter_has_the_area_the_kernel_reads_from_the_same_file(
     kernel = StdPrs_BRepFont()
     assert kernel.Init(NCollection_Utf8String(str(FONT_FILE)), 100.0, 0)
     plane, sizes = SketchPlane.XY(), {}
-    assert missing_characters(EVERYDAY) == ""
+    assert missing_characters(EVERYDAY) == []
     for char in EVERYDAY:
         (letter,) = text_letters(char, 10.0)
         mine = sum(_area(_face(shape, lambda p: plane.to_3d(*p))) for shape in letter.shapes)
@@ -36,10 +36,27 @@ def test_holes_stay_with_their_letter():
 
 def test_text_is_cleaned_and_unknown_characters_are_named():
     assert clean_text("  a\n b\tu\u0308 ") == "a b ü"
-    assert missing_characters("Box 漢字漢 1") == "漢字"
-    assert missing_characters("שלום") == "שלום"  # the font has them, but they would run the wrong way
+    assert missing_characters("Box 漢字漢 1") == ["漢", "字"]
+    assert missing_characters("שלום") == list("שלום")  # the font has them, but they would run the wrong way
     assert program_font().glyph(" ").contours == ()
 
 
 def test_the_licence_travels_with_the_font():
     assert "SIL OPEN FONT LICENSE" in (FONT_FILE.parent / "OFL.txt").read_text(encoding="utf-8")
+
+
+def test_invisible_characters_are_dropped_and_lone_accents_are_named():
+    assert clean_text("a\u200d\u202eb\u00ad\x07") == "ab"
+    assert missing_characters(clean_text("x\u0302y e\u0301")) == ["x\u0302"]
+
+
+def test_no_two_letters_touch():
+    from cad_core.modeling.text_ops import _MIN_GAP, _gap, _sides
+    letters = {c: _sides(c) for c in EVERYDAY}
+    cap = program_font().cap_height
+    for a, b in ((a, b) for a in letters for b in letters):
+        left, right = ([p[0] for s in letter.shapes for o in s for seg in o for p in seg] for letter in text_letters(a + b, cap))
+        # where the text puts them: their middle is moved, their distance is not
+        own_a, own_b = (min(p[0] for c in program_font().glyph(k).contours for seg in c for p in seg) for k in (a, b))
+        room = _gap(letters[a], min(left) - own_a, letters[b], min(right) - own_b)
+        assert room >= _MIN_GAP * cap - 1e-6, a + b

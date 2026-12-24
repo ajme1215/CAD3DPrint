@@ -6,14 +6,17 @@ add or take away, and a result that does not fit is refused.
 
 from __future__ import annotations
 
+import hashlib
 import math
-from dataclasses import dataclass
+from collections import OrderedDict
+from dataclasses import dataclass, replace
+from functools import lru_cache
 from typing import Sequence
 
 import numpy as np
 from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
 from OCP.BRepAlgoAPI import BRepAlgoAPI_Common, BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
-from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeVertex, BRepBuilderAPI_MakeWire
+from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy, BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeVertex, BRepBuilderAPI_MakeWire
 from OCP.BRepCheck import BRepCheck_Analyzer
 from OCP.BRepExtrema import BRepExtrema_DistShapeShape
 from OCP.BRepGProp import BRepGProp
@@ -22,15 +25,18 @@ from OCP.GProp import GProp_GProps
 from OCP.Geom import Geom_BezierCurve
 from OCP.GeomAbs import GeomAbs_Plane
 from OCP.TColgp import TColgp_Array1OfPnt
-from OCP.TopAbs import TopAbs_REVERSED
-from OCP.TopoDS import TopoDS, TopoDS_Face, TopoDS_Shape
+from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
+from OCP.TopExp import TopExp
+from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape
+from OCP.TopoDS import TopoDS_Face, TopoDS_Shape
 from OCP.gp import gp_Pnt, gp_Vec
 
+from cad_core.modeling import kernel_helper
 from cad_core.modeling.copy_ops import _pieces_warning, _shape_list
 from cad_core.modeling.errors import FeatureError
 from cad_core.modeling.font_outlines import Segment, clean_text, missing_characters, program_font
 from cad_core.modeling.operations import _compound, _run_boolean, _volume, boolean_common, get_indexed_edges, get_indexed_faces
-from cad_core.modeling.planes import SketchPlane
+from cad_core.modeling.planes import SketchPlane, outward_normal
 from cad_core.modeling.tool_features import TextFeature
 
 MIN_LETTER_MM = 1.0
@@ -38,6 +44,11 @@ MAX_LETTER_MM = 500.0
 MAX_CHARACTERS = 100
 #: A face belongs to the plane of the text when it is this close to it (mm)
 _ON_PLANE_MM = 1e-3
+#: The least room between two letters, as a share of the height of a capital letter
+_MIN_GAP = 0.03
+_STRIP = 20
+#: Texts remembered: every change of the part rebuilds all features, and a long text can take seconds
+REMEMBER = 16
 #: Volumes and areas are the same within this share
 _SAME = 1e-3
 
@@ -98,15 +109,45 @@ def _with_holes(outlines: Sequence[Outline]) -> list[list[Outline]]:
     return out
 
 
+@lru_cache(maxsize=512)
+def _sides(char: str) -> dict[int, tuple[float, float]]:
+    """How far a letter reaches to the left and right, in strips of ``_STRIP`` font units from the bottom up. Every strip
+    counts what is in the strips next to it too."""
+    strips: dict[int, tuple[float, float]] = {}
+    for contour in program_font().glyph(char).contours:
+        for seg in contour:
+            ends = np.asarray(seg)
+            t = np.linspace(0.0, 1.0, 2 + int(np.abs(np.diff(ends, axis=0)).sum() / (_STRIP / 4)))[:, None]
+            if len(seg) == 2:
+                points = ends[0] + t * (ends[1] - ends[0])
+            else:
+                points = (1 - t) ** 2 * ends[0] + 2 * t * (1 - t) * ends[1] + t * t * ends[2]
+            for x, y in points:
+                for strip in range(int(y // _STRIP) - 1, int(y // _STRIP) + 2):
+                    low, high = strips.get(strip, (x, x))
+                    strips[strip] = (min(low, x), max(high, x))
+    return strips
+
+
+def _gap(left: dict[int, tuple[float, float]], left_pen: float, right: dict[int, tuple[float, float]], pen: float) -> float:
+    """The room between two letters at the same height, in font units."""
+    shared = left.keys() & right.keys()
+    return min((right[s][0] + pen - left[s][1] - left_pen for s in shared), default=math.inf)
+
+
 def text_letters(text: str, height_mm: float) -> list[Letter]:
     """The letters of ``text`` in mm. The middle of the text (across: of what is drawn; up: of a capital letter) is at 0, 0."""
     font = program_font()
     scale = height_mm / font.cap_height
-    pen, placed = 0.0, []
+    pen, placed, before = 0.0, [], None
     for char in text:
         glyph = font.glyph(char)
         if glyph.contours:
+            sides = _sides(char)
+            if before is not None:  # some letters of this font touch their neighbour in one line ("AA"): no slicer takes that
+                pen += max(0.0, _MIN_GAP * font.cap_height - _gap(*before, sides, pen))
             placed.append((char, pen, glyph.contours))
+            before = (sides, pen)
         pen += glyph.advance
     if not placed:
         return []
@@ -160,9 +201,7 @@ def _faces_on(target: TopoDS_Shape, plane: SketchPlane) -> list[TopoDS_Face]:
         if surface.GetType() != GeomAbs_Plane:
             continue
         flat = surface.Plane()
-        n = flat.Axis().Direction()
-        sign = -1.0 if face.Orientation() == TopAbs_REVERSED else 1.0
-        if sign * sum(a * b for a, b in zip((n.X(), n.Y(), n.Z()), plane.normal)) < 1.0 - 1e-9:
+        if sum(a * b for a, b in zip(outward_normal(face), plane.normal)) < 1.0 - 1e-9:
             continue
         at = flat.Location()
         if abs(plane.signed_distance((at.X(), at.Y(), at.Z()))) <= _ON_PLANE_MM:
@@ -214,9 +253,27 @@ def check_text(feat: TextFeature) -> str:
     return text
 
 
+_remembered: OrderedDict[tuple, TextResult] = OrderedDict()
+
+
 def apply_text(target: TopoDS_Shape, feat: TextFeature, plane: SketchPlane) -> TextResult:
-    """``target`` with the letters of ``feat`` added on ``plane`` or cut into it."""
+    """``target`` with the letters of ``feat`` added on ``plane`` or cut into it; worked out once for the same part and text."""
     text = check_text(feat)
+    key = (
+        hashlib.sha256(kernel_helper.as_text(target)).hexdigest(), text, feat.cut, feat.height.mm, feat.depth.mm,
+        feat.x.mm, feat.y.mm, feat.angle.degrees, plane.origin_mm, plane.normal, plane.x_dir,
+    )
+    if key not in _remembered:
+        _remembered[key] = _apply_text(target, text, feat, plane)
+        if len(_remembered) > REMEMBER:
+            _remembered.popitem(last=False)
+    _remembered.move_to_end(key)
+    made = _remembered[key]
+    # a copy: whoever gets it may put a display mesh on it, which must not come back with the next one
+    return replace(made, shape=BRepBuilderAPI_Copy(made.shape, True, False).Shape())
+
+
+def _apply_text(target: TopoDS_Shape, text: str, feat: TextFeature, plane: SketchPlane) -> TextResult:
     turn = feat.angle.radians
     cos, sin = math.cos(turn), math.sin(turn)
 
@@ -231,10 +288,11 @@ def apply_text(target: TopoDS_Shape, feat: TextFeature, plane: SketchPlane) -> T
     faces = [[_face(shape, corner) for shape in letter.shapes] for letter in letters]
     if not all(BRepCheck_Analyzer(f).IsValid() for group in faces for f in group):
         raise FeatureError("The letters could not be drawn at this size")
-    over, off = [], []
+    over, off, on_face = [], [], 0.0
     for letter, group in zip(letters, faces):
         size = sum(_area(f) for f in group)
         held = sum(_area(_flat_common(f, ground)) for f in group)
+        on_face += held
         if held <= _SAME * size:
             off.append(letter.char)
         elif held < (1.0 - _SAME) * size:
@@ -248,12 +306,16 @@ def apply_text(target: TopoDS_Shape, feat: TextFeature, plane: SketchPlane) -> T
     ]
     tool = _compound(solids) if len(solids) > 1 else solids[0]
     result = _with_letters(target, solids, feat.cut)
+    if not get_indexed_faces(result):
+        raise FeatureError("The text cuts away the whole part - nothing would be left")
     _check_volume(target, result, solids, feat.cut)
     warnings = []
     if over or off:
         n = len(over) + len(off)
-        what = "letter hangs" if n == 1 else "letters hang"
-        warnings.append(f"{n} {what} over the edge of the face ({' '.join([*over, *off])})")
+        what = "letter does" if n == 1 else "letters do"
+        warnings.append(f"{n} {what} not lie fully on the face ({' '.join([*over, *off])})")
+    if feat.cut and _volume(target) - _volume(result) < 0.99 * on_face * feat.depth.mm:
+        warnings.append("the letters go all the way through, or into a hollow")
     warnings.extend(_pieces_warning(target, result))
     return TextResult(result, tool, "; ".join(warnings))
 
@@ -264,6 +326,13 @@ def _flat_common(a: TopoDS_Shape, b: TopoDS_Shape) -> TopoDS_Shape:
     if not algo.IsDone() or algo.Shape().IsNull():
         raise FeatureError("It could not be checked if the text fits on the face")
     return algo.Shape()
+
+
+def _touching_edges(shape: TopoDS_Shape) -> int:
+    """How many edges have more than two faces: there the part only touches itself, and no slicer takes it."""
+    faces = TopTools_IndexedDataMapOfShapeListOfShape()
+    TopExp.MapShapesAndAncestors_s(shape, TopAbs_EDGE, TopAbs_FACE, faces)
+    return sum(1 for i in range(1, faces.Extent() + 1) if faces.FindFromIndex(i).Extent() > 2)
 
 
 def _with_letters(body: TopoDS_Shape, letters: Sequence[TopoDS_Shape], cut: bool) -> TopoDS_Shape:
@@ -284,5 +353,9 @@ def _check_volume(before: TopoDS_Shape, after: TopoDS_Shape, letters: Sequence[T
         size = _volume(whole)
         shared = _volume(boolean_common(whole, before))
         right = abs(change - (shared if cut else size - shared)) <= _SAME * size
+    if change <= _SAME * size:
+        raise FeatureError("The text would change nothing here: the letters lie in the part, or in the air")
+    if _touching_edges(after) > _touching_edges(before):
+        raise FeatureError("A letter touches an edge in one line, which cannot be printed: move the text a little")
     if not right or not BRepCheck_Analyzer(after).IsValid():
         raise FeatureError("This text could not be made on this part: change its place, size or depth a little")

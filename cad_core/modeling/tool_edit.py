@@ -77,6 +77,12 @@ def can_be_copied(feat: Feature | None) -> bool:
     return kind_of(feat) in COPY_KINDS and bool(getattr(feat, "sources", None))
 
 
+def _same_plane(a: SketchPlane, b: SketchPlane) -> bool:
+    """The same place and side, whatever the planes are called (the number of a face changes with the part)."""
+    same_way = sum(p * q for p, q in zip(a.normal, b.normal)) > 1.0 - 1e-9
+    return same_way and abs(a.signed_distance(b.origin_mm)) < 1e-6
+
+
 def plane_outline(plane: SketchPlane, shape: Any) -> np.ndarray:
     """A closed rectangle on ``plane`` a bit larger than ``shape`` seen along its normal (40 mm square without a
     shape), to draw the plane in the view."""
@@ -249,7 +255,7 @@ class ToolSession(SolidFeatureSession):
     def _put_text(self, index: int, point: Any) -> None:
         """The first click on a face puts the text in its middle, the next ones on that face where they are."""
         ref, old = self._plane_from_face(index), self.feature.face
-        again = old is not None and (same_face(old, ref) if ref.is_linked else old == ref)
+        again = old is not None and (same_face(old, ref) if ref.is_linked else _same_plane(old.fallback_plane, ref.fallback_plane))
         self.feature.face = ref
         if again and point is not None:
             u, v = (round(float(c) / TEXT_STEP_MM) * TEXT_STEP_MM for c in ref.fallback_plane.to_local(point))
@@ -259,7 +265,8 @@ class ToolSession(SolidFeatureSession):
 
     def center_text(self) -> None:
         """Move the text to the middle of its face."""
-        plane = self.used_plane()
+        face = self.feature.face
+        plane = self.used_plane() or (face.fallback_plane if face is not None else None)
         index = face_under(self.pick_shape(), plane, self.feature.x.mm, self.feature.y.mm) if plane is not None else None
         if index is None:
             raise FeatureError("click the face for the text first")

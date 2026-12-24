@@ -178,12 +178,19 @@ def program_font() -> Font:
 
 
 def clean_text(text: str) -> str:
-    """The text as it is drawn: a letter and its separate accent become one character, any white space a plain space."""
-    return " ".join(unicodedata.normalize("NFC", text).split())
+    """The text as it is drawn: a letter and its separate accent become one character, any white space a plain space, and
+    characters nobody can see (pasted text can have them) are left out."""
+    words = " ".join(unicodedata.normalize("NFC", text).split())
+    return "".join(c for c in words if unicodedata.category(c) not in ("Cc", "Cf"))
 
 
-def missing_characters(text: str) -> str:
-    """The characters of ``text`` the font cannot write, each one once. Writing from right to left is not supported."""
-    font = program_font()
-    bad = (c for c in text if not font.has(c) or unicodedata.bidirectional(c) in ("R", "AL"))
-    return "".join(dict.fromkeys(bad))
+def missing_characters(text: str) -> list[str]:
+    """The characters of ``text`` the font cannot write, each one once. Writing from right to left is not supported, and
+    neither is an accent on a letter that has no ready-made form with it."""
+    font, bad = program_font(), []
+    for i, c in enumerate(text):
+        if unicodedata.category(c).startswith("M"):
+            bad.append(text[max(0, i - 1):i + 1])
+        elif not font.has(c) or unicodedata.bidirectional(c) in ("R", "AL"):
+            bad.append(c)
+    return list(dict.fromkeys(bad))

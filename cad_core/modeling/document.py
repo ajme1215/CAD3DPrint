@@ -492,6 +492,16 @@ class PartDocument:
                     if not feat.picks:
                         raise FeatureError("Click the face(s) to leave open")
                     face_refs = self._face_refs_on(target, descriptors, feat)
+                    texts = [
+                        f'"{f.name}"' for f in self.features[:idx]
+                        if isinstance(f, TextFeature) and f.id in built_ok and f.body_name == feat.body_name
+                    ]
+                    if texts:  # the kernel tries for half a minute and gives up
+                        them = "it" if len(texts) == 1 else "them"
+                        raise FeatureError(
+                            f"A part with text cannot be hollowed: Cancel, delete {', '.join(texts)} in Feature History, "
+                            f"add the Shell, then add {them} again"
+                        )
                     open_faces = [self._find_pick(p, target, face_refs, descriptors) for p in feat.picks]
                     rounded_by = [
                         f.name for f in self.features[:idx]

@@ -35,7 +35,7 @@ from OCP.GeomAbs import (
     GeomAbs_Torus,
 )
 from OCP.GProp import GProp_GProps
-from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_REVERSED
+from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
 from OCP.TopExp import TopExp, TopExp_Explorer
 from OCP.TopoDS import TopoDS, TopoDS_Compound, TopoDS_Edge, TopoDS_Face, TopoDS_Shape
 from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape, TopTools_IndexedMapOfShape
@@ -44,7 +44,7 @@ from OCP.gp import gp_Ax1, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
 from cad_core.modeling import kernel_helper
 from cad_core.modeling.errors import FeatureError
 from cad_core.modeling.features import EdgeSelector, ExtrudeDirection
-from cad_core.modeling.planes import SketchPlane
+from cad_core.modeling.planes import SketchPlane, outward_normal
 
 
 @dataclass(frozen=True, slots=True)
@@ -498,9 +498,7 @@ def inspect_face(shape: TopoDS_Shape, face_index: int) -> FaceInfo:
 
     if stype == GeomAbs_Plane:
         type_name = "Plane"
-        d = adaptor.Plane().Axis().Direction()
-        sign = -1.0 if face.Orientation() == TopAbs_REVERSED else 1.0
-        normal = (sign * d.X(), sign * d.Y(), sign * d.Z())
+        normal = outward_normal(face)
     elif stype == GeomAbs_Cylinder:
         type_name = "Cylinder"
         cyl = adaptor.Cylinder()

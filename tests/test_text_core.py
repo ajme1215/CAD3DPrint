@@ -1,13 +1,23 @@
 """Raised and cut text without the window. Expected volumes: the area of the letters times the depth."""
 
 import json
+import time
 
 import numpy as np
 import pytest
+from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+from OCP.TopAbs import TopAbs_OUT
+from OCP.gp import gp_Pnt
 
-from cad_core import Length, PartDocument, SketchPlane
-from cad_core.modeling.features import TextFeature
-from cad_core.modeling.references import FaceRef
+from cad_core import (
+    Length, PartDocument, Sketch, SketchFeature, SketchPlane, create_flanged_pulley_document, create_mounting_bracket_document,
+    inspect_face,
+)
+from cad_core.modeling import text_ops
+from cad_core.modeling.feature_edit import SolidFeatureSession
+from cad_core.modeling.features import ExtrudeFeature, TextFeature
+from cad_core.modeling.operations import get_indexed_faces
+from cad_core.modeling.references import FaceRef, _face_sample_points
 from cad_core.modeling.sizes import change_sizes, list_sizes, try_sizes
 from cad_core.modeling.size_links import SizeRef
 from cad_core.modeling.text_ops import _area, _face, text_letters
@@ -17,7 +27,7 @@ from cad_core.units import Angle
 from print_export.exporters import export_stl
 from print_export.print_checks import Limits, thin_walls
 from print_export.validator import validate_mesh
-from tests.test_tools_core import face_at, plate, reloaded
+from tests.test_tools_core import edge_at, face_at, plate, reloaded
 
 mm = Length.from_mm
 
@@ -94,7 +104,7 @@ def test_text_follows_its_face_and_stays_when_the_face_is_not_linked():
 def test_letters_over_the_edge_are_named_and_a_text_beside_the_face_is_refused():
     doc = plate(holes=())
     _, res = add_text(doc, "ABCD", fields={"x": 0.0, "y": 10.0})
-    assert res.warnings == ["2 letters hang over the edge of the face (A B); the part is 3 separate pieces now"]
+    assert res.warnings == ["2 letters do not lie fully on the face (A B); the part is 3 separate pieces now"]
     s = ToolSession(plate(holes=()), "text")
     s.click_face(face_at(s.pick_shape(), z=10))
     res = s.update(text="Hi", x=100.0)
@@ -105,13 +115,13 @@ def test_text_over_a_hole_says_so():
     s = ToolSession(plate(), "text")  # holes at 10, 10 and 30, 10
     s.click_face(face_at(s.pick_shape(), z=10))
     res = s.update(text="M", x=10.0, y=10.0, height=6.0)
-    assert res.ok and res.warnings == ["1 letter hangs over the edge of the face (M)"]
+    assert res.ok and res.warnings == ["1 letter does not lie fully on the face (M)"]
 
 
 def test_a_cut_through_the_part_warns_about_the_loose_middle_of_an_o():
     doc = plate(holes=())
     _, res = add_text(doc, "O", fields={"cut": True, "depth": 12.0, "height": 10.0})
-    assert res.ok and res.warnings == ["the part is 2 separate pieces now"]
+    assert res.ok and res.warnings == ["the letters go all the way through, or into a hollow; the part is 2 separate pieces now"]
 
 
 @pytest.mark.parametrize("fields, words", [
@@ -147,7 +157,6 @@ def test_missing_input_and_where_clicks_put_the_text():
 
 
 def _is_round(shape, i) -> bool:
-    from cad_core import inspect_face
     return inspect_face(shape, i).surface_type == "Cylinder"
 
 
@@ -184,3 +193,125 @@ def test_an_older_file_without_text_is_unchanged_and_the_feature_survives_json()
     assert TextFeature.from_dict(json.loads(json.dumps(f.to_dict()))) == f
     doc = plate()
     assert reloaded(doc).to_dict() == doc.to_dict()
+
+
+# ---- what the review found --------------------------------------------------------------------------------------------
+
+
+def _outward(shape) -> list[bool]:
+    """For every flat face: does its plane look away from the material?"""
+    out = []
+    for i, face in enumerate(get_indexed_faces(shape)):
+        if inspect_face(shape, i).surface_type != "Plane":
+            continue
+        plane = SketchPlane.from_shape_face(shape, i)
+        assert plane.normal == pytest.approx(inspect_face(shape, i).normal)
+        p = _face_sample_points(face)[0] + 1e-3 * np.asarray(plane.normal)
+        out.append(BRepClass3d_SolidClassifier(shape, gp_Pnt(*map(float, p)), 1e-7).State() == TopAbs_OUT)
+    return out
+
+
+def _chamfered() -> PartDocument:
+    doc = plate(holes=())
+    s = SolidFeatureSession(doc, "chamfer")
+    s.toggle_edge(edge_at(s.pick_shape(), 20, 0, 10))
+    assert s.update(distance=6.0).ok
+    s.commit(doc)
+    assert doc.rebuild().success
+    return doc
+
+
+def test_a_flat_face_always_looks_away_from_the_part():
+    mirrored = plate(holes=())
+    s = ToolSession(mirrored, "mirror")
+    s.click_face(face_at(s.pick_shape(), x=40))
+    s.commit(mirrored)
+    for doc in (_chamfered(), mirrored, create_flanged_pulley_document(), create_mounting_bracket_document()):
+        sides = _outward(doc.rebuild().shape)
+        assert sides and all(sides), doc.name
+
+
+@pytest.mark.parametrize("cut", [False, True], ids=["raised", "cut"])
+def test_text_on_a_chamfer_and_under_a_turned_part(cut):
+    want = 0.5 * letters_area("M3", 4.0)
+    chamfer = _chamfered()
+    index = next(i for i in range(9) if abs(inspect_face(chamfer.last_build.shape, i).normal[1] * inspect_face(chamfer.last_build.shape, i).normal[2]) > 0.1)
+    turned = create_flanged_pulley_document()
+    turned.rebuild()
+    for doc, face in ((chamfer, index), (turned, face_at(turned.last_build.shape, z=turned.last_build.metrics.bbox_min_mm[2]))):
+        before = volume(doc)
+        s = ToolSession(doc, "text")
+        s.click_face(face)
+        x = {} if doc is chamfer else {"x": 0.0, "y": 0.5 * (turned.last_build.metrics.bbox_max_mm[1]) + 3.0}
+        res = s.update(text="M3", height=4.0, depth=0.5, cut=cut, **x)
+        assert res.ok and not res.warnings, (res.message, res.warnings)
+        s.commit(doc)
+        assert doc.rebuild().success and volume(doc) - before == pytest.approx(-want if cut else want, rel=3e-3)
+
+
+@pytest.mark.parametrize("text", ["WAAXKVVY", "vyyvkARXWWÄA", "AVAWA__||"])
+def test_words_whose_letters_touch_in_the_font_can_be_exported(text, tmp_path):
+    doc = plate(holes=())
+    add_text(doc, text, fields={"height": 3.0})
+    export_stl(doc.last_build.shape, tmp_path / "part.stl")
+    assert validate_mesh(read_stl(tmp_path / "part.stl")).is_print_ready
+
+
+def test_a_letter_that_touches_the_edge_in_one_line_is_refused():
+    s = ToolSession(plate(holes=()), "text")
+    s.click_face(face_at(s.pick_shape(), z=10))
+    xs = [p[0] for letter in text_letters("O", 6.0) for shape in letter.shapes for o in shape for seg in o for p in seg]
+    res = s.update(text="O", height=6.0, cut=True, x=-min(xs))
+    assert not res.ok and "move the text a little" in res.message
+
+
+def test_a_text_that_removes_the_whole_part_or_changes_nothing_is_refused():
+    doc = PartDocument()
+    sk = Sketch(id="sk_1", name="Sketch 1")
+    sk.add_rectangle(0.0, 0.0, 2.0, 2.0)
+    doc.add_feature(SketchFeature("sk_1", "Sketch 1", SketchPlane.XY(), sk))
+    doc.add_feature(ExtrudeFeature("ext_1", "Extrude 1", "sk_1", mm(3.0)))
+    assert doc.rebuild().success
+    s = ToolSession(doc, "text")
+    s.click_face(face_at(s.pick_shape(), z=3))
+    res = s.update(text="I", height=20.0, depth=3.0, cut=True)
+    assert not res.ok and "nothing would be left" in res.message
+
+
+def test_shell_after_text_says_at_once_what_to_do():
+    doc = plate(holes=())
+    add_text(doc, "A")
+    s = ToolSession(doc, "shell")
+    s.click_face(face_at(s.pick_shape(), z=0))
+    start = time.perf_counter()
+    res = s.update(thickness=2.0)
+    assert not res.ok and 'delete "Text 1"' in res.message and time.perf_counter() - start < 3.0
+
+
+def test_the_same_text_is_worked_out_once():
+    doc = plate(holes=())
+    add_text(doc, "The quick brown fox", fields={"height": 2.0})
+    known = set(text_ops._remembered)
+    first = doc.last_build.shape
+    assert doc.rebuild().success and set(text_ops._remembered) == known
+    assert not doc.last_build.shape.IsSame(first)
+
+
+def test_middle_of_the_face_before_the_text_is_typed():
+    s = ToolSession(plate(holes=()), "text")
+    top = face_at(s.pick_shape(), z=10)
+    s.click_face(top)
+    s.click_face(top, (5.0, 5.0, 10.0))
+    s.center_text()
+    assert (s.feature.x.mm, s.feature.y.mm) == pytest.approx((20.0, 10.0))
+
+
+def test_a_click_moves_the_text_also_when_the_face_has_another_number_now():
+    s = ToolSession(plate(holes=()), "text")
+    top = face_at(s.pick_shape(), z=10)
+    s.click_face(top)
+    plane = s.feature.face.fallback_plane
+    s.feature.face = FaceRef.fixed(SketchPlane(plane.origin_mm, plane.normal, plane.x_dir, "Face 77"))
+    s.pick_face_refs = lambda: {}  # a face without a link to its feature
+    s.click_face(top, (5.0, 5.0, 10.0))
+    assert (s.feature.x.mm, s.feature.y.mm) == pytest.approx((5.0, 5.0))
