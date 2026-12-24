@@ -7,7 +7,7 @@ state, the code map, known issues and the roadmap.
 
 ## 0. Cold-start checklist
 1. Read `GEMINI.md` (hard rules) and this file.
-2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`8724 passed`** expected (~7.7k of them are the generated click matrix).
+2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`8877 passed`** expected (~7.7k of them are the generated click matrix).
    The generated sets (`test_sketch_click_matrix`, `test_sketch_random_actions`) carry the `slow` marker:
    `-m "not slow"` gives a quick check while iterating (814 tests, 7688 deselected), but the full `pytest -v` is what must pass before a commit.
    In one process the full run takes about 45 minutes, because every window a test leaves open slows the next ones. One process per
@@ -30,13 +30,16 @@ state, the code map, known issues and the roadmap.
    PY
    ```
 4. **Current state (2026-12-23): start here.** The newest branch is **`bracket-to-stl`**, checked out in `.claude/worktrees/overnight`. It contains
-   all the branches below and is pushed to GitHub as a backup. It is **not merged into `main`**; merging needs the owner's OK. The main project folder
+   all the branches below and is on GitHub as a backup, up to the plan for solid parts. It is **not merged into `main`**; merging needs the owner's OK. The main project folder
    is still on the older `holes-and-edges`. The worktree has no venv of its own: run `../../../.venv/bin/python` from there.
-   - **Done last:** no part is built from guessed sizes, and a sketch that is not understood is refused (`138bc96`, §1). The size box fix is
-     hand-tested and works.
-   - **Waiting for the owner:** the rest of the hand test in `docs/OVERNIGHT.md` (parts A to E). Fix what is reported there first.
-   - **Next task:** solid parts from sketches, **`docs/SOLIDS_PLAN.md`**. Nothing of it is built. Start when the owner says so, in the order of the
-     plan; rims and hex heads come last, after the other shapes work on the owner's real sketches.
+   - **Done last:** solid parts from sketches, steps 1 to 4 of `docs/SOLIDS_PLAN.md` (`85b05fd` to `e863961`, §1). **Not pushed yet**, and not
+     hand-tested. The newest pushed commit is `23a0eb1`.
+   - **Waiting for the owner:** the hand test of the solid parts (§1), and the rest of the hand test in `docs/OVERNIGHT.md` (parts A to E). Fix what is
+     reported there first.
+   - **Next task:** step 5 of `docs/SOLIDS_PLAN.md`, rims and hex heads. Start only when the owner says so, after the other shapes work on the
+     owner's real sketches.
+   - What the local model read on the owner's sketches is in `Sketch Pics/solid_reading_results.md` in the main project folder (git-ignored, text only).
+     No real sizes go into the public repo.
    - Do not ask the owner for more sample sketches. The desk sheets were only a reading test: build nothing more for them.
 5. **Older work (2026-12-22, night):** branches `text-reading-fixes`, `cad-stage-2` and `sketch-reading-frame-leg-front`, each on top of the one before, starting from
    `holes-and-edges`. Stage 2
@@ -123,6 +126,15 @@ state, the code map, known issues and the roadmap.
   height, thickness and hole sizes that nobody wrote have to be typed. Ask it of the source drawing, not of a version (versions round
   guesses). There is no 10 mm default thickness any more, in "Import Sketch (no AI)" neither. Hole positions and steps that are not written
   are still measured from the drawing, and the studio says so next to the send buttons. Tests: `test_no_guessed_parts`.
+- **Solid parts from sketches** (branch `bracket-to-stl`, 2026-12-23, waiting for the hand test): after the flat reading the local AI is asked what the
+  object is and which sizes are written (`solid_reader.py`). If it is not flat, or not understood as flat, the form "What Is This Part?" opens
+  (`ui_desktop/solid_form.py`); the button **Choose Shape...** in the studio opens it too, also without AI. Build stays off until every box is filled and
+  the sizes fit (`solid_parts.py`). `solid_builder.py` builds box, cylinder / bushing, bent bracket, cone and pyramid from sketches and features.
+  - Nothing has a default. Holes and the line a slanted size belongs to always start on "Choose..."; the AI's opinion is only a hint.
+  - New Extrude extent **To a Point** (circle or straight lines, tip over the middle). Its slanted faces cannot carry a linked sketch yet.
+  - Known: the 8B model takes a bushing with a rim for a bent bracket, and mixes up a corner edge and the middle of a face.
+  - To add a shape: `BUILDABLE_KINDS`, `_SIZES`, `_CHOICES` and `fit_problems` in `solid_parts.py`, a function in `solid_builder._BUILDERS`, a row in
+    `PARTS` of `test_solid_builder`.
 - **Size box in a sketch** (branch `bracket-to-stl`, 2026-12-23, hand-test bug): on a scaled desktop (1.45x) the box with W / H went off the
   view. The mouse and VTK use display pixels, Qt widgets use larger ones: place widgets over the 3D view only with
   `CadViewportWidget.widget_point`. `HudWidget` changes sides at the borders. Tests: `test_ui_size_box`.
@@ -134,7 +146,8 @@ state, the code map, known issues and the roadmap.
   when two looks of the model agree and they fit one drawing scale; everything else is flagged as not written. 3D drawings
   (`is_drawn_at_an_angle`) only get their sizes listed. Leg and front view read live with 8B; the small frame has no readable sizes.
   Details, limits and click test: `docs/OVERNIGHT.md`.
-- **Tests:** **`8724 passed`** on `bracket-to-stl`. **`8594 passed`** on `tools-hand-test-fixes` (`test_model_picking`). **`8572 passed`** on `sketch-reading-frame-leg-front` (`test_panel_reader`). **`8557 passed`** on `cad-stage-2` (2026-12-22, Linux; stage 2 tools: `test_tools_core`, `test_tools_ui`). **`8506 passed`** on `text-reading-fixes` (2026-12-22, Linux). **8502 tests** on `holes-and-edges`, the merge of run 2 with the drawing studio work (2026-12-22, Linux: 8499 passed, the 3 known OCR
+- **Tests:** **`8877 passed`** on `bracket-to-stl` (`test_solid_reading`, `test_solid_builder`, `test_ui_solid_form`, `test_extrude_to_point`; made-up
+  sheets in `tests/solid_sheets.py`). **`8594 passed`** on `tools-hand-test-fixes` (`test_model_picking`). **`8572 passed`** on `sketch-reading-frame-leg-front` (`test_panel_reader`). **`8557 passed`** on `cad-stage-2` (2026-12-22, Linux; stage 2 tools: `test_tools_core`, `test_tools_ui`). **`8506 passed`** on `text-reading-fixes` (2026-12-22, Linux). **8502 tests** on `holes-and-edges`, the merge of run 2 with the drawing studio work (2026-12-22, Linux: 8499 passed, the 3 known OCR
   photo tests failed as before; not run on Windows).
   **8356 tests** after the desk top reader, the Wayland start fix (`use_x11_for_the_3d_view` in `ui_desktop/app.py`: VTK needs X11
   windows) and the Feature History crash fix (2026-12-22, Linux: 8353 passed, 3 OCR photo tests failed as before; not run on Windows).
@@ -180,7 +193,7 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
   - `modeling/planes.py` — datum / face planes: `to_world` / `to_local`, `intersect_ray`, `camera_pose`,
     `from_planar_face`, `from_shape_face`.
   - **Solids (Phase 3B, GUI-free):**
-    - `modeling/solid_ops.py` — `extrude_profile` (extent Blind / Through All / Up to Face, direction Normal /
+    - `modeling/solid_ops.py` — `extrude_profile` (extent Blind / Through All / Up to Face / To a Point, direction Normal /
       Reverse / Symmetric as a span along the sketch normal, draft as ruled lofts between each loop and its in-plane
       offset; full circles are offset directly, never through `BRepOffsetAPI_MakeOffset`) and `revolve_profile`
       (Normal / Reverse / Symmetric, crossing-axis check).
@@ -251,7 +264,8 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
     non-AI fallback), `bar_reader.py` (long parts with notches: `find_bars`, `solve_chain`), `corner_reader.py` (desk tops with mitered boards:
     `find_corner_top`, `read_corner_top`), `sketch_reader.py` (the two questions per view and the checks against the ink: `find_outlines`,
     `find_loops`, `match_holes`, `parse_labels`, `choose_overall_size`), `blueprint.py` (`DrawingBlueprint`, view
-    reconciliation, geometry checks, `recheck_blueprint_after_edit`), `design_variants.py` (V1 to V4), `studio_render.py` (SVG).
+    reconciliation, geometry checks, `recheck_blueprint_after_edit`), `design_variants.py` (V1 to V4), `studio_render.py` (SVG),
+    `size_text.py` (typed and written sizes), `solid_parts.py`, `solid_reader.py`, `solid_builder.py` (parts that are not flat).
 - **`ui_desktop/`** — Qt 6 GUI:
   - `app.py` (entry point), `main_window.py` (`CadMainWindow`: menus / toolbars, sketch-mode state machine
     `idle` / `pick_face` / `editing`, document undo / redo), `viewport.py` (VTK viewport, picking, sketch input hooks,
@@ -270,7 +284,7 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
     arrow wiring; `viewport.py` the tinted preview and the draggable arrow. Run 2: the Hole and Fillet / Chamfer
     pages of the same panel; `viewport.py` edge picking / hover / picked-edge highlight on the session's pick model
     (`pick_entity`, `set_picked_edges`, `hover_edge_filter`).
-  - `drawing_studio_dialog.py` (Base Drawing Studio, `Ctrl+Shift+I`), `local_ai_settings_dialog.py` (AI toggle, warning,
+  - `drawing_studio_dialog.py` (Base Drawing Studio, `Ctrl+Shift+I`), `solid_form.py` (shape and sizes of a solid part), `local_ai_settings_dialog.py` (AI toggle, warning,
     downloads), `worker_utils.py` (closing a window without killing its running thread).
 - **`tests/`** — `test_units`, `test_sketch_solver`, `test_modeling`, `test_print_export`, `test_sketch_ingest`,
   `test_sketch_editing`, `test_ui_smoke`, `test_sketch_mode_core` (GUI-free 3A), `test_ui_sketch_mode` (offscreen 3A),
@@ -691,8 +705,8 @@ Start: `.\.venv\Scripts\python.exe -m ui_desktop.app`.
 - **Phase 3B run 2 — merged into `holes-and-edges`, awaiting the owner's hand test:** items 3 (**hole wizard**:
   simple / counterbore / countersink, M2–M8 clearance / tap / heat-set insert presets, click placement on a face) and
   4 (**fillet / chamfer on picked edges** with live preview and persistent edge references). See §4.
-- **NEXT — solid parts from sketches** (`docs/SOLIDS_PLAN.md`): the local AI names the object and the written sizes, the owner confirms and types
-  the missing ones, normal code builds an editable part. Order: form, box and cylinder, bent bracket, cone and pyramid, then rims and hex heads.
+- **Solid parts from sketches** (`docs/SOLIDS_PLAN.md`): form, box, cylinder, bent bracket, cone and pyramid are built, waiting for the hand test.
+  **NEXT, when the owner says so:** step 5, rims and hex heads.
 - **Phase 3B run 3** (Shell, Mirror, Linear / Circular pattern, Measure and Offset Plane are built on `cad-stage-2`, awaiting the hand test): items 5 (**Shell**, **Mirror / Linear /
   Circular pattern** of features) and 6 (**Measure** tool, **reference planes**: offset, through 3 points). Every
   feature: editable from the history tree, rebuilds downstream, a clear error, undo works. Also from 3A.5: **linked

@@ -1,6 +1,6 @@
 # Sketch to solid part: say what it is, confirm, then build
 
-**State (2026-12-23): being built, see "Progress" at the end.** What came before it is done (`138bc96`): the program no
+**State (2026-12-23): steps 1 to 4 are built, see "Progress" at the end. Step 5 is not started.** What came before it is done (`138bc96`): the program no
 longer builds a part from guessed sizes, and it refuses a sketch it does not understand.
 
 **Why:** the Drawing Studio can only build flat outlines. A bent bracket became a flat plate and a pyramid became a slab.
