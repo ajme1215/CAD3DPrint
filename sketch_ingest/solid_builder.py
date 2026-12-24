@@ -20,6 +20,7 @@ from cad_core.modeling.features import (
 )
 from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.references import FaceRef
+from cad_core.modeling.sizes import SizeRef, name_size, type_size
 from cad_core.sketch.constraints import (
     DiameterConstraint,
     EqualConstraint,
@@ -303,8 +304,13 @@ def _leg_holes(
     """The holes of a leg: one feature for those measured from the corner, one for those measured from the end of the
     leg. The sketch of the second has its origin on the end face, so its holes follow when the leg gets longer."""
     numbers = range(1, leg_hole_count(part, leg) + 1)
-    _some_leg_holes(doc, part, leg, [n for n in numbers if not hole_from_end(part, leg, n)], plane, line_id, None)
-    _some_leg_holes(doc, part, leg, [n for n in numbers if hole_from_end(part, leg, n)], plane, line_id, end_face)
+    from_corner = [n for n in numbers if not hole_from_end(part, leg, n)]
+    from_end = [n for n in numbers if hole_from_end(part, leg, n)]
+    _some_leg_holes(doc, part, leg, from_corner, plane, line_id, None)
+    _some_leg_holes(doc, part, leg, from_end, plane, line_id, end_face)
+    if from_corner and from_end:  # two features, but one size in the form: a name keeps them the same
+        name_size(doc, SizeRef(f"hole_{leg}", "diameter"), f"{leg}_hole")
+        type_size(doc, SizeRef(f"hole_{leg}_end", "diameter"), f"{leg}_hole", "mm")
 
 
 def _some_leg_holes(

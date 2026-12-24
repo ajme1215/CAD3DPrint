@@ -376,3 +376,15 @@ def test_a_wall_of_a_shell_follows_and_a_number_typed_in_its_panel_wins(win):
     assert win.commit_tool() == shell
     assert get_size(win.document, ref) == 3.0 and ref not in win.document.size_links.links
     assert "has a plain number now" in win.sizes_panel.lbl_message.text()
+
+
+def test_holes_of_one_leg_from_both_ends_keep_one_diameter():
+    part = bracket(0.0, [(20.0, 15.0), (40.0, 15.0)])
+    part.choices["lying_2_measured"] = FROM_END
+    part.sizes["lying_2_from_end"] = 50.0 - part.sizes.pop("lying_2_from_corner")
+    win = _window(build_solid_part(part))
+    assert list(win.document.size_links.names) == ["lying_hole"]
+    assert win.change_size("lying_hole", "7")
+    assert {win.document.get_feature(f).diameter.mm for f in ("hole_lying", "hole_lying_end")} == {7.0}
+    assert not build_solid_part(bracket(0.0, [(20.0, 15.0), (40.0, 15.0)])).size_links
+    win.close()
