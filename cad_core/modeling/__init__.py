@@ -23,6 +23,7 @@ from cad_core.modeling.features import (
     RevolveFeature,
     ShellFeature,
     SketchFeature,
+    TextFeature,
 )
 from cad_core.modeling.hole_ops import HoleBuild, build_hole, hole_centers
 from cad_core.modeling.operations import (
@@ -93,6 +94,7 @@ __all__ = [
     "ShellFeature",
     "SketchFeature",
     "SketchPlane",
+    "TextFeature",
     "analyze_shape",
     "apply_chamfer",
     "apply_fillet",

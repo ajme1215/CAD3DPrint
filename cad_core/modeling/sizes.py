@@ -30,6 +30,7 @@ from cad_core.modeling.features import (
     PlaneFeature,
     ShellFeature,
     SketchFeature,
+    TextFeature,
 )
 from cad_core.modeling.formulas import Formula, FormulaError, check_name, parse_formula, work_out, work_out_each
 from cad_core.modeling.size_links import SAME_MM, SizeLink, SizeLinks, SizeRef
@@ -39,6 +40,7 @@ from cad_core.units import Length
 DIM = "dim:"
 _FIELDS = (
     "distance", "radius", "z_plane", "diameter", "depth", "cbore_diameter", "cbore_depth", "csk_diameter", "spacing", "thickness", "offset",
+    "height", "x", "y",
 )
 #: What a length is called while its feature does not use it
 _LABELS = {
@@ -51,7 +53,7 @@ MAX_MM = 10_000.0
 
 @dataclass(frozen=True, slots=True)
 class SizeRow:
-    """One length of the part. ``mm`` is what the owner sees: always positive, but for the offset of a plane."""
+    """One length of the part. ``mm`` is what the owner sees: always positive, but for the offset of a plane and the place of a text."""
 
     ref: SizeRef
     where: str
@@ -94,6 +96,8 @@ def _keys(feature: Feature) -> list[tuple[str, str]]:
         return [("thickness", "Wall thickness")]
     if isinstance(feature, PlaneFeature):
         return [("offset", "Offset")]
+    if isinstance(feature, TextFeature):
+        return [("height", "Letter height"), ("depth", "Depth" if feature.cut else "Stands out"), ("x", "Position X"), ("y", "Position Y")]
     return []
 
 
@@ -120,8 +124,8 @@ def _by_height(feature: FilletFeature | ChamferFeature) -> bool:
 
 
 def _any_sign(key: str) -> bool:
-    """A plane may lie on either side of its base, and edges may be at any height."""
-    return key in ("offset", "z_plane")
+    """A plane may lie on either side of its base, edges may be at any height, and a text on either side of the origin."""
+    return key in ("offset", "z_plane", "x", "y")
 
 
 def get_size(doc: PartDocument, ref: SizeRef) -> float | None:

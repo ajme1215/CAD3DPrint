@@ -254,3 +254,58 @@ class PlaneFeature:
             offset=Length.from_dict(data["offset"]),
             suppressed=bool(data.get("suppressed", False)),
         )
+
+
+@dataclass(slots=True)
+class TextFeature:
+    """Letters on a flat ``face``, standing ``depth`` out of it or, with ``cut``, going that deep into it. ``height``: of a
+    capital letter. ``x`` / ``y``: the middle of the text on the plane of the face, like a point of a sketch on that face;
+    ``angle`` turns the text about it, against the clock. ``face`` is None until a face is clicked."""
+
+    id: str
+    name: str
+    text: str
+    height: Length
+    depth: Length
+    cut: bool = False
+    x: Length = field(default_factory=lambda: Length.from_mm(0.0))
+    y: Length = field(default_factory=lambda: Length.from_mm(0.0))
+    angle: Angle = field(default_factory=lambda: Angle.from_degrees(0.0))
+    face: FaceRef | None = None
+    body_name: str = "Main"
+    suppressed: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "type": "text",
+            "id": self.id,
+            "name": self.name,
+            "text": self.text,
+            "height": self.height.to_dict(),
+            "depth": self.depth.to_dict(),
+            "cut": self.cut,
+            "x": self.x.to_dict(),
+            "y": self.y.to_dict(),
+            "angle": self.angle.to_dict(),
+            "face": self.face.to_dict() if self.face is not None else None,
+            "body_name": self.body_name,
+            "suppressed": self.suppressed,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> TextFeature:
+        face = data.get("face")
+        return cls(
+            id=data["id"],
+            name=data["name"],
+            text=str(data["text"]),
+            height=Length.from_dict(data["height"]),
+            depth=Length.from_dict(data["depth"]),
+            cut=bool(data.get("cut", False)),
+            x=Length.from_dict(data["x"]),
+            y=Length.from_dict(data["y"]),
+            angle=Angle.from_dict(data["angle"]),
+            face=FaceRef.from_dict(face) if face else None,
+            body_name=data.get("body_name", "Main"),
+            suppressed=bool(data.get("suppressed", False)),
+        )

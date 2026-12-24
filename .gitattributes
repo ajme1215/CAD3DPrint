@@ -5,6 +5,7 @@
 *.md text eol=lf
 
 # Binary assets: never convert
+*.ttf binary
 *.jpg binary
 *.jpeg binary
 *.png binary

@@ -16,6 +16,7 @@ from cad_core.modeling.tool_features import (
     MirrorFeature,
     PlaneFeature,
     ShellFeature,
+    TextFeature,
 )
 from cad_core.sketch.solver import Sketch
 from cad_core.units import Angle, Length
@@ -440,6 +441,7 @@ Feature = (
     | CircularPatternFeature
     | ShellFeature
     | PlaneFeature
+    | TextFeature
 )
 
 
@@ -471,4 +473,6 @@ def feature_from_dict(data: dict[str, Any]) -> Feature:
         return ShellFeature.from_dict(data)
     if ftype == "plane":
         return PlaneFeature.from_dict(data)
+    if ftype == "text":
+        return TextFeature.from_dict(data)
     raise ValueError(f"Unknown feature type: {ftype!r}")

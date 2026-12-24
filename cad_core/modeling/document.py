@@ -33,6 +33,7 @@ from cad_core.modeling.features import (
     RevolveFeature,
     ShellFeature,
     SketchFeature,
+    TextFeature,
     feature_from_dict,
 )
 from cad_core.modeling.operations import (
@@ -77,6 +78,7 @@ from cad_core.modeling.references import (
 from cad_core.modeling.shell_ops import apply_shell
 from cad_core.modeling.size_links import SizeLinks
 from cad_core.modeling.solid_ops import extrude_profile, revolve_profile
+from cad_core.modeling.text_ops import apply_text
 from cad_core.sketch.entities import SketchLine
 from cad_core.sketch.wire_builder import sketch_to_faces
 from cad_core.units import Angle, DocumentUnits, Length
@@ -100,6 +102,7 @@ _FEATURE_KINDS: dict[type, str] = {
     CircularPatternFeature: "circular pattern",
     ShellFeature: "shell",
     PlaneFeature: "plane",
+    TextFeature: "text",
 }
 
 
@@ -153,7 +156,7 @@ class BuildResult:
     face_matchers: dict[str, list[FaceMatcher]] = field(default_factory=dict, repr=False, compare=False)
     # Stage 2: measure feature id -> its result (only the ones that could be measured)
     measurements: dict[str, Measurement] = field(default_factory=dict, repr=False, compare=False)
-    # Stage 2: feature id -> the plane it uses (mirror) or makes (offset plane)
+    # Stage 2: feature id -> the plane it uses (mirror, text) or makes (offset plane)
     tool_planes: dict[str, SketchPlane] = field(default_factory=dict, repr=False, compare=False)
     # Stage 2: pattern id -> (point, unit direction) of its axis
     tool_axes: dict[str, tuple[Any, Any]] = field(default_factory=dict, repr=False, compare=False)
@@ -509,6 +512,22 @@ class PartDocument:
                     tool_planes[feat.id] = base.offset(feat.offset, name=feat.name)
                     descriptors[feat.id] = [plane_matcher(feat.id, tool_planes[feat.id])]
                     msg = f"Plane {feat.offset.mm:.3f} mm from its base"
+
+                elif isinstance(feat, TextFeature):
+                    target = self._tool_body(feat, bodies)
+                    if feat.face is None:
+                        raise FeatureError("Click the flat face for the text")
+                    plane, warning = self._follow_face_ref(
+                        feat.face, idx, index_of, built_ok, descriptors, feat.face.fallback_plane,
+                        "the place it was picked at",
+                    )
+                    tool_planes[feat.id] = plane
+                    lettered = apply_text(target, feat, plane)
+                    bodies[feat.body_name] = lettered.shape
+                    active_body_name = feat.body_name
+                    steps[feat.id] = [ToolStep(feat.cut, lettered.tool)]
+                    warning = "; ".join(w for w in (warning, lettered.warning) if w)
+                    msg = f"Text {feat.depth.mm:.3f} mm {'deep' if feat.cut else 'high'}, letters {feat.height.mm:.3f} mm"
 
                 else:
                     raise TypeError(f"Unsupported feature type: {type(feat)}")

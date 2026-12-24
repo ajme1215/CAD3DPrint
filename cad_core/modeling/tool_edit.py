@@ -34,14 +34,17 @@ from cad_core.modeling.features import (
     PlaneFeature,
     RevolveFeature,
     ShellFeature,
+    TextFeature,
 )
+from cad_core.modeling.font_outlines import clean_text
 from cad_core.modeling.measure import Measurement
 from cad_core.modeling.operations import analyze_shape
 from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.references import FaceRef
+from cad_core.modeling.text_ops import face_middle, face_under
 from cad_core.units import Angle, Length
 
-TOOL_KINDS = ("measure", "mirror", "linear_pattern", "circular_pattern", "shell", "plane")
+TOOL_KINDS = ("measure", "mirror", "linear_pattern", "circular_pattern", "shell", "plane", "text")
 #: Tools that copy features or the whole body
 COPY_KINDS = ("mirror", "linear_pattern", "circular_pattern")
 #: Tools that run along / about an axis
@@ -49,6 +52,10 @@ AXIS_KINDS = ("linear_pattern", "circular_pattern")
 DEFAULT_SPACING_MM = 10.0
 DEFAULT_WALL_MM = 2.0
 DEFAULT_PLANE_OFFSET_MM = 10.0
+DEFAULT_LETTER_MM = 8.0
+DEFAULT_TEXT_DEPTH_MM = 0.8
+#: A click for the place of a text is rounded to this (mm)
+TEXT_STEP_MM = 0.1
 #: Tools that start from a plane -> the field that names it
 PLANE_FIELDS = {"mirror": "plane", "plane": "base"}
 #: The origin planes offered by the tools that need a plane
@@ -58,12 +65,14 @@ ORIGIN_PLANES = (("XY plane", SketchPlane.XY()), ("XZ plane", SketchPlane.XZ()),
 MSG_TOOL_INPUT = {
     "measure": "Click an edge or a face to measure it; click a second one for the distance between them",
     "shell": "Click the face(s) to leave open, for example the top",
+    "text": "Click the flat face for the text",
 }
+MSG_TYPE_TEXT = "Type the text"
 
 
 def can_be_copied(feat: Feature | None) -> bool:
     """Mirrors and patterns can repeat this feature: it adds / cuts a shape of its own."""
-    if isinstance(feat, (ExtrudeFeature, RevolveFeature, HoleFeature)):
+    if isinstance(feat, (ExtrudeFeature, RevolveFeature, HoleFeature, TextFeature)):
         return True
     return kind_of(feat) in COPY_KINDS and bool(getattr(feat, "sources", None))
 
@@ -154,6 +163,10 @@ class ToolSession(SolidFeatureSession):
             return ShellFeature(fid, name, Length.from_mm(DEFAULT_WALL_MM))
         if self.kind == "plane":
             return PlaneFeature(fid, name, FaceRef.fixed(SketchPlane.XY()), Length.from_mm(DEFAULT_PLANE_OFFSET_MM))
+        if self.kind == "text":
+            return TextFeature(
+                fid, name, "", Length.from_mm(DEFAULT_LETTER_MM), Length.from_mm(DEFAULT_TEXT_DEPTH_MM)
+            )
         return MeasureFeature(fid, name)
 
     # -- what the panel shows ---------------------------------------------------------------------------------------
@@ -168,6 +181,8 @@ class ToolSession(SolidFeatureSession):
         return self.kind not in ("measure", "plane")
 
     def missing_input(self) -> str:
+        if self.kind == "text" and self.feature.face is not None:
+            return "" if clean_text(self.feature.text) else MSG_TYPE_TEXT
         return MSG_TOOL_INPUT[self.kind] if self.kind in MSG_TOOL_INPUT and not self._picks() else ""
 
     def measurement(self) -> Measurement | None:
@@ -225,9 +240,31 @@ class ToolSession(SolidFeatureSession):
         return FaceRef.fixed(plane) if ref is None else FaceRef(ref.feature_id, ref.role, plane, ref.entity_id)
 
     def used_plane(self) -> SketchPlane | None:
-        """The plane the last ``update`` used (mirror) or made (offset plane)."""
+        """The plane the last ``update`` used (mirror, text) or made (offset plane)."""
         res = self.last_preview
         return res.build.tool_planes.get(self.feature.id) if res is not None and res.build is not None else None
+
+    # -- the place of a text ------------------------------------------------------------------------------------------
+
+    def _put_text(self, index: int, point: Any) -> None:
+        """The first click on a face puts the text in its middle, the next ones on that face where they are."""
+        ref, old = self._plane_from_face(index), self.feature.face
+        again = old is not None and (same_face(old, ref) if ref.is_linked else old == ref)
+        self.feature.face = ref
+        if again and point is not None:
+            u, v = (round(float(c) / TEXT_STEP_MM) * TEXT_STEP_MM for c in ref.fallback_plane.to_local(point))
+        else:
+            u, v = face_middle(self.pick_shape(), index, ref.fallback_plane)
+        self.set_fields(x=u, y=v)
+
+    def center_text(self) -> None:
+        """Move the text to the middle of its face."""
+        plane = self.used_plane()
+        index = face_under(self.pick_shape(), plane, self.feature.x.mm, self.feature.y.mm) if plane is not None else None
+        if index is None:
+            raise FeatureError("click the face for the text first")
+        u, v = face_middle(self.pick_shape(), index, plane)
+        self.set_fields(x=u, y=v)
 
     # -- the axis of a pattern ------------------------------------------------------------------------------------
 
@@ -293,8 +330,11 @@ class ToolSession(SolidFeatureSession):
             raise FeatureError("click a face, not an edge")
         return self._toggle_pick("edge", index, ref, limit=2)
 
-    def click_face(self, index: int) -> bool:
-        """A click on face ``index`` of the pick model (see ``click_edge``)."""
+    def click_face(self, index: int, point: Any = None) -> bool:
+        """A click on face ``index`` of the pick model (see ``click_edge``), at ``point`` (world mm) when known."""
+        if self.kind == "text":
+            self._put_text(index, point)
+            return True
         if self.kind in PLANE_FIELDS:
             setattr(self.feature, PLANE_FIELDS[self.kind], self._plane_from_face(index))
             return True
@@ -332,12 +372,14 @@ class ToolSession(SolidFeatureSession):
 
     # -- fields -----------------------------------------------------------------------------------------------------
 
-    _MM_FIELDS = ("spacing", "thickness", "offset")
-    _FIELDS = ("name", "suppressed", "sources", "plane", "base", "axis", "reverse", "count", "angle", *_MM_FIELDS)
+    _MM_FIELDS = ("spacing", "thickness", "offset", "height", "depth", "x", "y")
+    _FIELDS = (
+        "name", "suppressed", "sources", "plane", "base", "axis", "reverse", "count", "angle", "text", "cut", *_MM_FIELDS
+    )
 
     def set_fields(self, **fields: Any) -> None:
         """Change fields without rebuilding: ``sources`` (feature ids), ``plane`` / ``base`` (FaceRef), ``axis``, ``reverse``,
-        ``count``, ``angle`` (degrees) and lengths in mm (a value equal to the stored one up to round-off is the stored one)."""
+        ``count``, ``angle`` (degrees), ``text``, ``cut`` and lengths in mm (a value equal to the stored one up to round-off is the stored one)."""
         for key, value in fields.items():
             if key not in self._FIELDS or not hasattr(self.feature, key):
                 raise AttributeError(f"{type(self.feature).__name__} has no editable field {key!r}")
