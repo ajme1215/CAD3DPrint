@@ -12,7 +12,7 @@ vtkmodules.qt.PyQtImpl = "PySide6"
 
 import vtkmodules.vtkInteractionStyle  # noqa: F401,E402
 import vtkmodules.vtkRenderingOpenGL2  # noqa: F401,E402
-from PySide6.QtCore import QEvent, QTimer, Signal  # noqa: E402
+from PySide6.QtCore import QEvent, QPoint, QTimer, Signal  # noqa: E402
 from PySide6.QtWidgets import QVBoxLayout, QWidget  # noqa: E402
 from vtkmodules.qt.QVTKRenderWindowInteractor import QVTKRenderWindowInteractor  # noqa: E402
 from vtkmodules.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray  # noqa: E402
@@ -643,6 +643,14 @@ class CadViewportWidget(QWidget):
             return w, h
         ratio = self._pixel_ratio()
         return max(1, int(round(self.vtk_widget.width() * ratio))), max(1, int(round(self.vtk_widget.height() * ratio)))
+
+    def widget_point(self, x: float, y: float) -> QPoint:
+        """Widget pixel (origin top-left) of display pixel ``x, y``, for placing Qt widgets over the 3D view.
+
+        On a scaled desktop (e.g. 1.45x) a widget pixel is larger than a display pixel."""
+        w, h = self.display_size()
+        across, down = self.vtk_widget.width() / w, self.vtk_widget.height() / h
+        return QPoint(int(round(x * across)), int(round(self.vtk_widget.height() - 1 - y * down)))
 
     def camera_state(self) -> CameraState:
         """Snapshot of the active VTK camera for GUI-free ray picking (``cad_core.sketch.picking``)."""

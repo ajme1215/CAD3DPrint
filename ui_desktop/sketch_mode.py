@@ -21,7 +21,7 @@ import math
 
 import numpy as np
 import vtkmodules.vtkRenderingFreeType  # noqa: F401  (text rendering for dimension labels)
-from PySide6.QtCore import QPoint, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, Qt, Signal
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -539,10 +539,18 @@ class HudWidget(QFrame):
     """Floating box near the cursor with the active draw step's fields (e.g. ``L 25`` / ``A 30``).
 
     Typed (locked) values are bright, live measurements dim; the active field is outlined. It never takes
-    focus or mouse input -- the main window forwards key presses to ``SketchToolState.hud_*``."""
+    focus or mouse input -- the main window forwards key presses to ``SketchToolState.hud_*``.
+
+    The whole box stays inside the parent and off the point it belongs to: below and to the right of it, or on the
+    other side where there is no room."""
+
+    GAP = 18  # pixels between the point and the box: clear of the mouse arrow
+    MARGIN = 4  # pixels to the border of the parent
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
+        self._point = QPoint()
+        parent.installEventFilter(self)  # a smaller window must not cut the box off
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setStyleSheet(
@@ -583,14 +591,30 @@ class HudWidget(QFrame):
         self.texts = view.texts
         self.labels = view.labels
         self.adjustSize()
-        parent = self.parentWidget()
-        x, y = pos.x() + 18, pos.y() + 18
-        if parent is not None:
-            x = min(x, max(0, parent.width() - self.width() - 4))
-            y = min(y, max(0, parent.height() - self.height() - 4))
-        self.move(x, y)
+        self._point = pos
+        self._place()
         self.show()
         self.raise_()
+
+    def _place(self) -> None:
+        parent = self.parentWidget()
+        self.move(
+            self._beside(self._point.x(), self.width(), parent.width()),
+            self._beside(self._point.y(), self.height(), parent.height()),
+        )
+
+    def _beside(self, at: int, size: int, room: int) -> int:
+        """Where the box starts along one axis: after the point, else before it, else as far as the border allows."""
+        last = room - size - self.MARGIN
+        for start in (at + self.GAP, at - self.GAP - size):
+            if self.MARGIN <= start <= last:
+                return start
+        return max(self.MARGIN, min(at + self.GAP, last))
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.Resize and self.isVisible():
+            self._place()
+        return super().eventFilter(watched, event)
 
 
 class InlineValueEditor(QLineEdit):

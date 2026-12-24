@@ -7,7 +7,7 @@ state, the code map, known issues and the roadmap.
 
 ## 0. Cold-start checklist
 1. Read `GEMINI.md` (hard rules) and this file.
-2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`8615 passed`** expected (~7.7k of them are the generated click matrix).
+2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`8681 passed`** expected (~7.7k of them are the generated click matrix).
    The generated sets (`test_sketch_click_matrix`, `test_sketch_random_actions`) carry the `slow` marker:
    `-m "not slow"` gives a quick check while iterating (814 tests, 7688 deselected), but the full `pytest -v` is what must pass before a commit.
    All pass on Linux with Tesseract 5.5.6 since the number of a label is read apart from its unit (branch `text-reading-fixes`,
@@ -91,6 +91,9 @@ state, the code map, known issues and the roadmap.
   `docs/OVERNIGHT.md`): `sketch_reader.trace_steps` / `fit_steps` follow an L or stepped outline (turned upright, steps set to their written
   sizes) for both readers; a size that fits a step is not the thickness. The studio asks for a missing thickness (`send_to_3d`).
   Tests: `test_bracket_to_stl`. Known: the 3D part is built from one view only.
+- **Size box in a sketch** (branch `bracket-to-stl`, 2026-12-23, hand-test bug): on a scaled desktop (1.45x) the box with W / H went off the
+  view. The mouse and VTK use display pixels, Qt widgets use larger ones: place widgets over the 3D view only with
+  `CadViewportWidget.widget_point`. `HudWidget` changes sides at the borders. Tests: `test_ui_size_box`.
 - **Picking and Shell** (branch `tools-hand-test-fixes`, 2026-12-23, on top of `sketch-reading-frame-leg-front`; not pushed, waiting for the
   hand test at the top of `docs/OVERNIGHT.md`): `cad_core/sketch/model_picking.py` picks the edge nearest to the pointer that can be seen, else
   the face under it (replaces `vtkCellPicker`). `cad_core/modeling/shell_ops.py` has a second way for open faces next to rounded edges,
@@ -99,7 +102,7 @@ state, the code map, known issues and the roadmap.
   when two looks of the model agree and they fit one drawing scale; everything else is flagged as not written. 3D drawings
   (`is_drawn_at_an_angle`) only get their sizes listed. Leg and front view read live with 8B; the small frame has no readable sizes.
   Details, limits and click test: `docs/OVERNIGHT.md`.
-- **Tests:** **`8615 passed`** on `bracket-to-stl`. **`8594 passed`** on `tools-hand-test-fixes` (`test_model_picking`). **`8572 passed`** on `sketch-reading-frame-leg-front` (`test_panel_reader`). **`8557 passed`** on `cad-stage-2` (2026-12-22, Linux; stage 2 tools: `test_tools_core`, `test_tools_ui`). **`8506 passed`** on `text-reading-fixes` (2026-12-22, Linux). **8502 tests** on `holes-and-edges`, the merge of run 2 with the drawing studio work (2026-12-22, Linux: 8499 passed, the 3 known OCR
+- **Tests:** **`8681 passed`** on `bracket-to-stl`. **`8594 passed`** on `tools-hand-test-fixes` (`test_model_picking`). **`8572 passed`** on `sketch-reading-frame-leg-front` (`test_panel_reader`). **`8557 passed`** on `cad-stage-2` (2026-12-22, Linux; stage 2 tools: `test_tools_core`, `test_tools_ui`). **`8506 passed`** on `text-reading-fixes` (2026-12-22, Linux). **8502 tests** on `holes-and-edges`, the merge of run 2 with the drawing studio work (2026-12-22, Linux: 8499 passed, the 3 known OCR
   photo tests failed as before; not run on Windows).
   **8356 tests** after the desk top reader, the Wayland start fix (`use_x11_for_the_3d_view` in `ui_desktop/app.py`: VTK needs X11
   windows) and the Feature History crash fix (2026-12-22, Linux: 8353 passed, 3 OCR photo tests failed as before; not run on Windows).

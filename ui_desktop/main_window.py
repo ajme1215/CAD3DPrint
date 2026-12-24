@@ -1643,16 +1643,13 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
                     text = describe_ref(sk, target, self.sketch_overlay.constrained_ids)
         self.sketch_overlay.set_hover_glyph(glyph)
         self.hover_tip_text = text
-        h = self.viewport.vtk_widget.height()
-        self.hover_tip.show_at(text, QPoint(int(round(x)), int(round(h - 1 - y))))
+        self.hover_tip.show_at(text, self.viewport.widget_point(x, y))
 
     # -- HUD and keys -----------------------------------------------------------------
 
     def _qt_point_for_uv(self, uv: tuple[float, float]) -> QPoint:
         """Qt widget pixel (origin top-left) of sketch point ``uv`` inside the viewport."""
-        x, y = self.display_point_for_uv(*uv)
-        h = self.viewport.vtk_widget.height()
-        return QPoint(int(round(x)), int(round(h - 1 - y)))
+        return self.viewport.widget_point(*self.display_point_for_uv(*uv))
 
     def _show_hud(self, view) -> None:
         if view is None or self.sketch_session is None:
@@ -2090,8 +2087,7 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         menu = self.build_sketch_context_menu(x, y)
         if menu is None:
             return
-        h = self.viewport.vtk_widget.height()
-        menu.exec(self.viewport.vtk_widget.mapToGlobal(QPoint(int(round(x)), int(round(h - 1 - y)))))
+        menu.exec(self.viewport.vtk_widget.mapToGlobal(self.viewport.widget_point(x, y)))
 
     def build_sketch_context_menu(self, x: float | None = None, y: float | None = None) -> QMenu | None:
         """The sketch right-click menu (only the constraints / dimensions valid for the selection)."""
