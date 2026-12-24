@@ -100,6 +100,7 @@ class ToolModeMixin:
         return self._enter_tool_mode(session, f"Editing {session.feature.name}")
 
     def _enter_tool_mode(self, session: ToolSession, title: str) -> bool:
+        self._leave_bed()
         self.tool_session = session
         self.sketch_state = "tool"
         self.last_tool_preview = None

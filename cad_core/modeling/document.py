@@ -209,6 +209,8 @@ class PartDocument:
     last_build: BuildResult | None = None
     #: Names of sizes and the formulas lengths follow. A rebuild never reads them: the features have plain lengths
     size_links: SizeLinks = field(default_factory=SizeLinks)
+    #: The face the part stands on when it is printed (``lay_flat.standing``); None: as it is drawn. A rebuild never reads it
+    lay_flat: FacePick | None = None
 
     def add_feature(self, feature: Feature) -> Feature:
         self.features.append(feature)
@@ -973,6 +975,8 @@ class PartDocument:
         }
         if self.size_links:  # a part without names is saved as it always was
             data["sizes"] = self.size_links.to_dict()
+        if self.lay_flat is not None:
+            data["lay_flat"] = self.lay_flat.to_dict()
         return data
 
     @classmethod
@@ -982,6 +986,7 @@ class PartDocument:
             units=DocumentUnits.from_dict(data.get("units", {})),
             features=[feature_from_dict(fd) for fd in data.get("features", [])],
             size_links=SizeLinks.from_dict(data["sizes"]) if data.get("sizes") else SizeLinks(),
+            lay_flat=FacePick.from_dict(data["lay_flat"]) if data.get("lay_flat") else None,
         )
 
     def save_json(self, path: str | Path) -> Path:

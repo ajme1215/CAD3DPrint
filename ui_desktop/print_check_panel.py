@@ -6,9 +6,10 @@ import dataclasses
 import math
 from collections.abc import Sequence
 
-from PySide6.QtCore import QSettings, QSignalBlocker, Signal
+from PySide6.QtCore import QSettings, QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QDoubleSpinBox,
     QFormLayout,
     QGroupBox,
@@ -16,6 +17,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QListWidget,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -29,12 +31,14 @@ from ui_desktop.length_box import LengthBox
 ASK = "Not checked yet. Click Check for Printing."
 CHANGED = "The part was changed or is being changed. Click Check for Printing to check it again."
 ABOUT = (
-    "The part is checked standing as it is drawn: up is Z. If you lay it on another side in the slicer, the overhangs change.\n"
+    "The part is checked as it stands here: as it is drawn (up is Z), or on the face chosen with Lay Flat. If you turn it in the "
+    "slicer, the overhangs change.\n"
     "Not checked: tapered holes, slots and gaps, how well it sticks to the plate, strength."
 )
 _SETTINGS = "print_checks/"
 _GREY, _AMBER = "#9AA5B1", "#FFB74D"
 _SMALLEST_MM = 0.1
+_LIST_HEIGHT = 110  # room for two or three problems, also when the panel has to scroll
 #: The largest value of each limit. A size typed in the wrong unit is no wall limit, and one would take a lot of memory
 _LARGEST = {"bed_x_mm": 2000.0, "bed_y_mm": 2000.0, "bed_z_mm": 2000.0, "wall_mm": 5.0, "overhang_deg": 89.0, "hole_mm": 10.0}
 
@@ -63,12 +67,25 @@ class PrintCheckPanel(QWidget):
     check_requested = Signal()
     limits_changed = Signal()
     row_selected = Signal(int)  # -1: none
+    lay_flat_requested = Signal()
+    as_drawn_requested = Signal()
+    bed_toggled = Signal(bool)
+    better_requested = Signal()
 
     def __init__(self, limits: Limits, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._unit = Unit.MM
         self._problems: list[Problem] = []
-        box = QVBoxLayout(self)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea(self)  # it is taller than the window of a small laptop
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        outer.addWidget(scroll)
+        inside = QWidget(scroll)
+        scroll.setWidget(inside)
+        box = QVBoxLayout(inside)
         box.setContentsMargins(6, 6, 6, 6)
         self.btn_check = QPushButton("Check for Printing", self)
         self.btn_check.clicked.connect(self.check_requested)
@@ -78,9 +95,38 @@ class PrintCheckPanel(QWidget):
         box.addWidget(self.lbl_result)
         self.list = QListWidget(self)
         self.list.setWordWrap(True)
+        self.list.setMinimumHeight(_LIST_HEIGHT)
         self.list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.list.currentRowChanged.connect(self.row_selected)
         box.addWidget(self.list, 1)
+        self.lbl_better = QLabel(self)
+        self.lbl_better.setWordWrap(True)
+        box.addWidget(self.lbl_better)
+        self.btn_better = QPushButton("Lay It on the Better Side", self)
+        self.btn_better.setToolTip("Stands the part on that side and checks it again. Undo takes it back")
+        self.btn_better.clicked.connect(self.better_requested)
+        box.addWidget(self.btn_better)
+        self._hide_better()
+
+        stand = QGroupBox("How it stands", self)
+        rows = QVBoxLayout(stand)
+        self.lbl_stands = QLabel(stand)
+        self.lbl_stands.setWordWrap(True)
+        rows.addWidget(self.lbl_stands)
+        buttons = QHBoxLayout()
+        self.btn_lay_flat = QPushButton("Lay Flat...", stand)
+        self.btn_lay_flat.setToolTip("Click the face the part stands on when it is printed. The design does not change")
+        self.btn_lay_flat.clicked.connect(self.lay_flat_requested)
+        self.btn_as_drawn = QPushButton("Stand as Drawn", stand)
+        self.btn_as_drawn.clicked.connect(self.as_drawn_requested)
+        buttons.addWidget(self.btn_lay_flat)
+        buttons.addWidget(self.btn_as_drawn)
+        rows.addLayout(buttons)
+        self.chk_on_bed = QCheckBox("Show on the printer bed", stand)
+        self.chk_on_bed.toggled.connect(self.bed_toggled)
+        rows.addWidget(self.chk_on_bed)
+        box.addWidget(stand)
+        self.set_standing(False)
         self.lbl_about = QLabel(ABOUT, self)
         self.lbl_about.setWordWrap(True)
         self.lbl_about.setStyleSheet(f"color:{_GREY};")
@@ -172,6 +218,42 @@ class PrintCheckPanel(QWidget):
         self._say("\n".join([text, *not_checked]), warn=bool(n or not_checked))
         self._write_rows()
 
+    def set_standing(self, chosen: bool, problem: str = "") -> None:
+        """``chosen``: with Lay Flat; ``problem``: why that face cannot be used now."""
+        text = "It stands on the face you chose." if chosen else "It stands as it is drawn."
+        if problem:
+            text = f"{problem}. It stands as it is drawn until you choose a face again."
+        self.lbl_stands.setText(text)
+        self.lbl_stands.setStyleSheet(f"color:{_AMBER};" if problem else "")
+        self.btn_as_drawn.setEnabled(chosen)
+
+    def set_on_bed(self, on: bool) -> None:
+        with QSignalBlocker(self.chk_on_bed):
+            self.chk_on_bed.setChecked(on)
+
+    def show_better(self, places: int | None, now: int) -> None:
+        """``places``: how many places need supports on the better side (``None``: no side is better), ``now``: as it stands."""
+        self._hide_better()
+        if places is None:
+            if now:
+                self.lbl_better.setText("No other flat side of the part is better.")
+                self.lbl_better.show()
+            return
+        was = f"now {now} place{'' if now == 1 else 's'}"
+        if places >= now:
+            text = "On another side it fits the printer."
+        elif places == 0:
+            text = f"On another side nothing hangs over ({was})."
+        else:
+            text = f"On another side only {places} place{' hangs' if places == 1 else 's hang'} over ({was})."
+        self.lbl_better.setText(text)
+        self.lbl_better.show()
+        self.btn_better.show()
+
+    def _hide_better(self) -> None:
+        self.lbl_better.hide()
+        self.btn_better.hide()
+
     def show_failure(self, text: str) -> None:
         """The check could not be done. That is not the same as nothing found."""
         self.forget(text)
@@ -179,6 +261,7 @@ class PrintCheckPanel(QWidget):
     def forget(self, text: str = CHANGED) -> None:
         self._has_result = False
         self._problems = []
+        self._hide_better()
         self._say(text, warn=text not in (ASK, CHANGED))
         self._write_rows()
 

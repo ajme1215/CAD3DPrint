@@ -145,7 +145,7 @@ def test_no_part_and_a_broken_mesh_are_never_fine(window, monkeypatch):
 
 
 def test_a_check_that_breaks_says_so(window, monkeypatch):
-    from ui_desktop import main_window as mod
+    from ui_desktop import stand_mode as mod
 
     def broken(*_a, **_k):
         raise RuntimeError("no")

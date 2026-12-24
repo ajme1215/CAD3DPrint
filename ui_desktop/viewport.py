@@ -143,6 +143,9 @@ HOVER_PICK_MS = 30
 #: Lines of an open tool (measured distance, pattern direction)
 GUIDE_COLOR = (1.0, 0.82, 0.25)
 MARK_COLOR = (0.93, 0.26, 0.21)  # places the print check found
+BED_COLOR = (0.20, 0.42, 0.52)
+BED_LINE_COLOR = (0.36, 0.58, 0.68)
+BED_BELOW_MM = 0.02  # just under the part, or the two would flicker
 LIT_COLOR = (1.0, 0.85, 0.1)  # the one that is selected in the list
 #: An edge is picked within this many pixels: while only edges are picked, and while a click can also mean a face
 EDGE_PICK_PX = 12.0
@@ -590,6 +593,7 @@ class CadViewportWidget(QWidget):
         self.overlay_renderer.AddActor(self._guide_actor)
 
         self._make_print_marks()
+        self._make_bed()
         self._rebuild_grid()
 
         self._style = _CadInteractorStyle(self)
@@ -618,8 +622,11 @@ class CadViewportWidget(QWidget):
         self._initialized = True
         self.set_view_preset("iso")
 
+    def _grid_step(self) -> float:
+        return 10.0 if self._unit == Unit.MM else MM_PER_INCH * 0.5
+
     def _rebuild_grid(self, half_extent_mm: float = 120.0) -> None:
-        step = 10.0 if self._unit == Unit.MM else MM_PER_INCH * 0.5
+        step = self._grid_step()
         n_steps = max(4, int(math.ceil(half_extent_mm / step)))
         extent = n_steps * step
 
@@ -800,6 +807,51 @@ class CadViewportWidget(QWidget):
         self._render()
 
     # ------------------------------------------------------------------
+    # The printer bed
+    # ------------------------------------------------------------------
+
+    def _make_bed(self) -> None:
+        """A plate with lines on it, seen through from below; it takes the place of the grid."""
+        self.bed: tuple[tuple[float, float, float], tuple[float, float]] | None = None
+        self._bed_poly, self._bed_line_poly = vtkPolyData(), vtkPolyData()
+        self._bed_actors = []
+        for poly, color, opacity in ((self._bed_poly, BED_COLOR, 0.35), (self._bed_line_poly, BED_LINE_COLOR, 0.8)):
+            mapper, actor = vtkPolyDataMapper(), vtkActor()
+            mapper.SetInputData(poly)
+            actor.SetMapper(mapper)
+            prop = actor.GetProperty()
+            prop.SetColor(*color)
+            prop.SetOpacity(opacity)
+            prop.LightingOff()
+            actor.PickableOff()
+            actor.VisibilityOff()
+            self.renderer.AddActor(actor)
+            self._bed_actors.append(actor)
+
+    def set_bed(self, middle: tuple[float, float, float] | None, size: tuple[float, float] = (0.0, 0.0)) -> None:
+        """Draw a bed of ``size`` mm (X, Y) whose top has its ``middle`` there, or none."""
+        self.bed = None if middle is None else (middle, size)
+        if middle is not None:
+            half, z = 0.5 * np.array(size), middle[2] - BED_BELOW_MM
+            corners = np.array([[middle[0] + a * half[0], middle[1] + b * half[1], z] for a, b in ((-1, -1), (1, -1), (1, 1), (-1, 1))])
+            fill_triangles_polydata(self._bed_poly, corners[[[0, 1, 2], [0, 2, 3]]])
+            step = self._grid_step()
+            lines = [corners[[0, 1, 2, 3, 0]]]
+            for axis in (0, 1):
+                n = int(half[axis] / step)
+                for i in range(-n, n + 1):
+                    line = np.array([middle, middle], dtype=np.float64)
+                    line[:, axis] += i * step
+                    line[:, 1 - axis] += (-half[1 - axis], half[1 - axis])
+                    line[:, 2] = z
+                    lines.append(line)
+            fill_polyline_polydata(self._bed_line_poly, lines)
+        for actor in self._bed_actors:
+            actor.SetVisibility(1 if self.bed else 0)
+        self._grid_actor.SetVisibility(0 if self.bed or self.sketch_input_enabled else 1)
+        self._render()
+
+    # ------------------------------------------------------------------
     # Print checks: places marked on the part
     # ------------------------------------------------------------------
 
@@ -955,6 +1007,8 @@ class CadViewportWidget(QWidget):
     def set_unit(self, unit: Unit) -> None:
         self._unit = unit
         self._rebuild_grid()
+        if self.bed is not None:
+            self.set_bed(*self.bed)
         self._render()
 
     def set_grid_visible(self, visible: bool) -> None:
@@ -1195,7 +1249,10 @@ class CadViewportWidget(QWidget):
         self._render()
 
     def fit_all(self) -> None:
-        self.renderer.ResetCamera()
+        if self.bed is not None and self.has_model:
+            self.renderer.ResetCamera(self._face_actor.GetBounds())  # the part, not the whole bed around it
+        else:
+            self.renderer.ResetCamera()
         self.renderer.ResetCameraClippingRange()
         self._render()
 

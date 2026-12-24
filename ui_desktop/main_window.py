@@ -111,7 +111,6 @@ from cad_core.tessellation import PrintMesh, tessellate_shape
 from cad_core.undo import UndoHistory
 from cad_core.units import MM_PER_INCH, DocumentUnits, Length, Unit
 from print_export.exporters import export_3mf, export_step, export_stl
-from print_export.print_checks import CannotCheck, Problem, check_part
 from print_export.validator import validate_mesh
 from sketch_ingest import DrawingBlueprint
 from sketch_ingest.size_text import typed_size_mm
@@ -123,9 +122,10 @@ from ui_desktop.local_ai_settings_dialog import LocalAiSettingsDialog
 from ui_desktop.sketch_import_dialog import SketchImportDialog
 from ui_desktop.sketch_mode import HudWidget, InlineValueEditor, ShortcutsDialog, SketchOverlay, SketchPanel
 from ui_desktop.sketch_ui import CommandLine, HoverTip, QuickTipsPanel, SketchRibbon, command_icon
-from ui_desktop.print_check_panel import PrintCheckPanel, load_limits, save_limits
+from ui_desktop.print_check_panel import PrintCheckPanel, load_limits
 from ui_desktop.sizes_panel import SizesPanel, panel_rows
 from ui_desktop.solid_panel import SolidFeaturePanel
+from ui_desktop.stand_mode import StandModeMixin
 from ui_desktop.tool_mode import ToolModeMixin
 from ui_desktop.viewport import CadViewportWidget, SelectionInfo
 
@@ -179,7 +179,7 @@ class DocumentSnapshot:
     links: SizeLinks = field(default_factory=SizeLinks, compare=False)
 
 
-class CadMainWindow(ToolModeMixin, QMainWindow):
+class CadMainWindow(ToolModeMixin, StandModeMixin, QMainWindow):
     """Standalone parametric CAD main window."""
 
     def __init__(self, *, init_vtk: bool = True) -> None:
@@ -265,16 +265,13 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         self.sizes_dock.setMinimumWidth(315)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.sizes_dock)
         self.tabifyDockWidget(self.inspector_dock, self.sizes_dock)
-        self._print_problems: list[Problem] = []
         self.print_panel = PrintCheckPanel(load_limits(QSettings()), self)
         self.print_dock = QDockWidget("Printing", self)
         self.print_dock.setObjectName("dock_printing")
         self.print_dock.setWidget(self.print_panel)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.print_dock)
         self.tabifyDockWidget(self.sizes_dock, self.print_dock)
-        self.print_panel.check_requested.connect(self.check_for_printing)
-        self.print_panel.limits_changed.connect(self._on_print_limits_changed)
-        self.print_panel.row_selected.connect(self._light_up_problem)
+        self._init_stand_mode()
         self.sizes_panel.value_typed.connect(self.change_size)
         self.sizes_panel.renamed.connect(lambda old, new: self._edit_sizes("Rename Size", lambda: rename_size(self.document, old, new)))
         self.sizes_panel.name_requested.connect(self._ask_size_name)
@@ -734,6 +731,7 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         self.act_show_bodies_sketching.setToolTip("Show the solid (dimmed) behind the sketch; off hides it while sketching")
         self.act_show_bodies_sketching.toggled.connect(self.viewport.set_show_bodies_while_sketching)
         view_menu.addAction(self.act_show_bodies_sketching)
+        self._add_bed_action(view_menu)
         view_menu.addSeparator()
         panels = view_menu.addMenu("Panels")
         self.panel_actions: dict[str, QAction] = {}
@@ -753,6 +751,7 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         self.act_print_check.setToolTip("Find thin walls, steep overhangs, holes that close up, and parts too big for the printer")
         self.act_print_check.triggered.connect(lambda: self.check_for_printing())
         tools_menu.addAction(self.act_print_check)
+        self._add_stand_actions(tools_menu)
         self._sketch_locked.append(self.act_print_check)
         act_validate = QAction("Validate Print Mesh (Watertight / Manifold)...", self)
         act_validate.triggered.connect(self._show_validation_dialog)
@@ -882,6 +881,8 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         if self.sketch_state == "feature":
             self.cancel_solid_feature()
         self.cancel_tool()
+        self.cancel_lay_flat()
+        self.on_bed = False
         if self.sketch_state != "idle":
             self._exit_sketch_mode()
         self.hidden_bodies.clear()
@@ -940,65 +941,6 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
             if sketch_id is not None:
                 self.edit_sketch(sketch_id)
 
-    def check_for_printing(self) -> None:
-        """Tools > Check for Printing: the part as it is shown, with the limits of the Printing panel."""
-        if self._document_locked():
-            return
-        self.print_dock.show()
-        self.print_dock.raise_()
-        panel, build, mesh = self.print_panel, self._last_build, self._last_print_mesh
-        display = self.viewport.display_mesh
-        self._forget_print_check()
-        if build is None or build.shape is None or mesh is None or display is None:
-            panel.show_failure("There is no part to check yet.")
-            return
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
-            problems = check_part(build.shape, display, mesh, panel.limits())
-        except CannotCheck as exc:
-            panel.show_failure(str(exc))
-            return
-        except Exception:
-            log_handled_exception("Print check failed")
-            panel.show_failure("The part could not be checked: an error came up. It is written in the log.")
-            return
-        finally:
-            QApplication.restoreOverrideCursor()
-        notes = []
-        failed = self._failed_steps()
-        if failed:
-            notes.append(f"Checked without these steps, which failed: {', '.join(failed)}.")
-        shown = self.displayed_body_names()
-        others = [name for name in build.bodies if name not in shown]
-        if others:
-            notes.append(f"Only {' and '.join(shown)} was checked. Not checked: {', '.join(others)}.")
-        self._print_problems = problems
-        panel.show_result(problems, not_checked=notes)
-        self.viewport.set_print_marks(
-            np.concatenate([np.zeros((0, 3, 3)), *(p.areas for p in problems)]),
-            np.concatenate([np.zeros((0, 3)), *(p.points for p in problems)]),
-        )
-
-    def _light_up_problem(self, row: int) -> None:
-        if 0 <= row < len(self._print_problems):
-            p = self._print_problems[row]
-            self.viewport.set_lit_marks(p.areas, p.points, p.lines)
-        else:
-            self.viewport.set_lit_marks(np.zeros((0, 3, 3)), np.zeros((0, 3)))
-
-    def _on_print_limits_changed(self) -> None:
-        save_limits(self.settings, self.print_panel.limits())
-        if self.print_panel.has_result:
-            self.check_for_printing()
-
-    def _forget_print_check(self) -> None:
-        """The part changes: what was found before is no longer true."""
-        if not self.print_panel.is_fresh:
-            self._print_problems = []
-            self.print_panel.forget()
-            self.viewport.set_print_marks(np.zeros((0, 3, 3)), np.zeros((0, 3)))
-            self._light_up_problem(-1)
-
     def _failed_steps(self) -> list[str]:
         """The names of the features that failed in the last rebuild."""
         build = self._last_build
@@ -1020,13 +962,11 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
 
         self._refresh_sizes()
 
-        self._update_reference_sketches()
-
         if result.shape is not None:
-            disp_mesh, print_mesh = tessellate_shape(result.shape)
-            self._last_print_mesh = print_mesh
-            self.viewport.load_display_mesh(disp_mesh, reset_camera=reset_camera)
-            self._apply_body_visibility()
+            self._design_mesh, self._last_print_mesh = tessellate_shape(result.shape)
+            print_mesh = self._last_print_mesh
+            self._update_standing()
+            self._show_model(fit=reset_camera)
             m = result.metrics
             assert m is not None
             u = self.document.units
@@ -1045,10 +985,12 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
             names = [f.name for f in self.document.features if f.id in to_check]
             if names:
                 self._status_label.setText(f"Check in the Feature History: {', '.join(names)} | {self._status_label.text()}")
+            if self._stand_problem:
+                self._status_label.setText(f"{self._stand_problem_text()} | {self._status_label.text()}")
         else:
-            self._last_print_mesh = None
-            self.viewport.clear_model()  # New / Open / Load of an empty part: no stale body on screen
-            self.viewport.render()
+            self._design_mesh = self._last_print_mesh = None
+            self._update_standing()
+            self._show_model()
             self._status_label.setText(f"{self.document.name} | Empty Part | Rebuild: {result.total_elapsed_ms:.1f} ms")
 
     def _on_feature_selected(self, feature_id: str) -> None:
@@ -1129,6 +1071,9 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
     def _on_entity_selected(self, sel: SelectionInfo) -> None:
         if self.sketch_state == "pick_face":
             self._on_face_picked_for_sketch(sel)
+            return
+        if self.sketch_state == "lay_flat":
+            self._on_face_picked_to_stand_on(sel)
             return
         if self.sketch_state == "tool":
             self.tool_click(sel)
@@ -1278,6 +1223,9 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
             self, "Export", f"These steps failed, so what they make is not in the file:\n{', '.join(failed)}\n\nExport anyway?"
         ) != QMessageBox.StandardButton.Yes:
             return
+        shape = self._shape_for(fmt)
+        if shape is None:
+            return
         slug = self.document.name.lower().replace(" ", "_")
         ext_map = {
             "3mf": ("3MF Manufacturing (*.3mf)", f"{slug}.3mf"),
@@ -1293,12 +1241,14 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
             return
         try:
             if fmt == "3mf":
-                res = export_3mf(self._last_build.shape, path, object_name=self.document.name)
+                res = export_3mf(shape, path, object_name=self.document.name)
             elif fmt == "stl":
-                res = export_stl(self._last_build.shape, path, object_name=self.document.name)
+                res = export_stl(shape, path, object_name=self.document.name)
             else:
-                res = export_step(self._last_build.shape, path)
+                res = export_step(shape, path)
             text = f"Exported {res.format.upper()} ({res.file_size_bytes:,} bytes) to:\n{res.path}"
+            if not self._placement.stays:
+                text += "\n\nThe part is where it is drawn." if fmt == "step" else "\n\nThe part stands on the face chosen with Lay Flat."
             shown = FeatureTreeWidget.displayed_bodies(self._last_build)
             left_out = [name for name in self._last_build.bodies if name not in shown]
             if left_out:
@@ -1314,7 +1264,7 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
 
     def _doc_state(self, label: str = "") -> DocumentSnapshot:
         data = self.document.to_dict()
-        payload = {key: data[key] for key in ("name", "features", "sizes") if key in data}
+        payload = {key: data[key] for key in ("name", "features", "sizes", "lay_flat") if key in data}
         return DocumentSnapshot(json.dumps(payload, sort_keys=True), label, self.document.size_links.copy())
 
     def _reset_doc_history(self) -> None:
@@ -1340,6 +1290,7 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         self.document.name = restored.name
         self.document.features = restored.features
         self.document.size_links = state.links.copy()
+        self.document.lay_flat = restored.lay_flat
         self.inspector.set_feature(self.document, None)
         self.rebuild_document()
 
@@ -1460,6 +1411,7 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         if self._last_build is None or self._last_build.shape is None:
             self._status_label.setText("Sketch on Face: there is no solid to pick a face on. Use a datum plane.")
             return False
+        self._leave_bed()
         self.sketch_state = "pick_face"
         self._saved_pick_mode = self.viewport._selection_mode
         self.viewport.set_selection_mode("face")
@@ -1541,6 +1493,7 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         return ((0.0, 0.0), 60.0)
 
     def _enter_sketch(self, session: SketchEditSession, title: str) -> None:
+        self._leave_bed()
         self.sketch_session = session
         self.sketch_state = "editing"
         self._sketch_title = title
@@ -1654,7 +1607,13 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
             return self._feature_prompt()
         if self.sketch_state == "tool":
             return self.tool_prompt()
+        if self.sketch_state == "lay_flat":
+            return "Lay Flat: click the flat face the part stands on when it is printed (Esc cancels)."
         if self.sketch_state != "editing":
+            if self._stand_problem:
+                return self._stand_problem_text()
+            if self.on_bed:
+                return "The part as it stands on the printer. View > Show on the Printer Bed goes back to the design."
             return "Start a sketch: Sketch > New Sketch on XY / XZ / YZ, or double-click a plane in Feature History."
         if self.constraint_pick is not None:
             return self.constraint_pick.prompt()
@@ -1670,7 +1629,7 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
     def _update_sketch_ui(self) -> None:
         editing = self.sketch_state == "editing"
         idle = self.sketch_state == "idle"
-        if not idle:
+        if not idle and self.sketch_state != "lay_flat":
             self._forget_print_check()
         for obj in self._sketch_locked:
             obj.setEnabled(idle)
@@ -1704,6 +1663,10 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
 
     def _update_reference_sketches(self) -> None:
         """Draw finished sketches that no Extrude / Revolve consumes yet (so a new sketch stays visible)."""
+        if self.on_bed:  # they belong to the design, which is somewhere else
+            self.viewport.set_reference_sketches([])
+            self.viewport.set_guide_lines([])
+            return
         consumed = {
             f.sketch_id for f in self.document.features if isinstance(f, (ExtrudeFeature, RevolveFeature, HoleFeature))
         }
@@ -1749,6 +1712,8 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
     def sketch_escape(self) -> None:
         if self.sketch_state == "feature":
             self.feature_escape()
+            return
+        if self.cancel_lay_flat():
             return
         if self.sketch_state == "tool":
             self.cancel_tool()
@@ -2698,6 +2663,7 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
     def _enter_feature_mode(self, session: SolidFeatureSession, title: str) -> bool:
         """Open the panel on ``session``; False (back to idle, nothing changed) when a hole / fillet / chamfer panel
         could not be filled in."""
+        self._leave_bed()
         self.feature_session = session
         self.sketch_state = "feature"
         self.feature_picking_face = False

@@ -61,3 +61,11 @@ Report what is wrong by its letter and step, for example "B3: ...". Older hand t
    the wall of the hole. M8 should be chosen again. Click OK.
 4. On both parts, run **Tools > Check for Printing**. With the threads standing up, no row should be about the thread.
 5. Export both as STL and open them in your slicer: no repair message. If you print them and they are too tight or too loose, tell me; the gap is one number.
+
+## H. Lay Flat (new, about 3 minutes)
+1. New part: draw a 30 x 20 mm rectangle and extrude it 20 mm. On its top, sketch a 60 x 20 mm rectangle that sticks out to one side and extrude it 5 mm.
+   **Tools > Check for Printing**: one row about a steep overhang, and under it "On another side nothing hangs over".
+2. Click **Lay It on the Better Side**. The part turns over and stands on the blue printer bed, and the row is gone. Ctrl+Z takes it back, Ctrl+Y does it again.
+3. **Tools > Lay Flat...**, then click another flat side: the part stands on that one. **Stand as Drawn** in the Printing tab takes it back.
+4. Lay it on the top of the wide plate, export an STL and a STEP, save, and open the project again. In the slicer the STL stands on that side; the STEP file is as drawn.
+5. In Feature History, suppress the wide plate. The program says that the face is not there any more, and does not take another one. Ctrl+Z brings it back.
