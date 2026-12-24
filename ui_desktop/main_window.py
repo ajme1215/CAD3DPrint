@@ -111,6 +111,7 @@ from cad_core.tessellation import PrintMesh, tessellate_shape
 from cad_core.undo import UndoHistory
 from cad_core.units import MM_PER_INCH, DocumentUnits, Length, Unit
 from print_export.exporters import export_3mf, export_step, export_stl
+from print_export.print_checks import CannotCheck, Problem, check_part
 from print_export.validator import validate_mesh
 from sketch_ingest import DrawingBlueprint
 from sketch_ingest.size_text import typed_size_mm
@@ -122,6 +123,7 @@ from ui_desktop.local_ai_settings_dialog import LocalAiSettingsDialog
 from ui_desktop.sketch_import_dialog import SketchImportDialog
 from ui_desktop.sketch_mode import HudWidget, InlineValueEditor, ShortcutsDialog, SketchOverlay, SketchPanel
 from ui_desktop.sketch_ui import CommandLine, HoverTip, QuickTipsPanel, SketchRibbon, command_icon
+from ui_desktop.print_check_panel import PrintCheckPanel, load_limits, save_limits
 from ui_desktop.sizes_panel import SizesPanel, panel_rows
 from ui_desktop.solid_panel import SolidFeaturePanel
 from ui_desktop.tool_mode import ToolModeMixin
@@ -263,6 +265,16 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         self.sizes_dock.setMinimumWidth(315)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.sizes_dock)
         self.tabifyDockWidget(self.inspector_dock, self.sizes_dock)
+        self._print_problems: list[Problem] = []
+        self.print_panel = PrintCheckPanel(load_limits(QSettings()), self)
+        self.print_dock = QDockWidget("Printing", self)
+        self.print_dock.setObjectName("dock_printing")
+        self.print_dock.setWidget(self.print_panel)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.print_dock)
+        self.tabifyDockWidget(self.sizes_dock, self.print_dock)
+        self.print_panel.check_requested.connect(self.check_for_printing)
+        self.print_panel.limits_changed.connect(self._on_print_limits_changed)
+        self.print_panel.row_selected.connect(self._light_up_problem)
         self.sizes_panel.value_typed.connect(self.change_size)
         self.sizes_panel.renamed.connect(lambda old, new: self._edit_sizes("Rename Size", lambda: rename_size(self.document, old, new)))
         self.sizes_panel.name_requested.connect(self._ask_size_name)
@@ -393,7 +405,7 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         menubar = self.menuBar()
         # Actions / widgets that change the document outside sketch mode; disabled while sketching
         # (the Inspector too: its Apply / Add Fillet would change the document under an open sketch or feature panel)
-        self._sketch_locked: list[QAction | QWidget] = [self.feature_tree, self.inspector, self.sizes_panel]
+        self._sketch_locked: list[QAction | QWidget] = [self.feature_tree, self.inspector, self.sizes_panel, self.print_panel]
 
         # File Menu
         file_menu = menubar.addMenu("&File")
@@ -725,7 +737,7 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         view_menu.addSeparator()
         panels = view_menu.addMenu("Panels")
         self.panel_actions: dict[str, QAction] = {}
-        for key, dock in (("Feature History", self.history_dock), ("Inspector", self.inspector_dock), ("Sizes", self.sizes_dock), ("Sketch", self.sketch_dock)):
+        for key, dock in (("Feature History", self.history_dock), ("Inspector", self.inspector_dock), ("Sizes", self.sizes_dock), ("Printing", self.print_dock), ("Sketch", self.sketch_dock)):
             act = dock.toggleViewAction()
             act.setText(key)
             panels.addAction(act)
@@ -737,6 +749,11 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
 
         # Tools Menu
         tools_menu = menubar.addMenu("&Tools")
+        self.act_print_check = QAction("Check for Printing", self)
+        self.act_print_check.setToolTip("Find thin walls, steep overhangs, holes that close up, and parts too big for the printer")
+        self.act_print_check.triggered.connect(lambda: self.check_for_printing())
+        tools_menu.addAction(self.act_print_check)
+        self._sketch_locked.append(self.act_print_check)
         act_validate = QAction("Validate Print Mesh (Watertight / Manifold)...", self)
         act_validate.triggered.connect(self._show_validation_dialog)
         tools_menu.addAction(act_validate)
@@ -817,7 +834,7 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
     def reset_layout(self) -> None:
         """View > Reset Layout: every dock back where it started (the Sketch panel only while sketching)."""
         self.restoreState(self._default_layout)
-        for dock in (self.history_dock, self.inspector_dock, self.sizes_dock):
+        for dock in (self.history_dock, self.inspector_dock, self.sizes_dock, self.print_dock):
             dock.show()
         if self.sketch_state == "editing":
             self.sketch_dock.show()
@@ -923,7 +940,73 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
             if sketch_id is not None:
                 self.edit_sketch(sketch_id)
 
+    def check_for_printing(self) -> None:
+        """Tools > Check for Printing: the part as it is shown, with the limits of the Printing panel."""
+        if self._document_locked():
+            return
+        self.print_dock.show()
+        self.print_dock.raise_()
+        panel, build, mesh = self.print_panel, self._last_build, self._last_print_mesh
+        display = self.viewport.display_mesh
+        self._forget_print_check()
+        if build is None or build.shape is None or mesh is None or display is None:
+            panel.show_failure("There is no part to check yet.")
+            return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            problems = check_part(build.shape, display, mesh, panel.limits())
+        except CannotCheck as exc:
+            panel.show_failure(str(exc))
+            return
+        except Exception:
+            log_handled_exception("Print check failed")
+            panel.show_failure("The part could not be checked: an error came up. It is written in the log.")
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        notes = []
+        failed = self._failed_steps()
+        if failed:
+            notes.append(f"Checked without these steps, which failed: {', '.join(failed)}.")
+        shown = self.displayed_body_names()
+        others = [name for name in build.bodies if name not in shown]
+        if others:
+            notes.append(f"Only {' and '.join(shown)} was checked. Not checked: {', '.join(others)}.")
+        self._print_problems = problems
+        panel.show_result(problems, not_checked=notes)
+        self.viewport.set_print_marks(
+            np.concatenate([np.zeros((0, 3, 3)), *(p.areas for p in problems)]),
+            np.concatenate([np.zeros((0, 3)), *(p.points for p in problems)]),
+        )
+
+    def _light_up_problem(self, row: int) -> None:
+        if 0 <= row < len(self._print_problems):
+            p = self._print_problems[row]
+            self.viewport.set_lit_marks(p.areas, p.points, p.lines)
+        else:
+            self.viewport.set_lit_marks(np.zeros((0, 3, 3)), np.zeros((0, 3)))
+
+    def _on_print_limits_changed(self) -> None:
+        save_limits(self.settings, self.print_panel.limits())
+        if self.print_panel.has_result:
+            self.check_for_printing()
+
+    def _forget_print_check(self) -> None:
+        """The part changes: what was found before is no longer true."""
+        if self.print_panel.has_result or self._print_problems:
+            self._print_problems = []
+            self.print_panel.forget()
+            self.viewport.set_print_marks(np.zeros((0, 3, 3)), np.zeros((0, 3)))
+            self._light_up_problem(-1)
+
+    def _failed_steps(self) -> list[str]:
+        """The names of the features that failed in the last rebuild."""
+        build = self._last_build
+        wrong = {s.feature_id for s in build.feature_statuses if not s.success and not s.skipped} if build else set()
+        return [f.name for f in self.document.features if f.id in wrong]
+
     def rebuild_document(self, reset_camera: bool = False) -> None:
+        self._forget_print_check()
         result = self.document.rebuild()
         self._selected_edge = None  # edge indices belong to the previous model
         self._last_build = result
@@ -1105,6 +1188,7 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
                 self.document, self._last_build, hidden_bodies=self.hidden_bodies, hidden_sketches=self.hidden_sketches
             )
             self._refresh_sizes()
+            self.print_panel.set_unit(unit)
             if self._last_build and self._last_build.metrics:
                 m = self._last_build.metrics
                 u = self.document.units
@@ -1189,8 +1273,7 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         if self._last_build is None or self._last_build.shape is None:
             QMessageBox.warning(self, "Export", "No solid geometry available to export.")
             return
-        wrong = {s.feature_id for s in self._last_build.feature_statuses if not s.success and not s.skipped}
-        failed = [f.name for f in self.document.features if f.id in wrong]
+        failed = self._failed_steps()
         if failed and QMessageBox.question(
             self, "Export", f"These steps failed, so what they make is not in the file:\n{', '.join(failed)}\n\nExport anyway?"
         ) != QMessageBox.StandardButton.Yes:
@@ -1587,6 +1670,8 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
     def _update_sketch_ui(self) -> None:
         editing = self.sketch_state == "editing"
         idle = self.sketch_state == "idle"
+        if not idle:
+            self._forget_print_check()
         for obj in self._sketch_locked:
             obj.setEnabled(idle)
         # a hole / fillet / chamfer panel sets the view's pick mode itself (faces / edges) and restores it on close

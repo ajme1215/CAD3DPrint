@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -62,6 +63,19 @@ def fill_polyline_polydata(
     poly.SetPoints(pts)
     poly.SetLines(lines)
     poly.SetVerts(verts)
+    poly.Modified()
+
+
+def fill_triangles_polydata(poly: vtkPolyData, corners: np.ndarray) -> None:
+    """Replace ``poly``'s contents with loose triangles, (N, 3, 3)."""
+    points, cells = vtkPoints(), vtkCellArray()
+    n = len(corners)
+    if n:
+        points.SetData(numpy_to_vtk(np.ascontiguousarray(corners, dtype=np.float64).reshape(-1, 3), deep=True))
+        threes = np.insert(np.arange(3 * n, dtype=np.int64).reshape(-1, 3), 0, 3, axis=1)
+        cells.ImportLegacyFormat(numpy_to_vtkIdTypeArray(np.ascontiguousarray(threes.ravel()), deep=True))
+    poly.SetPoints(points)
+    poly.SetPolys(cells)
     poly.Modified()
 
 
@@ -128,6 +142,8 @@ HOVER_EDGE_COLOR = (1.0, 0.90, 0.25)
 HOVER_PICK_MS = 30
 #: Lines of an open tool (measured distance, pattern direction)
 GUIDE_COLOR = (1.0, 0.82, 0.25)
+MARK_COLOR = (0.93, 0.26, 0.21)  # places the print check found
+LIT_COLOR = (1.0, 0.85, 0.1)  # the one that is selected in the list
 #: An edge is picked within this many pixels: while only edges are picked, and while a click can also mean a face
 EDGE_PICK_PX = 12.0
 EDGE_OR_FACE_PICK_PX = 6.0
@@ -573,6 +589,7 @@ class CadViewportWidget(QWidget):
         self._guide_actor.VisibilityOff()
         self.overlay_renderer.AddActor(self._guide_actor)
 
+        self._make_print_marks()
         self._rebuild_grid()
 
         self._style = _CadInteractorStyle(self)
@@ -757,6 +774,7 @@ class CadViewportWidget(QWidget):
         self._edge_actor.SetVisibility(1 if edges_on else 0)
         self._face_actor.GetProperty().SetOpacity(self.sketch_body_opacity if sketching else 1.0)
         self._edge_actor.GetProperty().SetOpacity(0.35 if sketching else 1.0)
+        self._show_print_marks()
 
     def end_sketch_view(self) -> None:
         """Leave sketch mode: restore the saved camera, the world grid and the opaque model."""
@@ -780,6 +798,64 @@ class CadViewportWidget(QWidget):
         """Show finished sketch curves (world (N, 3) polylines) as thin reference wires."""
         fill_polyline_polydata(self._ref_sketch_poly, polylines_world)
         self._render()
+
+    # ------------------------------------------------------------------
+    # Print checks: places marked on the part
+    # ------------------------------------------------------------------
+
+    def _make_print_marks(self) -> None:
+        """Red marks on the surface of the part, and the ones that are lit up, which show through the part."""
+
+        def actor(renderer: vtkRenderer, colour: tuple[float, float, float], on_surface: bool) -> tuple[vtkPolyData, vtkActor]:
+            poly, mapper, made = vtkPolyData(), vtkPolyDataMapper(), vtkActor()
+            mapper.SetInputData(poly)
+            if on_surface:
+                mapper.SetResolveCoincidentTopologyToPolygonOffset()
+                # just off the surface: more, and marks on steep or far faces show through the part
+                mapper.SetRelativeCoincidentTopologyPolygonOffsetParameters(0, -2)
+                mapper.SetRelativeCoincidentTopologyPointOffsetParameter(-2)
+            made.SetMapper(mapper)
+            prop = made.GetProperty()
+            prop.SetColor(*colour)
+            prop.LightingOff()
+            prop.SetPointSize(5.0)
+            prop.SetLineWidth(2.0)
+            made.PickableOff()
+            made.VisibilityOff()
+            renderer.AddActor(made)
+            return poly, made
+
+        self._mark_area_poly, self._mark_area_actor = actor(self.renderer, MARK_COLOR, True)
+        self._mark_dot_poly, self._mark_dot_actor = actor(self.renderer, MARK_COLOR, True)
+        self._lit_area_poly, self._lit_area_actor = actor(self.overlay_renderer, LIT_COLOR, False)
+        self._lit_area_actor.GetProperty().SetOpacity(0.6)
+        self._lit_dot_poly, self._lit_dot_actor = actor(self.overlay_renderer, LIT_COLOR, False)
+        self._lit_line_poly, self._lit_line_actor = actor(self.overlay_renderer, LIT_COLOR, False)
+
+    def set_print_marks(self, areas: np.ndarray, dots: np.ndarray) -> None:
+        """Mark triangles ((N, 3, 3) mm) and points ((N, 3) mm) of the part; empty ones take the marks away."""
+        fill_triangles_polydata(self._mark_area_poly, areas)
+        fill_polyline_polydata(self._mark_dot_poly, [], dots)
+        self._show_print_marks()
+        self._render()
+
+    def set_lit_marks(self, areas: np.ndarray, dots: np.ndarray, lines: Sequence[np.ndarray] = ()) -> None:
+        """Light up one place, also through the part. ``lines``: drawn beside it, (N, 3) mm each."""
+        fill_triangles_polydata(self._lit_area_poly, areas)
+        fill_polyline_polydata(self._lit_dot_poly, [], dots)
+        fill_polyline_polydata(self._lit_line_poly, list(lines))
+        self._show_print_marks()
+        self._render()
+
+    def _show_print_marks(self) -> None:
+        """The marks belong to the model as it is: they are gone while that is hidden, sketched on or previewed."""
+        shown = self.model_visible and not self.preview_active and not self.sketch_input_enabled
+        for poly, actor in (
+            (self._mark_area_poly, self._mark_area_actor), (self._mark_dot_poly, self._mark_dot_actor),
+            (self._lit_area_poly, self._lit_area_actor), (self._lit_dot_poly, self._lit_dot_actor),
+            (self._lit_line_poly, self._lit_line_actor),
+        ):
+            actor.SetVisibility(1 if shown and poly.GetNumberOfPoints() else 0)
 
     def set_guide_lines(self, polylines_world: list[np.ndarray]) -> None:
         """Show an open tool's lines (world (N, 3) polylines) with their ends as dots, never hidden by the model."""

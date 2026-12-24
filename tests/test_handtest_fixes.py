@@ -403,10 +403,10 @@ def test_app_starts_with_an_empty_part_and_samples_stay_in_the_file_menu():
 def test_view_menu_lists_every_panel_and_reset_layout_restores_them():
     win = _window(show=True)
     acts = win.panel_actions
-    assert set(acts) == {"Feature History", "Inspector", "Sizes", "Sketch"}
+    assert set(acts) == {"Feature History", "Inspector", "Sizes", "Printing", "Sketch"}
     view_menu = next(a.menu() for a in win.menuBar().actions() if a.text() == "&View")
     texts = [a.text() for a in view_menu.actions()]
-    for t in ("Feature History", "Inspector", "Sizes", "Sketch", "Reset Layout", "Show Bodies While Sketching"):
+    for t in ("Feature History", "Inspector", "Sizes", "Printing", "Sketch", "Reset Layout", "Show Bodies While Sketching"):
         assert t in texts
     assert acts["Feature History"].isChecked() and acts["Inspector"].isChecked() and not acts["Sketch"].isChecked()
     acts["Feature History"].trigger()

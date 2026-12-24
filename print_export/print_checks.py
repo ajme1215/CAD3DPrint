@@ -25,6 +25,7 @@ from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData, vtkStaticCe
 
 from cad_core.modeling.operations import get_indexed_faces
 from cad_core.tessellation import DisplayMesh, PrintMesh
+from print_export.validator import validate_mesh
 
 #: How far a ledge may stick out, and how wide a ceiling between walls may be, before filament sags
 LEDGE_MM = 2.0
@@ -389,4 +390,21 @@ def small_holes(shape: TopoDS_Shape, display: DisplayMesh, limits: Limits) -> li
     return [
         Problem("hole", width, count=len(holes), areas=corners[np.isin(display.face_ids, [w.face for h in holes for w in h])])
         for width, holes in sorted(by_width.items())
+    ]
+
+
+# ---- All of them ---------------------------------------------------------------------------------------
+
+
+class CannotCheck(ValueError):
+    """The part cannot be checked; the text says why, in plain words."""
+
+
+def check_part(shape: TopoDS_Shape, display: DisplayMesh, mesh: PrintMesh, limits: Limits) -> list[Problem]:
+    """Every problem of a part. ``CannotCheck`` when it is no closed body: the checks would miss things."""
+    report = validate_mesh(mesh)
+    if not report.is_print_ready:
+        raise CannotCheck(f"The part could not be checked, and it cannot be exported either: {'; '.join(report.issues)}.")
+    return [
+        *too_big(mesh, limits), *steep_overhangs(mesh, limits), *thin_walls(mesh, limits), *small_holes(shape, display, limits),
     ]
