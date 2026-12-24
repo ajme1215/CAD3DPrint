@@ -62,6 +62,7 @@ from cad_core.modeling.hole_standards import FITS, preset_matches
 from cad_core.modeling.operations import inspect_edge, inspect_face
 from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.references import FaceRef
+from cad_core.modeling.sizes import SizeRef, SizeTrial, change_sizes, list_sizes
 from cad_core.modeling.tool_edit import TOOL_KINDS
 from cad_core.sketch.annotations import dimension_at, entities_in_polygon, glyph_at
 from cad_core.sketch.commands import (
@@ -108,6 +109,7 @@ from cad_core.units import MM_PER_INCH, DocumentUnits, Length, Unit
 from print_export.exporters import export_3mf, export_step, export_stl
 from print_export.validator import validate_mesh
 from sketch_ingest import DrawingBlueprint
+from sketch_ingest.size_text import typed_size_mm
 from ui_desktop.crash_guard import log_handled_exception
 from ui_desktop.drawing_studio_dialog import BaseDrawingStudioDialog
 from ui_desktop.feature_tree import FeatureTreeWidget
@@ -116,6 +118,7 @@ from ui_desktop.local_ai_settings_dialog import LocalAiSettingsDialog
 from ui_desktop.sketch_import_dialog import SketchImportDialog
 from ui_desktop.sketch_mode import HudWidget, InlineValueEditor, ShortcutsDialog, SketchOverlay, SketchPanel
 from ui_desktop.sketch_ui import CommandLine, HoverTip, QuickTipsPanel, SketchRibbon, command_icon
+from ui_desktop.sizes_panel import SizesPanel
 from ui_desktop.solid_panel import SolidFeaturePanel
 from ui_desktop.tool_mode import ToolModeMixin
 from ui_desktop.viewport import CadViewportWidget, SelectionInfo
@@ -246,6 +249,15 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.feature_dock)
         self.tabifyDockWidget(self.inspector_dock, self.feature_dock)
         self.feature_dock.hide()
+        # Every length of the part in one table, tabbed with the Inspector
+        self.sizes_panel = SizesPanel(self)
+        self.sizes_dock = QDockWidget("Sizes", self)
+        self.sizes_dock.setObjectName("dock_sizes")
+        self.sizes_dock.setWidget(self.sizes_panel)
+        self.sizes_dock.setMinimumWidth(315)
+        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.sizes_dock)
+        self.tabifyDockWidget(self.inspector_dock, self.sizes_dock)
+        self.sizes_panel.size_typed.connect(self.change_size)
         self._init_tool_mode()  # stage 2 tools: Measure, ... (ui_desktop/tool_mode.py)
         self.inspector_dock.raise_()
         # View state (not part of the document / undo): hidden bodies and hidden finished sketches
@@ -368,7 +380,7 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         menubar = self.menuBar()
         # Actions / widgets that change the document outside sketch mode; disabled while sketching
         # (the Inspector too: its Apply / Add Fillet would change the document under an open sketch or feature panel)
-        self._sketch_locked: list[QAction | QWidget] = [self.feature_tree, self.inspector]
+        self._sketch_locked: list[QAction | QWidget] = [self.feature_tree, self.inspector, self.sizes_panel]
 
         # File Menu
         file_menu = menubar.addMenu("&File")
@@ -700,7 +712,7 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         view_menu.addSeparator()
         panels = view_menu.addMenu("Panels")
         self.panel_actions: dict[str, QAction] = {}
-        for key, dock in (("Feature History", self.history_dock), ("Inspector", self.inspector_dock), ("Sketch", self.sketch_dock)):
+        for key, dock in (("Feature History", self.history_dock), ("Inspector", self.inspector_dock), ("Sizes", self.sizes_dock), ("Sketch", self.sketch_dock)):
             act = dock.toggleViewAction()
             act.setText(key)
             panels.addAction(act)
@@ -792,7 +804,7 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
     def reset_layout(self) -> None:
         """View > Reset Layout: every dock back where it started (the Sketch panel only while sketching)."""
         self.restoreState(self._default_layout)
-        for dock in (self.history_dock, self.inspector_dock):
+        for dock in (self.history_dock, self.inspector_dock, self.sizes_dock):
             dock.show()
         if self.sketch_state == "editing":
             self.sketch_dock.show()
@@ -906,6 +918,8 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
             sel_fid = self.document.features[0].id
         self.inspector.set_feature(self.document, self.document.get_feature(sel_fid) if sel_fid else None)
 
+        self._refresh_sizes()
+
         self._update_reference_sketches()
 
         if result.shape is not None:
@@ -970,6 +984,33 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         self.rebuild_document()
         self._commit_document("Edit Feature")
 
+    def _refresh_sizes(self) -> None:
+        self.sizes_panel.show_message("")
+        self.sizes_panel.set_sizes(list_sizes(self.document), self.document.units.display_unit.value)
+
+    def change_size(self, ref: SizeRef, text: str) -> bool:
+        """A size typed in the Sizes panel: tried on a copy, and one undo step if the part still works with it."""
+        if self._document_locked():
+            return False
+        unit = self.document.units.display_unit.value
+        mm = typed_size_mm(text, unit)
+        if mm is None and text.strip().startswith("-"):  # the offset of a plane may go the other way
+            mm = typed_size_mm(text.strip()[1:], unit)
+            mm = None if mm is None else -mm
+        if mm is None:
+            trial = SizeTrial(False, f"'{text.strip()}' is not a size. Type a number, such as 12.5, 1 1/2 in or 40 mm.")
+        else:
+            trial = change_sizes(self.document, {ref: mm})
+        if not trial.ok:
+            self._refresh_sizes()  # the box shows the old value again
+            self.sizes_panel.show_message(f"Not changed. {trial.message}", error=True)
+            self._status_label.setText(f"Not changed. {trial.message}")
+            return False
+        self.rebuild_document()
+        self._commit_document("Change Size")
+        self.sizes_panel.show_message("\n".join(trial.warnings))
+        return True
+
     def _on_entity_selected(self, sel: SelectionInfo) -> None:
         if self.sketch_state == "pick_face":
             self._on_face_picked_for_sketch(sel)
@@ -1029,6 +1070,7 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
             self.viewport.set_unit(unit)
             self.inspector.set_document_units(self.document.units)
             self.feature_tree.refresh(self.document, self._last_build)
+            self._refresh_sizes()
             if self._last_build and self._last_build.metrics:
                 m = self._last_build.metrics
                 u = self.document.units

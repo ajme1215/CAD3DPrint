@@ -1,6 +1,7 @@
 # Named sizes: change one number, the whole part follows
 
-**State (2026-12-23): plan only, nothing built. Waits for the owner's OK.** A fresh subagent has challenged it; its points are worked in.
+**State: the owner has said yes; step 1 is built** (`cad_core/modeling/sizes.py`, `ui_desktop/sizes_panel.py`, `test_sizes`, `test_ui_sizes`).
+A fresh subagent has challenged the plan; its points are worked in.
 
 ## What the owner gets
 - A **Sizes** panel with every length of the part in one table: where it is used, its name, its formula and its value. Any of them can be changed there.
@@ -20,7 +21,8 @@
    why. New warnings, such as a hole over an edge, are shown but allowed.
 6. **The panel is locked while a sketch or a feature is open.**
 7. Names and formulas are part of undo, save and load. Deleting a feature or a dimension deletes its links, because feature ids are used again.
-8. **Names:** letters, digits and `_`; not a unit, not `d1`. Renaming changes every formula. A name in use cannot be deleted. Circles are refused.
+8. **Names:** letters, digits and `_`; not a unit, not `d1`. Names that lead back to themselves are refused, with the way round in the message
+   (`wall` uses `gap`, `gap` uses `wall`). Renaming changes every formula. A name in use cannot be deleted.
 9. Suppressed features get new values too, but they cannot be tried out; the message says so.
 10. An older version of the program opens the file, but loses names and formulas when it saves. If a loaded size does not match its formula, the panel says
     so and changes nothing.
