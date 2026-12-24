@@ -9,7 +9,18 @@ import pytest
 
 from sketch_ingest import DrawingBlueprint, DrawingIngestHarness
 from sketch_ingest.size_text import numbers_in, size_text, typed_size_mm
-from sketch_ingest.solid_parts import CYLINDER, FLAT_PART, KIND_NAMES, OTHER, SolidReading, cannot_build_reason
+from sketch_ingest.solid_parts import (
+    BOX,
+    CYLINDER,
+    FLAT_PART,
+    KIND_NAMES,
+    OTHER,
+    SolidPart,
+    SolidReading,
+    cannot_build_reason,
+    prefill,
+    sizes_not_shown,
+)
 from sketch_ingest.solid_reader import WHAT_IS_IT_PROMPT, WHAT_IS_IT_SCHEMA, read_label, read_solid, sizes_schema
 from solid_sheets import SHEETS, draw_sheet
 
@@ -166,3 +177,35 @@ def test_the_harness_asks_once_for_all_photos_and_keeps_the_answer(tmp_path):
 
 def test_a_saved_kind_that_is_not_known_is_something_else():
     assert SolidReading.from_dict({"kind": "teapot"}).kind == OTHER
+
+
+# ---- From the reading into the form -------------------------------------------------------------------
+
+
+def reading_of(kind, *sizes, **kw) -> SolidReading:
+    return SolidReading(kind, sizes=[s for s in map(read_label, sizes) if s is not None], **kw)
+
+
+def test_what_was_read_is_filled_in_and_the_hole_is_left_to_the_owner():
+    fill = prefill(reading_of(CYLINDER, *BUSHING))
+    assert fill.part.sizes == {"outer_diameter": 28.0, "length": 20.0, "hole_diameter": 12.0}
+    assert fill.part.choices == {} and not fill.doubtful
+    assert "20 mm" in fill.notes["length"]
+
+
+def test_two_sizes_for_one_box_leave_it_empty_and_name_both():
+    fill = prefill(reading_of(CYLINDER, said("34mm", 34, "outer_diameter"), said("26mm", 26, "outer_diameter")))
+    assert "outer_diameter" not in fill.part.sizes and "outer_diameter" in fill.doubtful
+    assert "34mm" in fill.notes["outer_diameter"] and "26mm" in fill.notes["outer_diameter"]
+
+
+def test_one_label_in_two_boxes_is_marked_in_both():
+    fill = prefill(reading_of(CYLINDER, said("17mm", 17, "outer_diameter"), said("41mm", 41, "length"), said("17mm", 17, "hole_depth")))
+    assert fill.doubtful == {"outer_diameter", "hole_depth"} and "Check it" in fill.notes["hole_depth"]
+
+
+def test_a_label_that_no_box_asks_for_is_still_named():
+    reading = reading_of(CYLINDER, *BUSHING)
+    assert sizes_not_shown(reading, SolidPart(CYLINDER, choices={"hole": "none"})) == ["ID 12 mm"]
+    assert sizes_not_shown(reading, SolidPart(CYLINDER, choices={"hole": "through"})) == []
+    assert sizes_not_shown(reading, SolidPart(BOX)) == ["OD 28 mm", "20 mm", "ID 12 mm"]

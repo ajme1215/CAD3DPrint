@@ -25,15 +25,19 @@ from PySide6.QtWidgets import (
 
 from sketch_ingest.size_text import size_text, typed_size_mm
 from sketch_ingest.solid_parts import (
+    BOX,
     FLAT_PART,
     KIND_NAMES,
     Prefill,
+    SizeBox,
     SolidPart,
     SolidReading,
     cannot_build_reason,
+    choice_boxes,
     prefill,
     reasons_not_to_build_solid,
     size_boxes,
+    sizes_not_shown,
 )
 
 BUILD, FLAT, CANCEL = "build", "flat", "cancel"
@@ -50,25 +54,25 @@ class SizeEdit(QLineEdit):
         super().__init__(parent)
         self.unit = unit
         self.mm: float | None = None
-        self._bare = False  # the number has no unit on the page: it keeps its digits when the units are changed
+        self.is_bare = False  # the number has no unit on the page: it keeps its digits when the units are changed
         self.setPlaceholderText("Type the size")
         self.textEdited.connect(self._on_typed)
 
     def set_mm(self, mm: float | None, *, bare: bool = False) -> None:
-        self.mm, self._bare = mm, bare
+        self.mm, self.is_bare = mm, bare
         self.setText("" if mm is None else size_text(mm, self.unit))
 
     def set_unit(self, unit: str) -> None:
         if unit == self.unit:
             return
-        if self._bare and self.mm is not None:
+        if self.is_bare and self.mm is not None:
             self.mm *= 25.4 if unit == "in" else 1.0 / 25.4
         self.unit = unit
         if self.mm is not None:
             self.setText(size_text(self.mm, unit))
 
     def _on_typed(self, text: str) -> None:
-        self.mm, self._bare = typed_size_mm(text, self.unit), False
+        self.mm, self.is_bare = typed_size_mm(text, self.unit), False
         self.changed.emit()
 
 
@@ -92,7 +96,8 @@ class SolidPartDialog(QDialog):
         self.reading = reading
         self._fill: Prefill | None = None
         self._edits: dict[str, SizeEdit] = {}
-        self._values: dict[str, tuple[float | None, bool]] = {}  # sizes of boxes that are not shown right now
+        self._choices: dict[str, QComboBox] = {}
+        self._values: dict[str, tuple[float | None, bool]] = {}  # every size so far, also of boxes not shown right now
 
         root = QHBoxLayout(self)
         if photo is not None and not photo.isNull():
@@ -167,7 +172,7 @@ class SolidPartDialog(QDialog):
         self.cmb_kind.setCurrentIndex(max(0, self.cmb_kind.findData(kind)))
         self.cmb_kind.currentIndexChanged.connect(self._on_kind)
         self.cmb_unit.currentIndexChanged.connect(self._on_unit)
-        self._show_kind(refill=part is None)
+        self._show_kind(refill=part is None, choices=part.choices if part is not None else {})
 
     # -- what is filled in --------------------------------------------------------------------------------
 
@@ -178,22 +183,38 @@ class SolidPartDialog(QDialog):
     @property
     def part(self) -> SolidPart:
         """The part as it stands in the form."""
-        return SolidPart(str(self.cmb_kind.currentData()), {key: edit.mm for key, edit in self._edits.items()})
+        return SolidPart(
+            kind=str(self.cmb_kind.currentData()),
+            sizes={key: edit.mm for key, edit in self._edits.items()},
+            choices={key: str(combo.currentData()) for key, combo in self._choices.items()},
+            unit=self.unit,
+        )
 
     def edit(self, key: str) -> SizeEdit:
         return self._edits[key]
 
+    def choice(self, key: str) -> QComboBox:
+        return self._choices[key]
+
     # -- building the form --------------------------------------------------------------------------------
 
     def _on_kind(self) -> None:
-        self._show_kind(refill=True)
+        self._show_kind(refill=True, choices={})
 
     def _on_unit(self) -> None:
         for edit in self._edits.values():
             edit.set_unit(self.unit)
         self._refresh()
 
-    def _show_kind(self, *, refill: bool) -> None:
+    def _on_choice(self) -> None:
+        """Another answer needs other boxes; what was typed so far stays."""
+        self._keep_values()
+        self._lay_out(self.part)
+
+    def _keep_values(self) -> None:
+        self._values.update({key: (edit.mm, edit.is_bare) for key, edit in self._edits.items()})
+
+    def _show_kind(self, *, refill: bool, choices: dict[str, str]) -> None:
         """Show the boxes of the chosen shape; ``refill`` them with what was read."""
         kind = str(self.cmb_kind.currentData())
         self._fill = prefill(self.reading, kind) if self.reading is not None else None
@@ -201,22 +222,52 @@ class SolidPartDialog(QDialog):
             self._values = {}
             if self._fill is not None:
                 self._values = {key: (mm, key in self._fill.bare) for key, mm in self._fill.part.sizes.items()}
-        self._edits = {}
-        while self._form.rowCount():
-            self._form.removeRow(0)
-        self._lay_out(SolidPart(kind))
-        self._show_what_was_read()
-        self._refresh()
+        self._lay_out(SolidPart(kind, choices=dict(choices)))
 
     def _lay_out(self, part: SolidPart) -> None:
-        for box in size_boxes(part):
-            edit = SizeEdit("mm", self._body)
-            mm, bare = self._values.get(box.key, (None, False))
-            edit.unit = self.unit
-            edit.set_mm(mm, bare=bare)
-            edit.changed.connect(self._refresh)
-            self._edits[box.key] = edit
-            self._form.addRow(f"{box.label}:", self._with_note(edit, box.key))
+        self._edits, self._choices = {}, {}
+        while self._form.rowCount():
+            row = self._form.takeRow(0)
+            for item in (row.labelItem, row.fieldItem):
+                if item is not None and item.widget() is not None:
+                    item.widget().hide()
+                    item.widget().deleteLater()  # not at once: the question that was just answered may be one of them
+        chosen = SolidPart(part.kind, choices=part.choices)
+        extra = [box for box in size_boxes(chosen) if box not in size_boxes(SolidPart(part.kind))]
+        for box in size_boxes(SolidPart(part.kind)):
+            self._add_size(box)
+        for question in choice_boxes(part):
+            combo = QComboBox(self._body)
+            combo.addItem("Choose...", "")
+            for value, text in question.options:
+                combo.addItem(text, value)
+            combo.setCurrentIndex(max(0, combo.findData(part.choices.get(question.key, ""))))
+            combo.currentIndexChanged.connect(self._on_choice)
+            self._choices[question.key] = combo
+            self._form.addRow(f"{question.label}:", combo)
+        for box in extra:
+            self._add_size(box)
+        if part.kind == BOX and "hole_from_left" in self._edits:
+            middle = QPushButton("Put the Hole in the Middle", self._body)
+            middle.setAutoDefault(False)
+            middle.clicked.connect(self._center_hole)
+            self._form.addRow("", middle)
+        self._refresh()
+
+    def _add_size(self, box: SizeBox) -> None:
+        mm, bare = self._values.get(box.key, (None, False))
+        edit = SizeEdit(self.unit, self._body)
+        edit.set_mm(mm, bare=bare)
+        edit.changed.connect(self._refresh)
+        self._edits[box.key] = edit
+        self._form.addRow(f"{box.label}:", self._with_note(edit, box.key))
+
+    def _center_hole(self) -> None:
+        for place, side in (("hole_from_left", "width"), ("hole_from_front", "depth")):
+            full = self._edits[side].mm
+            if full is not None:
+                self._edits[place].set_mm(0.5 * full)
+        self._refresh()
 
     def _with_note(self, edit: SizeEdit, key: str) -> QWidget:
         """The box, and under it what was read there."""
@@ -240,7 +291,7 @@ class SolidPartDialog(QDialog):
         if self.reading is not None:
             if self.reading.words:
                 text.append(f"On the page: \"{self.reading.words}\".")
-            unused = self._fill.unused if self._fill is not None else ()
+            unused = sizes_not_shown(self.reading, self.part)
             if unused:
                 text.append("Also read, not used below: " + ", ".join(f"'{t}'" for t in unused) + ".")
             if self.reading.sizes and not self.reading.unit_written:
@@ -249,6 +300,7 @@ class SolidPartDialog(QDialog):
         self.lbl_read.setVisible(bool(text))
 
     def _refresh(self) -> None:
+        self._show_what_was_read()
         part = self.part
         reasons = reasons_not_to_build_solid(part)
         self.lbl_problem.setText(" ".join(reasons))

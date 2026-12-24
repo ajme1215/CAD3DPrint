@@ -83,10 +83,11 @@ from sketch_ingest.blueprint import SHORT_EDGE, set_section_size
 from sketch_ingest.local_ai import LocalAiSettingsManager, QtSettingsAdapter
 from sketch_ingest.ocr_dimensions import parse_dimension_text
 from sketch_ingest.pipeline import add_notches
+from sketch_ingest.solid_builder import build_solid_part
 from sketch_ingest.solid_parts import FLAT_PART, SolidPart
 from sketch_ingest.studio_render import _fmt_len as _fmt_len_short
 from ui_desktop.local_ai_settings_dialog import LocalAiSettingsDialog
-from ui_desktop.solid_form import CANCEL, SolidFormFn, SolidPartDialog
+from ui_desktop.solid_form import BUILD, CANCEL, SolidFormFn, SolidPartDialog
 from ui_desktop.worker_utils import release_worker
 
 _LOG = logging.getLogger("cad3dprint.drawing_studio")
@@ -1191,7 +1192,13 @@ class BaseDrawingStudioDialog(QDialog):
             dlg.exec()
             outcome, part = dlg.outcome, dlg.part
         self._solid_part = part if part.kind else None
+        if outcome == BUILD:
+            self._build_solid(part, bp.name if bp is not None else "")
         return outcome
+
+    def _build_solid(self, part: SolidPart, name: str) -> None:
+        self.open_in_sketch_mode = False
+        self._start_build(lambda: build_solid_part(part, name))
 
     def _photo_for_the_form(self) -> QPixmap | None:
         row = self.photo_list.currentRow()
@@ -1765,10 +1772,6 @@ class BaseDrawingStudioDialog(QDialog):
         view = primary_view(bp_copy)
         depth_mm = float(bp.part_thickness_mm)
 
-        self.progress_bar.setRange(0, 0)
-        self.progress_bar.show()
-        self.lbl_status.setText("Building 3D CAD part...")
-
         def _build() -> PartDocument:
             res = blueprint_view_to_ingest_result(view, part_thickness_mm=depth_mm)
             res.config = VectorizationConfig(
@@ -1785,13 +1788,19 @@ class BaseDrawingStudioDialog(QDialog):
             doc.rebuild()
             return doc
 
-        worker = _StudioWorker(_build, self)
+        self._start_build(_build)
+        return True
+
+    def _start_build(self, build: Callable[[], PartDocument]) -> None:
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.show()
+        self.lbl_status.setText("Building 3D CAD part...")
+        worker = _StudioWorker(build, self)
         worker.finished_ok.connect(self._on_build_ok)
         worker.failed.connect(self._on_build_failed)
         self._worker = worker
         worker.start()
         self._update_action_states()
-        return True
 
     def _on_build_ok(self, doc: object) -> None:
         self._finish_worker()
@@ -1842,7 +1851,8 @@ class BaseDrawingStudioDialog(QDialog):
         """Next to the send buttons: why there is no part, what has to be typed, or what was only measured."""
         text, color = "", "#9FB0C4"
         if bp is not None and not_understood_reason(bp):
-            text, color = f"This sketch was not understood, so there is no part to build. {not_understood_reason(bp)}", "#F06464"
+            text = f"This sketch was not understood, so there is no part to build. {not_understood_reason(bp)}"
+            text, color = f"{text} If you know what it is, click Choose Shape.", "#F06464"
         elif bp is not None and missing_sizes(bp):
             asked = ", ".join(dict.fromkeys(m.what for m in missing_sizes(bp)))
             text, color = f"Not on the drawing: {asked}. Type it under Dimensions & Thickness before the part can be built.", "#E8B04B"

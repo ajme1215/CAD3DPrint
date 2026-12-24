@@ -50,3 +50,11 @@ sizes), `solid_parts.py` (kinds, sizes, checks), `size_text.py`, `ui_desktop/sol
 - Choices: the form opens by itself only if the AI names a part that is not flat, or if it says "flat" and the sketch cannot be read as flat.
   Otherwise there is the "Choose Shape..." button. "Thread" or "tapped" on the page means "something else": no plain hole is made of it.
 - The AI's number is used only if it stands in the text the AI copied. A page without a unit is said to have none.
+
+**Step 2, box and cylinder (built 2026-12-23).** `sketch_ingest/solid_builder.py` makes an ordinary part: base sketch, extrude, and a hole from the
+hole tool on the top face, which follows the face when the height is changed.
+- Real model on `bushing`: named right, and every box gets a size. One label was given for two boxes (outer diameter and hole depth), so the
+  form marks both to be checked.
+- Choices: "Hole" starts unanswered, so a hole is neither added nor left out without being said. The hole of a box goes into its top. For a hole
+  in another side, type the sizes as if that side were the top. The place of the hole is always asked for ("Put the Hole in the Middle" fills it in).
+- Two different sizes read for one box leave it empty and name both. Sizes over 2 m are refused, because then the units are usually wrong.

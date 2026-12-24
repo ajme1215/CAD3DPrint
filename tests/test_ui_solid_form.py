@@ -5,21 +5,23 @@ from __future__ import annotations
 import os
 
 import cv2
+import numpy as np
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QApplication
+from PySide6.QtCore import QCoreApplication, Qt, QTimer
+from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QApplication, QPushButton
 
 from sketch_ingest import DrawingIngestHarness
 from sketch_ingest.local_ai import JsonFileSettingsStore, LocalAiSettingsManager
-from sketch_ingest.solid_parts import FLAT_PART, OTHER, SolidPart, SolidReading
+from sketch_ingest.solid_parts import BOX, CYLINDER, FLAT_PART, OTHER, SolidPart, SolidReading
 from solid_sheets import draw_sheet
-from test_solid_reading import BUSHING, Model
+from test_solid_reading import BUSHING, Model, reading_of, said
 from ui_desktop.app import create_application
 from ui_desktop.drawing_studio_dialog import BaseDrawingStudioDialog
-from ui_desktop.solid_form import CANCEL, FLAT, SolidPartDialog
+from ui_desktop.solid_form import BUILD, CANCEL, FLAT, SolidPartDialog
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -69,7 +71,9 @@ def studio(tmp_path):
         )
         open_.append(dlg)
         dlg.load_image_paths([path])
-        assert dlg.analyze_loaded_photos() and dlg.wait_for_idle(60000)
+        assert dlg.analyze_loaded_photos()
+        dlg.wait_for_idle(60000)
+        assert dlg.wait_for_idle(60000)  # the form may have started a build right after the reading
         return dlg, asked
 
     yield make
@@ -145,3 +149,116 @@ def test_the_real_window_opens_with_the_photo_and_what_was_filled_in_is_kept(stu
     QTimer.singleShot(0, look)
     dlg.btn_solid.click()
     assert seen and seen[0][0] == OTHER and seen[0][1] > 900  # with the photo beside it
+
+
+# ---- Boxes and cylinders ------------------------------------------------------------------------------
+
+
+def type_into(dlg: SolidPartDialog, key: str, text: str) -> None:
+    edit = dlg.edit(key)
+    edit.setFocus()
+    edit.selectAll()
+    QTest.keyClicks(edit, text)
+
+
+def answer(dlg: SolidPartDialog, key: str, value: str) -> None:
+    combo = dlg.choice(key)
+    assert combo.findData(value) > 0
+    combo.setCurrentIndex(combo.findData(value))
+    QCoreApplication.sendPostedEvents(None, 0)
+    QCoreApplication.processEvents()
+
+
+def test_build_waits_for_the_hole_question_and_for_every_size(form):
+    dlg = form(reading_of(CYLINDER, *BUSHING))
+    assert dlg.edit("outer_diameter").text() == "28 mm" and dlg.edit("length").text() == "20 mm"
+    assert not dlg.btn_build.isEnabled() and "Hole along the middle" in dlg.lbl_problem.text()
+    assert "ID 12 mm" in dlg.lbl_read.text()  # a hole size was read, although nothing asks for it yet
+    answer(dlg, "hole", "blind")
+    assert dlg.edit("hole_diameter").text() == "12 mm" and "ID 12 mm" not in dlg.lbl_read.text()
+    assert not dlg.btn_build.isEnabled() and "Hole depth" in dlg.lbl_problem.text()
+    type_into(dlg, "hole_depth", "30")
+    assert not dlg.btn_build.isEnabled() and "deep" in dlg.lbl_problem.text()
+    type_into(dlg, "hole_depth", "8")
+    assert dlg.btn_build.isEnabled() and dlg.lbl_problem.isHidden()
+    dlg.btn_build.click()
+    assert dlg.outcome == BUILD and dlg.part.sizes["hole_depth"] == 8.0
+
+
+def test_text_that_is_no_size_switches_build_off(form):
+    dlg = form(reading_of(CYLINDER, *BUSHING))
+    answer(dlg, "hole", "none")
+    assert dlg.btn_build.isEnabled()
+    type_into(dlg, "length", "abc")
+    assert not dlg.btn_build.isEnabled() and "Length" in dlg.lbl_problem.text()
+
+
+def test_changing_the_units_keeps_the_size_unless_the_page_has_no_unit(form):
+    written = form(reading_of(CYLINDER, said('1 1/2"', 1.5, "length", "in"), unit="in"))
+    assert written.unit == "in" and written.edit("length").text() == '1 1/2"'
+    written.cmb_unit.setCurrentIndex(0)
+    assert written.edit("length").text() == "38.1 mm"
+
+    bare = form(reading_of(CYLINDER, said("35", 35, "length", "none"), unit="mm", unit_written=False))
+    assert "No unit" in bare.lbl_read.text() and bare.edit("length").text() == "35 mm"
+    bare.cmb_unit.setCurrentIndex(1)
+    assert bare.edit("length").text() == '35"' and bare.part.sizes["length"] == pytest.approx(889.0)
+    bare.cmb_unit.setCurrentIndex(0)
+    type_into(bare, "length", "40")  # typed by the owner, so it is a real size from now on
+    bare.cmb_unit.setCurrentIndex(1)
+    assert bare.part.sizes["length"] == pytest.approx(40.0)
+
+
+def test_another_shape_keeps_what_fits_and_asks_for_the_rest(form):
+    dlg = form(reading_of(CYLINDER, *BUSHING))
+    choose(dlg, BOX)
+    assert set(dlg.part.sizes) == {"width", "depth", "height"} and not any(dlg.part.sizes.values())
+    assert "20 mm" in dlg.lbl_read.text()  # to type from
+    choose(dlg, CYLINDER)
+    assert dlg.part.sizes["length"] == 20.0
+
+
+def test_the_hole_of_a_box_can_be_put_in_the_middle(form):
+    dlg = form()
+    choose(dlg, BOX)
+    for key, text in (("width", "60"), ("depth", "45"), ("height", "25")):
+        type_into(dlg, key, text)
+    answer(dlg, "hole", "through")
+    assert dlg.edit("width").text() == "60 mm" or dlg.part.sizes["width"] == 60.0  # typed before the question
+    type_into(dlg, "hole_diameter", "12")
+    assert not dlg.btn_build.isEnabled()  # where the hole is was not said
+    next(b for b in dlg.findChildren(QPushButton) if "Middle" in b.text() and b.isEnabled()).click()
+    assert (dlg.part.sizes["hole_from_left"], dlg.part.sizes["hole_from_front"]) == (30.0, 22.5)
+    assert dlg.btn_build.isEnabled()
+
+
+def test_enter_in_a_size_box_does_not_build(form):
+    dlg = form(reading_of(CYLINDER, *BUSHING))
+    answer(dlg, "hole", "none")
+    QTest.keyClick(dlg.edit("length"), Qt.Key.Key_Return)
+    assert dlg.outcome == CANCEL
+
+
+def test_from_the_photo_of_a_bushing_to_the_part_in_the_main_window(studio):
+    from ui_desktop import main_window as mw
+
+    def owner(reading, part):
+        dlg = SolidPartDialog(reading=reading, part=part)
+        answer(dlg, "hole", "through")
+        dlg.btn_build.click()
+        return dlg.outcome, dlg.part
+
+    dlg, _ = studio("bushing", Model("tube", BUSHING), answer=owner)
+    assert dlg.wait_for_idle(60000) and dlg.generated_document is not None, dlg.lbl_status.text()
+    win = mw.CadMainWindow(init_vtk=False)
+    win.accept_imported_document(dlg.generated_document)
+    m = win.document.last_build.metrics
+    assert [m.bbox_max_mm[i] - m.bbox_min_mm[i] for i in range(3)] == pytest.approx([28, 28, 20], abs=1e-3)
+    assert m.volume_mm3 == pytest.approx(np.pi / 4 * (28**2 - 12**2) * 20, rel=1e-6)
+    win.close()
+
+
+def test_opening_the_form_again_shows_what_was_filled_in(form):
+    part = SolidPart(CYLINDER, {"outer_diameter": 28.0, "length": 21.0, "hole_diameter": 12.0}, {"hole": "through"})
+    dlg = form(reading_of(CYLINDER, *BUSHING), part=part)
+    assert dlg.part.sizes == part.sizes and dlg.part.choices == part.choices and dlg.btn_build.isEnabled()
