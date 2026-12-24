@@ -1,7 +1,7 @@
 # Open click tests (start here)
 
-Last updated 2026-12-24. Parts D, F and G were good. New are H (Lay Flat), I (Move / Rotate) and J (the new look). They need a newer test copy than
-the one from the last test: it is moved only after your OK. Start it with:
+Last updated 2026-12-24. Parts D, F and G were good. Open, in this order: K (moving the view, clicking, tips), J (the new look), H (Lay Flat), I (Move / Rotate), then the
+older A, B, C and E. There is no test for a printer list: the program has none, only the boxes under "Your printer" in the Printing tab. The test copy has all of it. Start it with:
 
     cd ~/Projects/CAD3DPrint/.claude/worktrees/test && ../../../.venv/bin/python -m ui_desktop.app
 

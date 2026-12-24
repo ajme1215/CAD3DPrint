@@ -31,17 +31,19 @@ state, the code map, known issues and the roadmap.
    ```
 4. **Current state (2026-12-24): start here.** The newest branch is **`ui-polish`** (made from `print-tools`: print checks, text, threads, Lay Flat, Move / Rotate), checked out in `.claude/worktrees/overnight`. It sits on
    `named-sizes`, which has a review of everything since `main` with its fixes (§1), and that sits on `bracket-to-stl`. The branch `named-sizes` itself is not pushed
-   after `674f6b5`, but `print-tools` contains all of it. `print-tools` was pushed as a backup on 2026-12-24 with the
+   after `674f6b5`, but `print-tools` contains all of it. `print-tools` and `ui-polish` were pushed as backups on 2026-12-24 with the
    owner's OK. **Rule for pushes (owner, 2026-12-24): sizes that are already public on GitHub do not need the owner's OK again. Only photos, private files or new
    sizes from their sketches do.** Check every unpushed commit for those first. Pushing itself still needs the owner's word; normal push only, never `main`. See what is still
-   local with `git log --oneline print-tools --not --remotes=origin`. **First comes what the owner reports from `docs/CLICK_TESTS.md`** (parts H to K are open), fixed before
+   local with `git log --oneline ui-polish --not --remotes=origin`. **First comes what the owner reports from `docs/CLICK_TESTS.md`** (parts H to K are open), fixed before
    anything new. **Text and threads are built and reviewed too** (`docs/PRINT_TOOLS_PLAN.md` parts 2 and 3).
-   **Lay Flat and Move / Rotate are built and reviewed** (2026-12-24, parts 4 and 5 of that plan; click tests H and I are open; not pushed). The owner's click tests of parts D, F and G
+   **Lay Flat and Move / Rotate are built and reviewed** (2026-12-24, parts 4 and 5 of that plan; click tests H and I are open). The owner's click tests of parts D, F and G
    were good. **UI polish: the basics are built** on `ui-polish` (orbit, zoom, gliding, view cube; nothing cut off; light and colors; one style, plain words), criticized by a fresh
-   subagent and fixed; not pushed; click test J. **Then the owner's three first wishes** (they "bug me most"): moving the view (mouse presets like Fusion, Bambu Studio,
+   subagent and fixed; click test J. **Then the owner's three first wishes** (they "bug me most"): moving the view (mouse presets like Fusion, Bambu Studio,
    Blender), clicking (inside is the face, near the rim the rim; labels; Space for the next thing), tips (cards, key hints, tool search, shortcuts that can be changed);
    built, click test K. **WAITING for the owner's pick between two layouts**, `docs/mockups/mockup_A.png` (one strip on top) and `mockup_B.png` (tools down the left
-   side): build none of them before the pick. **Then `docs/AI_HELPER_PLAN.md`** (roadmap stage 5: plan only, wait for the owner's OK). Nothing is
+   side, recommended): build none of them before the pick. **The "printer list":** the owner has named it twice (UI polish was to come after it, and a click test for it), but
+   nothing like it was ever built or planned: the Printing tab only has boxes under "Your printer" to type the size of the bed. Perhaps a list of printers to choose from, which
+   fills these boxes. Ask what it should be before building it. **Then `docs/AI_HELPER_PLAN.md`** (roadmap stage 5: plan only, wait for the owner's OK). Nothing is
    **merged into `main`**; merging needs the owner's OK. The main project folder
    is still on the older `holes-and-edges`. The worktree has no venv of its own: run `../../../.venv/bin/python` from there.
    - **Test copy:** the owner runs the app only from `.claude/worktrees/test` (detached; start:
@@ -59,8 +61,8 @@ state, the code map, known issues and the roadmap.
      - **5: built and reviewed** on the branch `named-sizes`, pushed as a backup (`docs/NAMED_SIZES_PLAN.md`). The click test is open;
        the state of each step is at the top of the plan.
      - **The owner's first click test** is worked in (`c781a68`, §1). The retest is open.
-     - **Test copy:** at `d307bd0` (text and threads), so without Lay Flat, Move / Rotate and the new look. Ask the owner before moving it.
-   - **Waiting for the owner:** the click tests in `docs/CLICK_TESTS.md` (H Lay Flat, I Move / Rotate and J the new look first; then what the review changed, bracket and rim, Sizes panel, names and formulas), and the rest of the hand test in
+     - **Test copy:** moved to the newest `ui-polish` on 2026-12-24 with the owner's OK. It has everything of click tests A to K. Ask the owner before moving it again.
+   - **Waiting for the owner:** the click tests in `docs/CLICK_TESTS.md` (K moving the view, clicking and tips, J the new look, H Lay Flat, I Move / Rotate; then the older A bracket and rim, B Sizes panel, C names and formulas, E what the review changed), and the rest of the hand test in
      `docs/OVERNIGHT.md` (parts A to E). Fix what is reported there first.
    - What the local model read on the owner's sketches is in `Sketch Pics/solid_reading_results.md` in the main project folder (git-ignored, text only).
      No real sizes go into the public repo.
