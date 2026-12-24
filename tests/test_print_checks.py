@@ -7,7 +7,8 @@ import time
 
 import numpy as np
 import pytest
-from OCP.BRepPrimAPI import BRepPrimAPI_MakeCone, BRepPrimAPI_MakeCylinder, BRepPrimAPI_MakeSphere
+from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
+from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox, BRepPrimAPI_MakeCone, BRepPrimAPI_MakeCylinder, BRepPrimAPI_MakeSphere
 from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
 
 from cad_core import create_flanged_pulley_document, create_mounting_bracket_document, tessellate_shape
@@ -177,6 +178,113 @@ def test_the_angle_can_be_changed():
     assert steep_overhangs(_mesh(_slope(40)), Limits(overhang_deg=30))
 
 
+def _solid(x, y, z, w, d, h):
+    return BRepPrimAPI_MakeBox(gp_Pnt(x, y, z), w, d, h).Shape()
+
+
+def _rod(x, y, z, radius, long, way):
+    return BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(x, y, z), gp_Dir(*way)), radius, long).Shape()
+
+
+def _peg(dia, out):
+    """A round peg straight out of a wall."""
+    return BRepAlgoAPI_Fuse(_solid(0, 0, 0, 10, 40, 40), _rod(5, 20, 20, dia / 2, out + 5, (1, 0, 0))).Shape()
+
+
+def _pocket(wide, deep):
+    """A block with a square pocket in its front face."""
+    return BRepAlgoAPI_Cut(_solid(0, 0, 0, 30, 20, 30), _solid(15 - wide / 2, -1, 10, wide, 1 + deep, 10)).Shape()
+
+
+def _magnet_pocket(dia, deep):
+    return BRepAlgoAPI_Cut(_solid(0, 0, 0, 30, 20, 30), _rod(15, -1, 15, dia / 2, 1 + deep, (0, 1, 0))).Shape()
+
+
+def _pointer(base, long=20.0):
+    """A wall with a flat pointed arrow sticking out of it, 4 mm thick."""
+    p = Part()
+    p.block(0, 20, rects=[(0, 0, 10, 40)])
+    p.block(12, 4, outline=[(10, 20 - base / 2), (10 + long, 20), (10, 20 + base / 2)])
+    return p
+
+
+@pytest.mark.parametrize("dia, out", [(3, 10), (4, 10), (6, 10), (8, 20), (12, 30), (20, 60)])
+def test_a_round_peg_sticks_out_and_is_no_ceiling(dia, out):
+    """The corner of the end face at the bottom of the circle passed for something that holds the tip."""
+    (found,) = steep_overhangs(_mesh(_peg(dia, out)), LIMITS)
+    assert found.kind == "ledge" and found.size_mm == pytest.approx(out, abs=0.1)
+
+
+@pytest.mark.parametrize("part", [
+    *(lambda d=d: _pocket(8, d) for d in (1, 1.9, 3, 4.1, 10)), *(lambda d=d: _magnet_pocket(10, d) for d in (1, 3, 4, 10)),
+])
+def test_a_small_pocket_in_a_side_is_fine_however_deep(part):
+    assert steep_overhangs(_mesh(part()), LIMITS) == []
+
+
+@pytest.mark.parametrize("deep", [3, 4, 10])
+def test_a_wide_pocket_in_a_side_is_a_ceiling_from_wall_to_wall(deep):
+    (found,) = steep_overhangs(_mesh(_pocket(14, deep)), LIMITS)
+    assert found.kind == "ceiling" and found.size_mm == pytest.approx(14, abs=0.2)
+
+
+@pytest.mark.parametrize("base", [3, 4, 10, 30])
+def test_a_pointed_ledge_is_as_long_as_it_is(base):
+    (found,) = steep_overhangs(_mesh(_pointer(base)), LIMITS)
+    assert found.kind == "ledge" and found.size_mm == pytest.approx(20, abs=0.1)
+
+
+def test_a_point_or_an_edge_that_starts_in_the_air_is_found():
+    """Its faces are not steep, but its first layer has nothing below it."""
+    hook = _side_view([(0, 0), (5, 0), (5, 17), (8, 20), (17, 20), (20, 17), (20, 12), (22.5, 9.5), (25, 12), (25, 25), (0, 25)])
+    assert any(f.kind == "air" and f.areas[:, :, 2].min() == pytest.approx(9.5) for f in steep_overhangs(_mesh(hook), LIMITS))
+    lip = _side_view([(0, 0), (10, 0), (10, 10), (17, 10), (18, 9), (19, 10), (19, 14), (0, 14)])
+    assert any(f.kind == "air" for f in steep_overhangs(_mesh(lip), LIMITS))
+
+
+def _square_bar_on_its_edge(x, long):
+    p = Part()
+    s = Sketch(id="d", name="d")
+    ids = [s.add_point(*q) for q in ((20, 15), (25, 20), (20, 25), (15, 20))]
+    for a, b in zip(ids, ids[1:] + ids[:1]):
+        s.add_line(a, b)
+    p.doc.add_feature(SketchFeature(id="d", name="d", plane=SketchPlane.YZ(x), sketch=s))
+    p.doc.add_feature(ExtrudeFeature("e", "e", "d", mm(long)))
+    assert p.ok()
+    return p.built.shape
+
+
+def test_a_square_bar_on_its_edge():
+    out = BRepAlgoAPI_Fuse(_solid(0, 0, 0, 10, 40, 40), _square_bar_on_its_edge(5, 25)).Shape()
+    (found,) = steep_overhangs(_mesh(out), LIMITS)
+    assert found.kind == "ledge" and found.size_mm == pytest.approx(20, abs=0.1)
+    for lean in (-3, 3):
+        a = math.radians(lean)
+        points = _mesh(out).vertices.copy()
+        free = points[:, 0] > 10.5
+        points[free, 2] += (points[free, 0] - 10) * math.tan(a)
+        (found,) = steep_overhangs(PrintMesh(points, _mesh(out).triangles), LIMITS)
+        assert found.kind == "ledge" and found.size_mm == pytest.approx(20, abs=0.1), lean
+    for gap, rows in ((8, 0), (14, 1)):
+        walls = BRepAlgoAPI_Fuse(_solid(0, 0, 0, 10, 40, 40), _solid(10 + gap, 0, 0, 10, 40, 40)).Shape()
+        between = BRepAlgoAPI_Fuse(walls, _square_bar_on_its_edge(5, gap + 10)).Shape()
+        found = steep_overhangs(_mesh(between), LIMITS)
+        assert [f.kind for f in found] == ["ceiling"] * rows
+
+
+def test_a_short_knob_that_leans_down_is_fine():
+    knob = _side_view([(0, 0), (10, 0), (10, 10), (11.5, 9.9), (11.5, 14), (0, 14)])
+    assert steep_overhangs(_mesh(knob), LIMITS) == []
+
+
+def test_the_slack_of_the_angle_is_small():
+    assert steep_overhangs(_mesh(_slope(47)), LIMITS)
+
+
+def test_an_angle_limit_of_89_still_finds_a_flat_ledge():
+    assert len(steep_overhangs(_mesh(_ledge(20)), Limits(overhang_deg=89))) == 1
+
+
 # ---- Too big -------------------------------------------------------------------------------------------
 
 
@@ -194,6 +302,28 @@ def test_a_long_bar_fits_when_turned_and_that_is_only_a_note():
     assert found.is_note and "Fits if turned about 45 degrees" in _text(found)
     (found,) = _big(230, 150, 10, bed_x_mm=210, bed_y_mm=250)
     assert found.is_note and "90 degrees" in _text(found)
+
+
+@pytest.mark.parametrize("drawn, says", [(30, "15 degrees counter-clockwise"), (50, "5 degrees clockwise"), (-40, "5 degrees clockwise"), (130, "5 degrees counter")])
+def test_the_part_fits_when_turned_the_way_the_note_says(drawn, says):
+    def turned(points, degrees):  # counter-clockwise, seen from above
+        a = math.radians(degrees)
+        x, y, z = points.T
+        return np.stack([x * math.cos(a) - y * math.sin(a), x * math.sin(a) + y * math.cos(a), z], axis=1)
+
+    mesh = _mesh(_box(295, 10, 10))
+    mesh = PrintMesh(turned(mesh.vertices, drawn), mesh.triangles)
+    (found,) = too_big(mesh, LIMITS)
+    assert says in _text(found) and found.is_note
+    way = 1 if "counter" in _text(found) else -1
+    size = np.ptp(turned(mesh.vertices, way * float(_text(found).split("about ")[1].split()[0])), axis=0)
+    assert size[0] <= 220 and size[1] <= 220
+
+
+@pytest.mark.parametrize("size", [(90, 40, 290), (40, 90, 290)])
+def test_both_other_sides_are_tried(size):
+    (found,) = _big(*size, bed_x_mm=300, bed_y_mm=100, bed_z_mm=50)
+    assert found.kind == "lay_down"
 
 
 def test_a_tall_part_fits_lying_down():
@@ -294,6 +424,37 @@ def test_holes_close_together_are_found_whichever_way_they_lie(turn):
     assert thin_walls(_mesh(_two_holes(0.9, turn)), LIMITS) == []
 
 
+def test_a_wedge_of_20_degrees_is_no_wall():
+    assert thin_walls(_mesh(_wedge(20)), LIMITS) == []
+
+
+def test_a_wall_that_runs_out_to_nothing_is_not_0_mm_thick():
+    (found,) = thin_walls(_mesh(_wedge(10)), LIMITS)
+    assert " 0 mm" not in _text(found) and "less than 0.1 mm" in _text(found)
+
+
+def test_a_thin_wall_in_a_very_fine_mesh_is_found():
+    """Above 60,000 triangles only some of them are looked at."""
+    ball = _round_mesh(260)
+    assert len(ball.triangles) > 120_000
+    wall = _mesh(_solid(100, 0, 0, 0.6, 30, 30))
+    both = PrintMesh(np.vstack([ball.vertices, wall.vertices]), np.vstack([ball.triangles, wall.triangles + len(ball.vertices)]))
+    # the wall as fine as the ball: four times as many triangles each round
+    for _ in range(6):
+        c = both.vertices[both.triangles]
+        flat = c[:, :, 0].min(axis=1) > 90
+        a, b, d = c[flat].transpose(1, 0, 2)
+        ab, bd, da = (a + b) / 2, (b + d) / 2, (d + a) / 2
+        new = np.concatenate([np.stack(t, axis=1) for t in ((a, ab, da), (ab, b, bd), (da, bd, d), (ab, bd, da))])
+        n = len(both.vertices)
+        both = PrintMesh(
+            np.vstack([both.vertices, new.reshape(-1, 3)]),
+            np.vstack([both.triangles[~flat], np.arange(3 * len(new)).reshape(-1, 3) + n]).astype(np.int32),
+        )
+    (found,) = thin_walls(both, LIMITS)
+    assert found.size_mm == pytest.approx(0.6, abs=0.01) and np.ptp(found.points[:, 1]) > 25
+
+
 def test_the_wall_limit_can_be_changed():
     assert thin_walls(_mesh(_rib(0.6)), Limits(wall_mm=0.4)) == []
     assert thin_walls(_mesh(_rib(1.5)), Limits(wall_mm=2.0))
@@ -387,6 +548,47 @@ def test_equal_holes_share_a_row():
     assert "4 round holes" in _text(found[1])
 
 
+def _part_of_a_circle(degrees):
+    """A hole whose round wall is there for ``degrees``; the rest is open to a wide pocket."""
+    half = math.radians(degrees) / 2
+    x = 10 + 0.5 * math.cos(math.pi - half)  # the pocket starts here
+    return _cut(_cut(_box(), 10, 10, circles=[(10, 10, 0.5)]), 10, 10, rects=[(x, 5, 5, 10)])
+
+
+def test_a_hole_is_round_most_of_the_way():
+    assert _small(_part_of_a_circle(300))
+    assert _small(_part_of_a_circle(240)) == []
+
+
+def test_a_hole_cut_half_from_above_and_half_from_below_is_one():
+    p = _box()
+    for z, way, turn in ((10, ExtrudeDirection.REVERSE, 0.0), (0, ExtrudeDirection.NORMAL, math.pi)):
+        s = Sketch(id=f"half{z}", name="half")
+        c = s.add_point(10, 10)
+        a, b = (s.add_point(10 + 0.5 * math.cos(turn + t), 10 + 0.5 * math.sin(turn + t)) for t in (0.0, math.pi))
+        s.add_arc(c, a, b)
+        s.add_line(b, a)
+        p.doc.add_feature(SketchFeature(id=s.id, name=s.id, plane=SketchPlane.XY(z), sketch=s))
+        p.add(ExtrudeFeature, s.id, mm(10), direction=way, operation=OperationType.CUT)
+    (found,) = _small(p)
+    assert found.count == 1
+
+
+def test_two_halves_whose_axes_point_opposite_ways_are_one_hole():
+    up = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(10, 10, -1), gp_Dir(0, 0, 1), gp_Dir(1, 0, 0)), 0.5, 20.0, math.pi).Shape()
+    down = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(10, 10, 19), gp_Dir(0, 0, -1), gp_Dir(1, 0, 0)), 0.5, 20.0, math.pi).Shape()
+    shape = BRepAlgoAPI_Cut(BRepAlgoAPI_Cut(_solid(0, 0, 0, 30, 20, 10), up).Shape(), down).Shape()
+    (found,) = small_holes(shape, tessellate_shape(shape)[0], LIMITS)
+    assert found.count == 1
+
+
+def test_holes_that_read_the_same_share_a_row():
+    p = _drilled(1.21, at=((5, 5),))
+    p.add(HoleFeature, p.sketch(10, points=[(10, 15)]), mm(1.24), extent=THROUGH)
+    (found,) = _small(p)
+    assert found.count == 2
+
+
 def test_two_holes_on_one_axis_in_two_walls_count_as_two():
     p = _side_view([(0, 0), (20, 0), (20, 20), (16, 20), (16, 4), (4, 4), (4, 20), (0, 20)])
     s = Sketch(id="h", name="h")
@@ -409,12 +611,16 @@ def test_the_hole_limit_can_be_changed():
     assert _small(_drilled(2.5), hole_mm=3.0) and _small(_drilled(1), hole_mm=0.8) == []
 
 
-def test_the_checks_are_fast_on_a_big_mesh():
-    n = 330
+def _round_mesh(n) -> PrintMesh:
+    """A ball of about 2 n * n triangles."""
     u, v = np.meshgrid(np.linspace(0, 1, n), np.linspace(0, 1, n), indexing="ij")
     ball = np.stack([40 * np.sin(np.pi * u) * np.cos(2 * np.pi * v), 40 * np.sin(np.pi * u) * np.sin(2 * np.pi * v), 40 * np.cos(np.pi * u)], axis=2)
     i = np.arange((n - 1) * n).reshape(n - 1, n)[:, :-1].ravel()
-    mesh = PrintMesh(ball.reshape(-1, 3), np.vstack([np.stack([i, i + n, i + n + 1], 1), np.stack([i, i + n + 1, i + 1], 1)]).astype(np.int32))
+    return PrintMesh(ball.reshape(-1, 3), np.vstack([np.stack([i, i + n, i + n + 1], 1), np.stack([i, i + n + 1, i + 1], 1)]).astype(np.int32))
+
+
+def test_the_checks_are_fast_on_a_big_mesh():
+    mesh = _round_mesh(330)
     assert len(mesh.triangles) > 200_000
     start = time.perf_counter()
     steep_overhangs(mesh, LIMITS)

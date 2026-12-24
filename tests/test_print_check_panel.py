@@ -247,6 +247,37 @@ def test_a_changed_limit_checks_again_and_is_remembered(window):
     assert panel.limits() == Limits() and len(panel.rows()) == 1
 
 
+def test_a_failure_is_forgotten_when_the_part_changes(window):
+    window.load_document(PartDocument(name="Empty"))
+    window.check_for_printing()
+    assert "no part" in window.print_panel.lbl_result.text()
+    _open(window, _box())
+    assert _is_forgotten(window) and "no part" not in window.print_panel.lbl_result.text()
+
+
+def test_a_size_typed_in_the_wrong_unit_gives_no_giant_wall_limit(window):
+    """0.8 typed on a part in inches is 20 mm: the check of all points that near to each other took 5 GB."""
+    window.settings.setValue("print_checks/wall_mm", 100.0)
+    from ui_desktop.print_check_panel import load_limits
+
+    assert load_limits(window.settings).wall_mm == Limits().wall_mm
+    _open(window, _rib(0.6))
+    window._cmb_units.setCurrentIndex(window._cmb_units.findData(Unit.INCH.value))
+    box = window.print_panel.box_wall
+    box.lineEdit().setText("0.8")
+    box.interpretText()
+    assert box.value() <= 5.0
+
+
+def test_the_arrows_of_the_small_limits_take_small_steps(window):
+    box = window.print_panel.box_wall
+    box.stepUp()
+    assert box.value() == pytest.approx(0.9)
+    window._cmb_units.setCurrentIndex(window._cmb_units.findData(Unit.INCH.value))
+    box.stepUp()
+    assert 0.9 < box.value() < 1.3
+
+
 def test_a_limit_changed_before_a_check_does_not_start_one(window):
     _open(window, _rib(0.6))
     window.print_panel.box_wall.setValue(0.9)

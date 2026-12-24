@@ -993,7 +993,7 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
 
     def _forget_print_check(self) -> None:
         """The part changes: what was found before is no longer true."""
-        if self.print_panel.has_result or self._print_problems:
+        if not self.print_panel.is_fresh:
             self._print_problems = []
             self.print_panel.forget()
             self.viewport.set_print_marks(np.zeros((0, 3, 3)), np.zeros((0, 3)))

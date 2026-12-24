@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from cad_core.units import Unit
+from cad_core.units import MM_PER_INCH, Unit
 from print_export.print_checks import Limits, Problem, problem_text
 from sketch_ingest.size_text import short_size
 from ui_desktop.length_box import LengthBox
@@ -34,19 +34,20 @@ ABOUT = (
 )
 _SETTINGS = "print_checks/"
 _GREY, _AMBER = "#9AA5B1", "#FFB74D"
-_SMALLEST_MM, _LARGEST_MM = 0.1, 2000.0
+_SMALLEST_MM = 0.1
+#: The largest value of each limit. A size typed in the wrong unit is no wall limit, and one would take a lot of memory
+_LARGEST = {"bed_x_mm": 2000.0, "bed_y_mm": 2000.0, "bed_z_mm": 2000.0, "wall_mm": 5.0, "overhang_deg": 89.0, "hole_mm": 10.0}
 
 
 def load_limits(settings: QSettings) -> Limits:
     """The limits used last on this computer; a common one for each that is missing or damaged."""
     values = {}
     for f in dataclasses.fields(Limits):
-        top = 89.0 if f.name == "overhang_deg" else _LARGEST_MM
         try:
             value = float(settings.value(_SETTINGS + f.name))  # type: ignore[arg-type]
         except (TypeError, ValueError):
             continue
-        if math.isfinite(value) and _SMALLEST_MM <= value <= top:
+        if math.isfinite(value) and _SMALLEST_MM <= value <= _LARGEST[f.name]:
             values[f.name] = value
     return Limits(**values)
 
@@ -87,12 +88,12 @@ class PrintCheckPanel(QWidget):
 
         group = QGroupBox("Your printer", self)
         form = QFormLayout(group)
-        self.box_bed = [self._length_box(group) for _ in range(3)]
+        self.box_bed = [self._length_box(group, name) for name in ("bed_x_mm", "bed_y_mm", "bed_z_mm")]
         for name, widget in zip(("Width (X):", "Depth (Y):", "Height (Z):"), self.box_bed):
             form.addRow(name, widget)
-        self.box_wall = self._length_box(group)
+        self.box_wall = self._length_box(group, "wall_mm")
         form.addRow("Thinnest wall:", self.box_wall)
-        self.box_hole = self._length_box(group)
+        self.box_hole = self._length_box(group, "hole_mm")
         form.addRow("Smallest hole:", self.box_hole)
         self.box_angle = QSpinBox(group)
         self.box_angle.setRange(1, 89)
@@ -107,14 +108,15 @@ class PrintCheckPanel(QWidget):
         row.addWidget(self.btn_common)
         form.addRow(row)
         box.addWidget(group)
+        self._small_steps()
         self._set_limits(limits)
         for widget in self._boxes():
             widget.valueChanged.connect(self.limits_changed)
 
     @staticmethod
-    def _length_box(parent: QWidget) -> LengthBox:
+    def _length_box(parent: QWidget, limit: str) -> LengthBox:
         box = LengthBox(lambda _unit: "", parent)
-        box.setRange(_SMALLEST_MM, _LARGEST_MM)
+        box.setRange(_SMALLEST_MM, _LARGEST[limit])
         return box
 
     def _boxes(self) -> tuple[QDoubleSpinBox | QSpinBox, ...]:
@@ -138,10 +140,20 @@ class PrintCheckPanel(QWidget):
         for widget in (*self.box_bed, self.box_wall, self.box_hole):
             with QSignalBlocker(widget):
                 widget.set_unit(unit)
+        self._small_steps()
         self._write_rows(self.list.currentRow())
+
+    def _small_steps(self) -> None:
+        for widget in (self.box_wall, self.box_hole):
+            widget.setSingleStep(0.1 if self._unit == Unit.MM else 0.005 * MM_PER_INCH)
 
     def rows(self) -> list[str]:
         return [self.list.item(i).text() for i in range(self.list.count())]
+
+    @property
+    def is_fresh(self) -> bool:
+        """Nothing was checked yet, so there is nothing to forget."""
+        return self.lbl_result.text() == ASK
 
     @property
     def has_result(self) -> bool:

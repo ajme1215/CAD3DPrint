@@ -33,6 +33,8 @@ CEILING_MM = 10.0
 #: The mesh of a round face leans a little more or less than the face itself
 ANGLE_SLACK_DEG = 1.0
 _LENGTH_SLACK_MM = 0.05
+_SAME_MM = 1e-3
+_LEVEL = 0.1  # an edge that rises less than this share of its length starts in one layer
 _ON_PLATE_MM = 0.05
 _BED_SLACK_MM = 0.01
 #: Two sides of a wall are about parallel; more than this and it is a wedge, whose edge is meant to be sharp
@@ -43,7 +45,6 @@ _SAME_PLACE_STEPS = 5.0  # a narrow thin strip has few points
 _JUST_INSIDE_MM = 1e-3
 #: Round walls that go this far around are a hole; the end of a slot goes half around, a pocket corner a quarter
 _HOLE_SHARE = 0.75
-_SAME_MM = 1e-3
 _ALONG_MM = 0.5  # distance of the points in which an edge is measured
 _ACROSS_MM = 0.7  # and an area
 
@@ -85,13 +86,14 @@ def problem_text(problem: Problem, length: Callable[[float], str]) -> str:
     size = length(problem.size_mm)
     support = "It may need supports, or lay the part on another side."
     if problem.kind == "turn":
-        return f"Fits if turned about {problem.turn_deg:g} degrees on the plate."
+        way = "" if problem.turn_deg == 90 else " clockwise" if problem.turn_deg < 0 else " counter-clockwise"
+        return f"Fits if turned about {abs(problem.turn_deg):g} degrees{way} on the plate, seen from above."
     if problem.kind in ("lay_down", "too_big"):
         part, bed = (" x ".join(length(v) for v in sizes) for sizes in (problem.part_mm, problem.bed_mm))
         what = f"The part is {part}, the printer has room for {bed}."
         if problem.kind == "lay_down":
             return f"Too big as it stands: {what} Laid on another side it fits."
-        return f"Too big: it does not fit in any position. {what} Make it smaller or in two parts."
+        return f"Too big: it does not fit, neither turned nor laid on another side. {what} Make it smaller or in two parts."
     if problem.kind == "ledge":
         return f"A steep overhang sticks out {size} with nothing under it. {support}"
     if problem.kind == "ceiling":
@@ -99,6 +101,8 @@ def problem_text(problem: Problem, length: Callable[[float], str]) -> str:
     if problem.kind == "air":
         return f"This place starts in the air, with nothing under it. {support}"
     if problem.kind == "thin":
+        if problem.size_mm < 0.05:
+            return f"This wall runs out to less than {length(0.1)} thick. Its edge may come out weak or not at all."
         return f"This wall is only about {size} thick. It may come out weak or not at all."
     if problem.kind == "hole":
         if problem.count == 1:
@@ -119,7 +123,8 @@ def _outline(points: np.ndarray) -> np.ndarray:
 
 
 def _turn_that_fits(points: np.ndarray, up: int, limits: Limits) -> int | None:
-    """Degrees to turn the part on the plate until it fits, standing with axis ``up`` upwards; ``None`` when it never does."""
+    """Degrees to turn the part on the plate until it fits, counter-clockwise seen from above (less than 0: clockwise), standing
+    with axis ``up`` upwards; ``None`` when it never does."""
     if np.ptp(points[:, up]) > limits.bed_z_mm + _BED_SLACK_MM:
         return None
     flat = _outline(points[:, [i for i in range(3) if i != up]])
@@ -129,8 +134,11 @@ def _turn_that_fits(points: np.ndarray, up: int, limits: Limits) -> int | None:
     fits = np.nonzero((wide <= limits.bed_x_mm + _BED_SLACK_MM) & (deep <= limits.bed_y_mm + _BED_SLACK_MM))[0]
     if not len(fits):
         return None
-    run = fits[: int(np.argmin(np.append(np.diff(fits) == 1, False))) + 1]  # the first angles in a row
-    return 0 if run[0] == 0 else int(run[len(run) // 2])
+    if fits[0] == 0:
+        return 0
+    # the middle of each row of angles that fit; half a turn more is the same, so the shorter way round
+    middles = [int(run[len(run) // 2]) for run in np.split(fits, np.nonzero(np.diff(fits) > 1)[0] + 1)]
+    return min((m if m <= 90 else m - 180 for m in middles), key=abs)
 
 
 def _printer_box(points: np.ndarray, limits: Limits) -> tuple[np.ndarray, ...]:
@@ -205,17 +213,124 @@ def _along(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     return a[of] + (b - a)[of] * (k / (count[of] - 1))[:, None], of
 
 
-def _reach(held: np.ndarray, free_a: np.ndarray, free_b: np.ndarray) -> float:
-    """The farthest a free edge is from what holds the area up, measured across that edge and seen from above."""
-    size = np.linalg.norm(free_b - free_a, axis=1)
-    upright = size <= 1e-6
-    free_a, free_b, size = free_a[~upright], free_b[~upright], size[~upright]
-    if not len(size):
-        return 0.0
-    points, of = _along(free_a, free_b)
-    to = held[cKDTree(held).query(points)[1]] - points
-    way = ((free_b - free_a) / size[:, None])[of]
-    return float(np.abs(to[:, 0] * way[:, 1] - to[:, 1] * way[:, 0]).max())
+def _unheld(points: np.ndarray, free: np.ndarray, is_held: np.ndarray, held: cKDTree) -> tuple[float, float]:
+    """(longest ledge, widest bridge) along the edges ``free`` ((K, 2) corner numbers) that have nothing below them, seen from above.
+
+    A run of such edges from one held corner to another that stays near the straight line between them is a bridge: filament is
+    pulled across. Every other one is the rim of a ledge, as long as its farthest point is from what holds it.
+    ``held``: points on what holds the area up; ``is_held``: the corners that lie on it.
+    """
+    ledge = bridge = 0.0
+    if not len(free):
+        return ledge, bridge
+    end = is_held[free]
+    # a run stops at a held corner, so there each edge gets a corner of its own
+    own = np.where(end, len(points) + np.arange(free.size).reshape(-1, 2), free)
+    corner = np.unique(own, return_inverse=True)[1].reshape(-1, 2)
+    run_of = _joined(corner, int(corner.max()) + 1)[corner[:, 0]]
+    spots, of = _along(points[free[:, 0], :2], points[free[:, 1], :2])
+    far = held.query(spots)[0]
+    for run in np.unique(run_of[of[far > LEDGE_MM + _LENGTH_SLACK_MM]]):
+        mine, ends = run_of[of] == run, np.unique(free[run_of == run][end[run_of == run]])
+        if len(ends) == 2:
+            start, line = points[ends[0], :2], points[ends[1], :2] - points[ends[0], :2]
+            along = np.clip((spots[mine] - start) @ line / max(float(line @ line), 1e-12), 0.0, 1.0)
+            if np.linalg.norm(spots[mine] - start - along[:, None] * line, axis=1).max() <= LEDGE_MM + _LENGTH_SLACK_MM:
+                bridge = max(bridge, float(np.linalg.norm(line)))
+                continue
+        ledge = max(ledge, float(far[mine].max()))
+    return ledge, bridge
+
+
+def _ledge_or_ceiling(ledge: float, ceiling: float, marks: np.ndarray) -> list[Problem]:
+    if ledge > LEDGE_MM + _LENGTH_SLACK_MM:
+        return [Problem("ledge", ledge, areas=marks)]
+    if ceiling > CEILING_MM + 2.0 * _LENGTH_SLACK_MM:
+        return [Problem("ceiling", ceiling, areas=marks)]
+    return []
+
+
+@dataclass(frozen=True, slots=True)
+class _Edges:
+    """The edges of a closed mesh, each once, with its two triangles."""
+
+    ends: np.ndarray  # (E, 2) corner numbers
+    sides: np.ndarray  # (E, 2) triangle numbers
+    rise: np.ndarray  # (E, 2) how far each triangle goes up from the edge, straight away from it; down is negative
+
+
+def _edges(points: np.ndarray, tris: np.ndarray) -> _Edges:
+    edges = np.sort(np.vstack([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]]), axis=1)
+    of, third = np.tile(np.arange(len(tris)), 3), np.concatenate([tris[:, 2], tris[:, 0], tris[:, 1]])
+    order = np.lexsort((edges[:, 1], edges[:, 0]))
+    edges, of, third = edges[order], of[order], third[order]
+    first = np.nonzero((edges[1:] == edges[:-1]).all(axis=1))[0]
+    ends, pair = edges[first], np.stack([first, first + 1], axis=1)
+    start, way = points[ends[:, 0]], points[ends[:, 1]] - points[ends[:, 0]]
+    way /= np.maximum(np.linalg.norm(way, axis=1), 1e-300)[:, None]
+    # not simply the height of the third corner: on a round end face that is often the bottom of the circle, far to the side
+    out = points[third[pair]] - start[:, None]
+    rise = out[:, :, 2] - np.einsum("ijk,ik->ij", out, way) * way[:, None, 2]
+    return _Edges(ends, of[pair], rise)
+
+
+def _starts_in_the_air(points: np.ndarray, tris: np.ndarray, shape: _Triangles, edges: _Edges, steep: np.ndarray, on_plate: np.ndarray) -> list[Problem]:
+    """Points and level edges that hang down although no face beside them is steep: a bar standing on its edge, the tip of a hook."""
+    down = shape.normals[:, 2] <= 1e-6
+    high = points[edges.ends[:, 1], 2] - points[edges.ends[:, 0], 2]
+    long = np.linalg.norm(points[edges.ends[:, 1], :2] - points[edges.ends[:, 0], :2], axis=1)
+    ridge = (
+        (edges.rise > _SAME_MM).all(axis=1) & (down & ~steep)[edges.sides].all(axis=1)
+        & (np.abs(high) <= _LEVEL * long) & ~on_plate[edges.ends].all(axis=1)
+    )
+    has_lower = np.zeros(len(points), dtype=bool)  # a corner from which some edge goes down
+    has_lower[edges.ends[high > _SAME_MM, 1]] = True
+    has_lower[edges.ends[high < -_SAME_MM, 0]] = True
+    # a tip: every edge goes up from it, and every face beside it looks down
+    tip = ~on_plate & ~has_lower
+    tip[edges.ends[ridge | (np.abs(high) <= _SAME_MM)]] = False
+    tip[tris[~down | steep]] = False
+    tip[np.setdiff1d(np.arange(len(points)), tris)] = False
+    if not ridge.any() and not tip.any():
+        return []
+
+    n = len(points)
+    beside = coo_matrix((np.ones(len(edges.ends)), edges.ends.T), shape=(n, n)).tocsr()
+    beside = (beside + beside.T).tocsr()
+
+    def is_held_near(corners: np.ndarray) -> bool:
+        """Material goes down lower than ``corners`` within the reach of a ledge."""
+        low, middle = points[corners, 2].min() - _SAME_MM, points[corners, :2]
+        seen, todo = set(corners.tolist()), corners.tolist()
+        while todo:
+            at = todo.pop()
+            for other in beside.indices[beside.indptr[at] : beside.indptr[at + 1]].tolist():
+                if points[other, 2] < low:
+                    return True
+                if other not in seen and np.linalg.norm(middle - points[other, :2], axis=1).min() <= LEDGE_MM + _LENGTH_SLACK_MM:
+                    seen.add(other)
+                    todo.append(other)
+        return False
+
+    found = []
+    ridges = edges.ends[ridge]
+    ridge_of = _joined(ridges, n)[ridges[:, 0]] if len(ridges) else np.zeros(0, dtype=int)
+    is_held = on_plate.copy()  # or some other edge goes down from there
+    is_held[edges.ends[~ridge & (high > _SAME_MM), 1]] = True
+    is_held[edges.ends[~ridge & (high < -_SAME_MM), 0]] = True
+    for r in np.unique(ridge_of):
+        mine = ridges[ridge_of == r]
+        corners = np.unique(mine)
+        marks = shape.corners[np.unique(edges.sides[ridge][ridge_of == r])]
+        held = corners[is_held[corners]]
+        if len(held):
+            found += _ledge_or_ceiling(*_unheld(points, mine, is_held, cKDTree(points[held, :2])), marks)
+        elif not is_held_near(corners):
+            found.append(Problem("air", areas=marks))
+    for corner in np.nonzero(tip)[0]:
+        if not is_held_near(np.array([corner])):
+            found.append(Problem("air", areas=shape.corners[(tris == corner).any(axis=1)]))
+    return found
 
 
 def steep_overhangs(mesh: PrintMesh, limits: Limits) -> list[Problem]:
@@ -223,51 +338,43 @@ def steep_overhangs(mesh: PrintMesh, limits: Limits) -> list[Problem]:
     shape, tris = _triangles(mesh), np.asarray(mesh.triangles)
     points = np.asarray(mesh.vertices, dtype=float)
     on_plate = points[:, 2] < points[:, 2].min() + _ON_PLATE_MM
-    lean = math.radians(min(limits.overhang_deg + ANGLE_SLACK_DEG, 90.0))
+    lean = math.radians(min(limits.overhang_deg + ANGLE_SLACK_DEG, 89.0))  # a level ceiling is steep at any limit
     steep = (shape.normals[:, 2] < -math.sin(lean)) & ~on_plate[tris].all(axis=1)
+    edges = _edges(points, tris)
+    air = _starts_in_the_air(points, tris, shape, edges, steep, on_plate)
     if not steep.any():
-        return []
+        return air
 
-    # every edge with its two triangles, and the corner of each triangle that is not on the edge
-    edges = np.sort(np.vstack([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]]), axis=1)
-    of, third = np.tile(np.arange(len(tris)), 3), np.concatenate([tris[:, 2], tris[:, 0], tris[:, 1]])
-    order = np.lexsort((edges[:, 1], edges[:, 0]))
-    edges, of, third = edges[order], of[order], third[order]
-    first = np.nonzero((edges[1:] == edges[:-1]).all(axis=1))[0]
-    a, b = of[first], of[first + 1]
-    area_of = _joined(np.stack([a, b], axis=1)[steep[a] & steep[b]], len(tris))
-
+    a, b = edges.sides.T
+    area_of = _joined(edges.sides[steep[a] & steep[b]], len(tris))
     border = steep[a] != steep[b]
-    edge = edges[first][border]
+    edge = edges.ends[border]
     inside = np.where(steep[a], a, b)[border]
-    beyond = np.where(steep[a], third[first + 1], third[first])[border]  # the corner of the neighbour
-    z = points[:, 2]
-    holds = (z[beyond] < z[edge].min(axis=1) - 1e-3) | on_plate[edge].all(axis=1)  # material goes down from here
+    beyond = np.where(steep[a], edges.rise[:, 1], edges.rise[:, 0])[border]
+    holds = (beyond < -_SAME_MM) | on_plate[edge].all(axis=1)  # material goes down from here
 
     picked = np.nonzero(steep)[0]
     spots, spot_of = _spread(_Triangles(shape.corners[picked], shape.normals[picked], shape.areas[picked]), _ACROSS_MM)
     spot_area = area_of[picked[spot_of]]
     found = []
+    is_held = on_plate.copy()
     for area in np.unique(area_of[picked]):
         mine = picked[area_of[picked] == area]
         at_border = area_of[inside] == area
         corners = np.unique(tris[mine])
-        held = np.vstack([
-            _along(points[edge[at_border & holds, 0]], points[edge[at_border & holds, 1]])[0], points[corners[on_plate[corners]]],
-        ])[:, :2]
         marks = shape.corners[mine]
+        holding = edge[at_border & holds]
+        held = np.vstack([_along(points[holding[:, 0]], points[holding[:, 1]])[0], points[corners[on_plate[corners]]]])[:, :2]
         if not len(held):
             found.append(Problem("air", areas=marks))
             continue
-        free = edge[at_border & ~holds]
-        ledge = _reach(held, points[free[:, 0]][:, :2], points[free[:, 1]][:, :2])
+        near = cKDTree(held)
+        is_held[holding] = True
+        ledge, bridge = _unheld(points, edge[at_border & ~holds], is_held, near)
+        is_held[holding] = on_plate[holding]
         inner = np.vstack([spots[spot_area == area], points[corners]])[:, :2]
-        ceiling = 2.0 * float(cKDTree(held).query(inner)[0].max())
-        if ledge > LEDGE_MM + _LENGTH_SLACK_MM:
-            found.append(Problem("ledge", ledge, areas=marks))
-        elif ceiling > CEILING_MM + 2.0 * _LENGTH_SLACK_MM:
-            found.append(Problem("ceiling", ceiling, areas=marks))
-    return found
+        found += _ledge_or_ceiling(ledge, max(bridge, 2.0 * float(near.query(inner)[0].max())), marks)
+    return found + air
 
 
 # ---- Thin walls ----------------------------------------------------------------------------------------
@@ -385,11 +492,11 @@ def small_holes(shape: TopoDS_Shape, display: DisplayMesh, limits: Limits) -> li
     """Round, straight holes narrower than ``limits.hole_mm``, one row for each width. ``display``: the mesh of ``shape``."""
     by_width: dict[float, list[list[_RoundWall]]] = {}
     for hole in _holes_of(_round_walls(shape, limits.hole_mm)):
-        by_width.setdefault(round(2.0 * hole[0].radius, 3), []).append(hole)
+        by_width.setdefault(round(2.0 * hole[0].radius, 1), []).append(hole)
     corners = display.vertices[display.triangles]
     return [
-        Problem("hole", width, count=len(holes), areas=corners[np.isin(display.face_ids, [w.face for h in holes for w in h])])
-        for width, holes in sorted(by_width.items())
+        Problem("hole", min(2.0 * h[0].radius for h in holes), count=len(holes), areas=corners[np.isin(display.face_ids, [w.face for h in holes for w in h])])
+        for _width, holes in sorted(by_width.items())
     ]
 
 

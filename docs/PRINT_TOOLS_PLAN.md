@@ -1,6 +1,6 @@
 # Print tools: print checks, text, threads (roadmap stage 4)
 
-**State: plan, challenged. Only part 1 (print checks) is built now; then the owner tests before text and threads.**
+**State (2026-12-24): part 1 (print checks) is built and reviewed on the branch `print-tools`. The owner tests it before text and threads are started.**
 
 ## 1. Print checks (built first)
 **What the owner gets:** Tools > **Check for Printing** opens a panel. Every problem is one row in plain words, and is marked in red on the part. Click a
@@ -9,7 +9,7 @@ row: that place lights up, also through the part. The part itself is never chang
 | Check | A row when | How it is found |
 |---|---|---|
 | Too big for the printer | the part does not fit the build space as it stands | turned on the plate in steps of 1 degree, then laid on its other sides. If turning is enough, that is a note and not a problem |
-| Steep overhang | a face looks down, leans out more than 45 degrees, and reaches too far from what holds it up: a ledge of more than 2 mm, a ceiling of more than 10 mm between its walls, or a start in the air | triangles of the mesh, joined into one area per place |
+| Steep overhang | a face looks down, leans out more than 45 degrees, and reaches too far from what holds it up: a ledge of more than 2 mm, a ceiling of more than 10 mm between its walls, or a start in the air, also of a point or a level edge | triangles of the mesh, joined into one area per place. A free edge held at both ends is a bridge, any other one the rim of a ledge |
 | Thin wall | less than 0.8 mm of material between two nearly parallel faces | a point about every millimeter of the surface, and a short line from there into the part. Shown as dots, because a flat face is only two big triangles |
 | Hole too small | a round, straight hole narrower than 1.5 mm | round inside faces of the exact part |
 
@@ -37,6 +37,14 @@ owner, supports.
 - The limit for holes was 2 mm, which marked the program's own M2 tap hole of 1.6 mm. So: 1.5 mm.
 - Round walls exactly on the limit measure up to 0.025 mm thin on the mesh. So: 0.05 mm slack.
 - Known misses: a flat ledge of 2 mm may droop; walls of 0.75 to 0.8 mm are not listed.
+
+### What the review of the finished checks changed (fresh subagent, 2026-12-24)
+- Round pegs out of a wall were missed or called a ceiling; pointed ledges were too short; small pockets in a side face were false alarms.
+- A bar standing on its edge and a pointed hook tip in the air were missed, because none of their faces is steep.
+- The turn note now says which way. A failure message is forgotten too when the part changes.
+- The wall limit goes up to 5 mm: 20 mm (0.8 typed on a part in inches) took 5 GB of memory.
+- Left as it is: a long thin rod that only fits leaning is called too big; each arm of a star gets its own row; while the body is hidden the rows are listed, but
+  nothing lights up; a round bottom edge of about 4 mm is listed (it sticks out 2.3 mm).
 
 ## 2. Raised and cut text (after the owner's test)
 - A feature like the others: click a flat face, type the text, height of the letters, raised or cut, depth, position, angle. Preview, OK, undo, save.
