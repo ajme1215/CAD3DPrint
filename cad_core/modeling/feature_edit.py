@@ -38,11 +38,7 @@ from typing import Any, Sequence
 import numpy as np
 from OCP.BRepGProp import BRepGProp
 from OCP.GProp import GProp_GProps
-from OCP.BRep import BRep_Tool
-from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
-from OCP.TopExp import TopExp
-from OCP.TopoDS import TopoDS, TopoDS_Shape
-from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape
+from OCP.TopoDS import TopoDS_Shape
 
 import cad_core.modeling.edge_refs as _edge_refs_mod
 from cad_core.modeling.document import BuildResult, FeatureBuildStatus, PartDocument
@@ -444,25 +440,6 @@ def kind_of(feat: Feature | None) -> str | None:
     return None
 
 
-def _usable_edge_indices(shape: TopoDS_Shape) -> list[int]:
-    """Edges (``get_indexed_edges`` order) bounding two different faces and not degenerated: no seam edge (one
-    face on both sides) or collapsed edge. Fallback when ``edge_refs.pickable_edge_indices`` is not there."""
-
-    ef_map = TopTools_IndexedDataMapOfShapeListOfShape()
-    TopExp.MapShapesAndAncestors_s(shape, TopAbs_EDGE, TopAbs_FACE, ef_map)
-    out: list[int] = []
-    for i, edge in enumerate(get_indexed_edges(shape)):
-        if BRep_Tool.Degenerated_s(edge) or not ef_map.Contains(edge):
-            continue
-        faces: list[Any] = []
-        for f in ef_map.FindFromKey(edge):
-            if not any(f.IsSame(g) for g in faces):
-                faces.append(f)
-        if len(faces) >= 2 and not BRep_Tool.IsClosed_s(edge, TopoDS.Face_s(faces[0])):
-            out.append(i)
-    return out
-
-
 def _next_sketch_id(doc: PartDocument, taken: Sequence[str] = ()) -> str:
     ids = {f.id for f in doc.features} | set(taken)
     n = sum(1 for f in doc.features if isinstance(f, SketchFeature)) + 1
@@ -757,8 +734,7 @@ class SolidFeatureSession:
             if shape is None:
                 self._pickable = []
             else:
-                fn = getattr(_edge_refs_mod, "pickable_edge_indices", None)
-                self._pickable = list(fn(shape)) if fn is not None else _usable_edge_indices(shape)
+                self._pickable = list(_edge_refs_mod.pickable_edge_indices(shape))
         return list(self._pickable)
 
     def _active_body_name(self) -> str:

@@ -262,7 +262,9 @@ def _tokens(text: str) -> list[_Node | str]:
         at = m.end()
         if m.group("number"):
             number = re.sub(r"\s*/\s*", "/", " ".join(m.group("number").split())).replace(",", ".")
-            unit = _UNIT_WORDS[m.group("unit").lower()] if m.group("unit") else ""
+            unit = _UNIT_WORDS.get(m.group("unit").lower()) if m.group("unit") else ""
+            if unit is None:  # a Turkish i counts as one in a pattern
+                raise FormulaError(f"'{m.group('unit')}' is not a unit used here: use mm, cm or in")
             found.append(_Num(number, _number(number), unit))
         elif m.group("name"):
             if m.group("name").lower() in _OTHER_UNITS or m.group("name").lower() in _UNIT_WORDS:

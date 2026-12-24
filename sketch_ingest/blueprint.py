@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from itertools import combinations
 from pathlib import Path
 
+from cad_core.files import replacing
 from cad_core.units import Length, Unit
 from sketch_ingest.contracts import (
     DimensionBinding,
@@ -478,7 +479,9 @@ class DrawingBlueprint:
     def save(self, path: str | Path) -> Path:
         dest = Path(path)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(self.to_json(indent=2), encoding="utf-8")
+        text = self.to_json(indent=2)
+        with replacing(dest) as part:
+            part.write_text(text, encoding="utf-8")
         return dest
 
     @classmethod

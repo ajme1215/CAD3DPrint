@@ -629,9 +629,9 @@ def test_an_unchanged_shell_is_not_worked_out_again(monkeypatch):
     from cad_core.tessellation import tessellate_shape
 
     calls = []
-    real = shell_ops._try_shell
+    real = shell_ops._in_helper
     monkeypatch.setattr(shell_ops, "_remembered", type(shell_ops._remembered)())
-    monkeypatch.setattr(shell_ops, "_try_shell", lambda *a: calls.append(1) or real(*a))
+    monkeypatch.setattr(shell_ops, "_in_helper", lambda *a: calls.append(1) or real(*a))
     doc = _rounded_plate("ALL_EDGES", 2.0)
     s = _shelled(doc, 1.0, z=10.0)
     s.update()

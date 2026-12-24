@@ -15,6 +15,7 @@ from OCP.BRepGProp import BRepGProp
 from OCP.GProp import GProp_GProps
 from OCP.TopoDS import TopoDS_Face, TopoDS_Shape
 
+from cad_core.files import replacing
 from cad_core.modeling.features import (
     BooleanFeature,
     BooleanOp,
@@ -82,6 +83,9 @@ from cad_core.sketch.wire_builder import sketch_to_faces
 from cad_core.units import Angle, DocumentUnits, Length
 
 _log = logging.getLogger(__name__)
+
+#: Larger numbers (mm, degrees, counts) in a file are damage, not a part
+MAX_NUMBER = 1e7
 
 _FEATURE_KINDS: dict[type, str] = {
     SketchFeature: "sketch",
@@ -272,6 +276,7 @@ class PartDocument:
             warning = ""
             try:
                 if isinstance(feat, SketchFeature):
+                    last_origin = feat.plane.origin_mm
                     if feat.face_ref is not None:
                         # unresolvable: keep the last resolved plane (``feat.plane``; the pick-time plane in a file
                         # that never resolved)
@@ -279,7 +284,7 @@ class PartDocument:
                             feat.face_ref, idx, index_of, built_ok, descriptors, feat.plane, "the last known plane"
                         )
                     if feat.origin_ref is not None:
-                        feat.plane, note = self._measured_from(feat, idx, index_of, built_ok, descriptors)
+                        feat.plane, note = self._measured_from(feat, last_origin, idx, index_of, built_ok, descriptors)
                         warning = "; ".join(w for w in (warning, note) if w)
                     solve_res = feat.sketch.solve()
                     if not solve_res.is_valid:
@@ -814,13 +819,16 @@ class PartDocument:
             raise FeatureError(f"Could not follow its face ({detail[:120]})") from exc
 
     def _measured_from(
-        self, feat: SketchFeature, idx: int, index_of: dict[str, int], built_ok: set[str],
-        descriptors: dict[str, list[FaceMatcher]],
+        self, feat: SketchFeature, last_origin: tuple[float, float, float], idx: int, index_of: dict[str, int],
+        built_ok: set[str], descriptors: dict[str, list[FaceMatcher]],
     ) -> tuple[SketchPlane, str]:
-        """(plane, warning): the plane of ``feat`` with its origin moved, in the plane, onto the face of ``origin_ref``."""
+        """(plane, warning): the plane of ``feat`` with its origin moved, in the plane, onto the face of ``origin_ref``.
+
+        ``last_origin`` lies on that face where it was in the last rebuild: it counts when the face is gone."""
         assert feat.origin_ref is not None
+        last_place = dataclasses.replace(feat.origin_ref.fallback_plane, origin_mm=last_origin)
         face, warning = self._follow_face_ref(
-            feat.origin_ref, idx, index_of, built_ok, descriptors, feat.origin_ref.fallback_plane, "its last known place",
+            feat.origin_ref, idx, index_of, built_ok, descriptors, last_place, "its last known place",
         )
         plane = feat.plane
         across = sum(a * b for a, b in zip(face.normal, plane.normal))
@@ -912,10 +920,21 @@ class PartDocument:
     def save_json(self, path: str | Path) -> Path:
         out = Path(path)
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
+        text = json.dumps(self.to_dict(), indent=2, allow_nan=False)
+        with replacing(out) as part, part.open("w", encoding="utf-8") as file:
+            file.write(text)
         return out
 
     @classmethod
     def load_json(cls, path: str | Path) -> PartDocument:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        def number(text: str) -> float:
+            value = float(text)
+            if not abs(value) < MAX_NUMBER:  # also NaN; the kernel crashes on these
+                raise ValueError(f"The file is damaged: {text} is not a number a part can have")
+            return value
+
+        data = json.loads(
+            Path(path).read_text(encoding="utf-8"), parse_float=number, parse_constant=number,
+            parse_int=lambda text: int(number(text)),
+        )
         return cls.from_dict(data)

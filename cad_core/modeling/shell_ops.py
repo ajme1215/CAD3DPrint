@@ -8,7 +8,7 @@ the wall - and cuts openings that keep a full wall around them. Every result is 
 from __future__ import annotations
 
 import hashlib
-import io
+import logging
 import math
 from collections import OrderedDict
 from typing import Iterator, Sequence
@@ -27,7 +27,6 @@ from OCP.BRepOffset import BRepOffset_Mode
 from OCP.BRepLib import BRepLib
 from OCP.BRepOffsetAPI import BRepOffsetAPI_MakeOffsetShape, BRepOffsetAPI_MakeThickSolid
 from OCP.BRepPrimAPI import BRepPrimAPI_MakePrism
-from OCP.BRepTools import BRepTools
 from OCP.GeomAbs import (
     GeomAbs_Arc,
     GeomAbs_C0,
@@ -44,10 +43,13 @@ from OCP.TopExp import TopExp_Explorer
 from OCP.TopoDS import TopoDS, TopoDS_Compound, TopoDS_Face, TopoDS_Shape
 from OCP.gp import gp_Pnt, gp_Trsf, gp_Vec
 
+from cad_core.modeling import shell_worker
 from cad_core.modeling.copy_ops import _combine, _shape_list, _volume, moved
 from cad_core.modeling.errors import FeatureError
 from cad_core.modeling.operations import get_indexed_faces
 from cad_core.tessellation import tessellate_shape
+
+_log = logging.getLogger("cad3dprint.shell")
 
 #: The walls may be this much (mm) thinner than asked for before the result is refused
 WALL_TOL_MM = 1e-3
@@ -351,24 +353,26 @@ def _runs_smoothly_on(solid: TopoDS_Shape, open_faces: Sequence[TopoDS_Face]) ->
     return False
 
 
-def _try_shell(solid: TopoDS_Shape, open_faces: Sequence[TopoDS_Face], thickness_mm: float) -> TopoDS_Shape | None:
-    """The hollowed solid, or None when no way gives a real shell."""
+def _try_shell(
+    solid: TopoDS_Shape, open_faces: Sequence[TopoDS_Face], thickness_mm: float, kernel_ways: bool = True
+) -> TopoDS_Shape | None:
+    """The hollowed solid, or None when no way gives a real shell. ``kernel_ways``: try the kernel's own shells too."""
     faces = [f for f in get_indexed_faces(solid) if not any(f.IsSame(o) for o in open_faces)]
     if not faces:
         return None
     kept = _compound(faces)
     # a sharp inner corner may be up to 1.5 walls away from the outside
     deep = _deep_points(solid, kept, 1.5 * thickness_mm)
-    smooth = _runs_smoothly_on(solid, open_faces)
+    by_kernel = kernel_ways and not _runs_smoothly_on(solid, open_faces)
 
     def ways() -> Iterator[TopoDS_Shape]:
-        if not smooth:
+        if by_kernel:
             yield from _kernel_shell(solid, open_faces, thickness_mm, False)
         try:
             yield from _shell_by_parts(solid, open_faces, thickness_mm)
         except Exception:  # a kernel failure: the next way
             pass
-        if not smooth:
+        if by_kernel:
             yield from _kernel_shell(solid, open_faces, thickness_mm, True)
 
     for result in ways():
@@ -383,16 +387,32 @@ def _try_shell(solid: TopoDS_Shape, open_faces: Sequence[TopoDS_Face], thickness
 _remembered: OrderedDict[tuple[str, tuple[int, ...], float], TopoDS_Shape | None] = OrderedDict()
 
 
+_NO_HELPER = object()
+
+
+def _in_helper(body: bytes, opened: Sequence[int], thickness_mm: float) -> TopoDS_Shape | None | object:
+    """``_try_shell`` in a process of its own, where a crash of the kernel does no harm; ``_NO_HELPER`` when there is none."""
+    for kernel_ways in (True, False):  # it is mostly the kernel's own shell that crashes
+        try:
+            return shell_worker.ask(body, opened, thickness_mm, kernel_ways=kernel_ways)
+        except shell_worker.HelperCrashed:
+            continue
+        except shell_worker.NoHelper as exc:
+            _log.warning("Shell without a helper process: %s", exc)
+            return _NO_HELPER
+    return None
+
+
 def _shell_of(solid: TopoDS_Shape, open_faces: Sequence[TopoDS_Face], thickness_mm: float) -> TopoDS_Shape | None:
     """``_try_shell``, worked out once for the same body, faces and thickness."""
-    text = io.BytesIO()
-    BRepTools.Write_s(solid, text)
+    text = shell_worker.as_text(solid)
     opened = tuple(i for i, f in enumerate(get_indexed_faces(solid)) if any(f.IsSame(o) for o in open_faces))
-    key = (hashlib.sha256(text.getvalue()).hexdigest(), opened, float(thickness_mm))
+    key = (hashlib.sha256(text).hexdigest(), opened, float(thickness_mm))
     if key in _remembered:
         _remembered.move_to_end(key)
     else:
-        _remembered[key] = _try_shell(solid, open_faces, thickness_mm)
+        result = _in_helper(text, opened, thickness_mm)
+        _remembered[key] = _try_shell(solid, open_faces, thickness_mm) if result is _NO_HELPER else result  # type: ignore[assignment]
         if len(_remembered) > REMEMBER:
             _remembered.popitem(last=False)
     result = _remembered[key]

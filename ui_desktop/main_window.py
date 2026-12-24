@@ -1143,11 +1143,16 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         )
         if not path:
             return
+        open_part = self.document
         try:
             doc = PartDocument.load_json(path)
             self.load_document(doc)
         except Exception as exc:
             log_handled_exception(f"Open project failed: {path}")
+            if self.document is not open_part:  # the part that was open stays open, with its Undo steps
+                self.document = open_part
+                self._cmb_units.setCurrentIndex(self._cmb_units.findData(open_part.units.display_unit.value))
+                self.rebuild_document(reset_camera=True)
             QMessageBox.critical(self, "Open Failed", str(exc))
 
     def _save_project(self) -> None:
