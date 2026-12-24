@@ -180,6 +180,10 @@ class DocumentSnapshot:
     links: SizeLinks = field(default_factory=SizeLinks, compare=False)
 
 
+#: The origin planes as they are seen from the front of the part
+PLANE_WORDS = {"XY": "Top (XY)", "XZ": "Front (XZ)", "YZ": "Side (YZ)"}
+
+
 class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindow):
     """Standalone parametric CAD main window."""
 
@@ -483,7 +487,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         sketch_menu = menubar.addMenu("&Sketch")
         self._act_new_sketch: dict[str, QAction] = {}
         for plane_name in DATUM_PLANES:
-            act = QAction(command_icon("sketch"), f"New Sketch on {plane_name} Plane", self)
+            act = QAction(command_icon("sketch"), f"New Sketch on {plane_name} Plane ({PLANE_WORDS[plane_name].split()[0].lower()})", self)
             act.triggered.connect(lambda _=False, pn=plane_name: self.start_sketch_on_plane(pn))
             sketch_menu.addAction(act)
             self._act_new_sketch[plane_name] = act
@@ -623,7 +627,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         sk_tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.start_sketch_toolbar = sk_tb
         for plane_name, act in self._act_new_sketch.items():
-            tb_act = QAction(command_icon("sketch"), f"Sketch {plane_name}", self)
+            tb_act = QAction(command_icon("sketch"), f"Sketch {PLANE_WORDS[plane_name]}", self)
             tb_act.setToolTip(act.text())
             tb_act.triggered.connect(act.trigger)
             sk_tb.addAction(tb_act)
@@ -699,10 +703,10 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         sk.add_action("select", ta[SELECT])
         sk.add_action("look_at", self.act_look_at)
         sk.add_action("grid_snap", self.act_grid_snap)
+        for key, act in (("delete", tb_del), ("undo", tb_undo), ("redo", tb_redo)):
+            sk.add_action(key, act)
         sk.add_action("finish", self.act_finish_sketch)
         sk.add_action("cancel", self.act_cancel_sketch)
-        for key, act in (("undo", tb_undo), ("redo", tb_redo), ("delete", tb_del)):
-            sk.add_action(key, act, icon_only=True)
         # names kept from the 3A toolbars: the panel, and its Constrain group
         self.sketch_toolbar = rb
         self.constraint_toolbar = constrain
@@ -751,7 +755,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         tools_menu.addAction(self.act_print_check)
         self._add_stand_actions(tools_menu)
         self._sketch_locked.append(self.act_print_check)
-        act_validate = QAction(command_icon("mesh_check"), "Check the Mesh (Closed, No Holes)...", self)
+        act_validate = QAction(command_icon("mesh_check"), "Check the Export File...", self)
         act_validate.triggered.connect(self._show_validation_dialog)
         tools_menu.addAction(act_validate)
 
@@ -783,7 +787,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         )
         tb.addWidget(self._cmb_display)
 
-        tb.addWidget(QLabel(" Click picks: ", self))
+        tb.addWidget(QLabel(" Pick: ", self))
         self._cmb_pick = QComboBox(self)
         self._cmb_pick.addItem("Edges and faces", "auto")
         self._cmb_pick.addItem("Only faces", "face")
@@ -813,25 +817,26 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         self.act_tb_drawing_studio.triggered.connect(self._open_drawing_studio_dialog)
         tb.addAction(self.act_tb_drawing_studio)
 
-        act_tb_import = QAction(command_icon("photo"), "Import Sketch (no AI)", self)
+        act_tb_import = QAction(command_icon("photo"), "Import Sketch", self)
         act_tb_import.triggered.connect(self._open_sketch_import_dialog)
+        act_tb_import.setToolTip("Read a paper sketch without AI (Ctrl+I)")
         tb.addAction(act_tb_import)
 
-        act_tb_val = QAction(command_icon("print_check"), "Check Mesh", self)
+        act_tb_val = QAction(command_icon("mesh_check"), "Check Export", self)
         act_tb_val.triggered.connect(self._show_validation_dialog)
         tb.addAction(act_tb_val)
 
-        act_tb_3mf = QAction(command_icon("export"), "3MF", self)
+        act_tb_3mf = QAction(command_icon("export"), "Export 3MF", self)
         act_tb_3mf.triggered.connect(lambda: self._export_dialog("3mf"))
         act_tb_3mf.setToolTip("Export for the slicer (3MF, in mm)")
         tb.addAction(act_tb_3mf)
 
-        act_tb_stl = QAction(command_icon("export"), "STL", self)
+        act_tb_stl = QAction(command_icon("export"), "Export STL", self)
         act_tb_stl.triggered.connect(lambda: self._export_dialog("stl"))
         act_tb_stl.setToolTip("Export for the slicer (STL, in mm)")
         tb.addAction(act_tb_stl)
 
-        act_tb_step = QAction(command_icon("export"), "STEP", self)
+        act_tb_step = QAction(command_icon("export"), "Export STEP", self)
         act_tb_step.triggered.connect(lambda: self._export_dialog("step"))
         act_tb_step.setToolTip("Export for another CAD program (STEP)")
         tb.addAction(act_tb_step)
@@ -966,8 +971,6 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
 
         # Keep selected feature synced in inspector
         sel_fid = self.feature_tree.selected_feature_id()
-        if sel_fid is None and self.document.features:
-            sel_fid = self.document.features[0].id
         self.inspector.set_feature(self.document, self.document.get_feature(sel_fid) if sel_fid else None)
 
         self._refresh_sizes()
@@ -996,7 +999,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
             self._design_mesh = self._last_print_mesh = None
             self._update_standing()
             self._show_model()
-            self._status_label.setText(f"{self.document.name} | Empty Part | Rebuild: {result.total_elapsed_ms:.1f} ms")
+            self._status_label.setText(f"{self.document.name} | Nothing built yet")
 
     def _on_feature_selected(self, feature_id: str) -> None:
         feat = self.document.get_feature(feature_id)
@@ -1519,7 +1522,8 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         self.viewport.vtk_widget.setFocus(Qt.FocusReason.OtherFocusReason)  # keys go to the sketch at once
         if not self._quick_tips_closed and not self.settings.value("ui/quick_tips_dismissed", False, type=bool):
             self.quick_tips.show_panel()
-        self._refresh_sketch_view(f"Sketching on {session.plane.name}. Pick a tool in the panel above the view (hover a button for help).")
+        where = "a face of the part" if session.plane.name.startswith("Face ") else f"the {session.plane.name} plane"
+        self._refresh_sketch_view(f"Sketching on {where}. Pick a tool in the panel above the view (hover a button for help).")
 
     def _exit_sketch_mode(self) -> None:
         if self.sketch_state == "pick_face":
@@ -1652,7 +1656,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
             self._cmb_pick.setEnabled(not run2_open and self.sketch_state != "tool")
         self.arrange_toolbars()
         if editing:
-            self.sketch_ribbon.fit(self.width())
+            self.sketch_ribbon.fit(self.width(), self.height())
         self.ribbon_dock.setVisible(editing)
         self.sketch_ribbon.setVisible(editing)
         for act in [
@@ -2143,7 +2147,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         text = f"{val[0]:.6g}" if angle else f"{self.document.units.to_display(val[0]):.6g}"
         pos = self._qt_point_for_uv(self.sketch_session.dimension_anchor(c))
         unit = "degrees" if angle else self.document.units.display_unit.value
-        self.inline_editor.open_at(pos, text, ("set", constraint_id, angle, text), f"{getattr(c, 'name', '') or plain_dimension_name(c)} ({unit})")
+        self.inline_editor.open_at(pos, text, ("set", constraint_id, angle, text), f"{getattr(c, 'name', '') or plain_dimension_name(c, self.sketch_session.plane if self.sketch_session else None)} ({unit})")
         return True
 
     def _open_new_dimension_editor(self, request: DimensionRequest, current: float) -> None:
@@ -2551,7 +2555,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         self._refresh_prompt()
         dof = session.dof_analysis().dof
         if status:
-            self._status_label.setText(f"{status} | {free_text(dof)}")
+            self._status_label.setText(f"{status} | {free_text(dof)}" if session.sketch.entities else status)
         self._update_undo_actions()
         self.viewport.render()
 
@@ -3504,8 +3508,10 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         self._refresh_prompt()
 
     def _on_viewport_selection_cleared(self) -> None:
-        """No highlighted edge any more: Fillet... / Chamfer... no longer start on the last selected one."""
+        """No highlighted edge any more: Fillet... / Chamfer... no longer start on the last selected one, and the
+        Inspector does not describe what is no longer lit up."""
         self._selected_edge = None
+        self.inspector.clear_geometry_selection()
 
     def _on_edge_hovered(self, edge_index: int) -> None:
         session = self.feature_session

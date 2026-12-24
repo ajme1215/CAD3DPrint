@@ -313,6 +313,14 @@ class FlowLayout(QLayout):
         return y + row_h - rect.y() + m.bottom()
 
 
+def flow_row(parent: QWidget) -> tuple[QWidget, FlowLayout]:
+    """A row of buttons that goes on in the next line in a narrow window: (the row, the layout to add to)."""
+    row = QWidget(parent)
+    flow = FlowLayout(row)
+    flow.setContentsMargins(0, 0, 0, 0)
+    return row, flow
+
+
 class RibbonGroup(QFrame):
     """One labeled section of the tool panel: a grid of icon + text buttons, title underneath."""
 
@@ -413,17 +421,17 @@ class SketchRibbon(QWidget):
         w = max(self.width(), 400)
         return QSize(w, self.flow.heightForWidth(w))
 
-    #: More rows than this take too much of the view
-    MOST_ROWS = 2
+    #: The most of the height of the window the tools may take
+    MOST = 0.32
 
-    def fit(self, width: int) -> None:
-        """Take the height the groups need at ``width``. When they need many rows, the constraints show only their signs, and then
-        the groups lose their titles."""
+    def fit(self, width: int, window_height: int) -> None:
+        """Take the height the groups need at ``width``. In a low window they lose their titles, and only when that is not enough
+        the constraints show just their signs (with the name in the tooltip)."""
         for step in range(3):
             for title, group in self.groups.items():
-                group.set_compact(icons_only=step > 0 and title == "Constrain", title=step < 2)
+                group.set_compact(icons_only=step == 2 and title == "Constrain", title=step == 0)
             self.flow.invalidate()
-            if self.flow.rows(width) <= self.MOST_ROWS:
+            if self.flow.heightForWidth(width) <= self.MOST * window_height:
                 break
         self.setFixedHeight(self.flow.heightForWidth(width))
 
@@ -517,6 +525,14 @@ QUICK_TIPS: tuple[str, ...] = (
 )
 
 
+#: For a small window, where all of them would cover the sketch
+SHORT_TIPS: tuple[str, ...] = (
+    "Pick a tool above. The <b>Next</b> line below says what to click.",
+    "While drawing, <b>type numbers</b> for exact sizes.",
+    "<b>Esc</b> cancels, <b>Ctrl+Z</b> undoes, <b>F1</b> lists every key.",
+)
+
+
 class QuickTipsPanel(QFrame):
     """Dismissible first-run tips over the top-right of the viewport."""
 
@@ -525,17 +541,14 @@ class QuickTipsPanel(QFrame):
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
         self.setStyleSheet(
-            f"QuickTipsPanel {{ background: {BACK}; border:1px solid {ACCENT_HOVER}; border-radius:6px; }}"
+            f"QuickTipsPanel {{ background: {BACK}; border:1px solid {ACCENT_HOVER}; }}"
         )
         lay = QVBoxLayout(self)
         lay.setContentsMargins(10, 8, 10, 8)
         title = QLabel("<b>Quick tips for sketching</b>", self)
         lay.addWidget(title)
         self._title = title
-        self.tips_label = QLabel(
-            "<ul style='margin-left:-20px'>" + "".join(f"<li style='margin-bottom:4px'>{t}</li>" for t in QUICK_TIPS) + "</ul>",
-            self,
-        )
+        self.tips_label = QLabel(self._list(QUICK_TIPS), self)
         self.tips_label.setWordWrap(True)
         self.tips_label.setTextFormat(Qt.TextFormat.RichText)
         self._scroll = QScrollArea(self)
@@ -555,10 +568,15 @@ class QuickTipsPanel(QFrame):
         parent.installEventFilter(self)
         self.hide()
 
+    @staticmethod
+    def _list(tips: tuple[str, ...]) -> str:
+        return "<ul style='margin-left:-20px'>" + "".join(f"<li style='margin-bottom:4px'>{t}</li>" for t in tips) + "</ul>"
+
     def _place(self) -> None:
         """At the top right of the view and no bigger than it: the tips scroll when it is low."""
         parent = self.parentWidget()
         room = parent.size() if parent is not None else QSize(400, 500)
+        self.tips_label.setText(self._list(QUICK_TIPS if room.height() > 420 and room.width() > 560 else SHORT_TIPS))
         self.setFixedWidth(max(220, min(380, room.width() - 24)))
         m = self.layout().contentsMargins()
         need = self.tips_label.heightForWidth(self.width() - m.left() - m.right())  # wrapped rich text: no clipping
@@ -591,5 +609,5 @@ def tooltip_for(key: str) -> str:
 
 __all__ = [
     "SKETCH_COMMANDS", "CommandLine", "FlowLayout", "HoverTip", "QUICK_TIPS", "QuickTipsPanel", "RibbonGroup",
-    "SketchRibbon", "command_icon", "tooltip_for",
+    "SketchRibbon", "command_icon", "flow_row", "tooltip_for",
 ]

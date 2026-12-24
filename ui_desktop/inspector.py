@@ -256,7 +256,7 @@ class PropertyInspectorWidget(QWidget):
             self._form_layout.addRow("Other steps:", lbl)
 
     def _build_sketch_fields(self, feat: SketchFeature) -> None:
-        self._form_layout.addRow("Plane:", QLabel(feat.plane.name, self._form_widget))
+        self._form_layout.addRow("Plane:", QLabel("on a face" if feat.plane.name.startswith("Face ") else feat.plane.name, self._form_widget))
         if feat.face_ref is not None and self._doc is not None:
             if feat.face_ref.is_linked:
                 text = "linked to " + describe_face_ref(self._doc, feat.face_ref).removesuffix(" (linked)")

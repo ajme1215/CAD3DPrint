@@ -38,7 +38,7 @@ QMenu::separator {{ height: 1px; background: {LINE}; margin: 4px 8px; }}
 QMenu::icon {{ padding-left: 8px; }}
 QToolBar {{ background-color: {BACK}; border: none; border-bottom: 1px solid {LINE}; spacing: 2px; padding: 3px 4px; }}
 QToolBar::separator {{ width: 1px; background: {LINE}; margin: 4px 5px; }}
-QToolButton {{ border: 1px solid transparent; border-radius: 4px; padding: 4px 7px; }}
+QToolButton {{ border: 1px solid transparent; border-radius: 4px; padding: 4px 5px; }}
 QToolButton:hover {{ background-color: {RAISED_HOVER}; }}
 QToolButton:pressed, QToolButton:checked {{ background-color: #28476A; border-color: {ACCENT_HOVER}; }}
 QToolButton:disabled {{ color: {OFF}; }}
@@ -46,6 +46,7 @@ QDockWidget {{ font-weight: 600; }}
 QDockWidget::title {{ background-color: {RAISED}; padding: 6px 8px; }}
 QMainWindow::separator {{ background: {DEEP}; width: 5px; height: 5px; }}
 QMainWindow::separator:hover {{ background: {ACCENT}; }}
+QTabWidget::pane {{ background: {BACK}; border: 1px solid {LINE}; }}
 QTabBar::tab {{ background: {DEEP}; color: {DIM}; padding: 6px 10px; border: none; border-top: 2px solid transparent; }}
 QTabBar::tab:selected {{ background: {RAISED}; color: {TEXT}; border-top-color: {ACCENT_HOVER}; }}
 QTabBar::tab:hover:!selected {{ color: {TEXT}; }}

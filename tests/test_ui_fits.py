@@ -49,7 +49,7 @@ def cut_off(win: CadMainWindow) -> list[str]:
     for w in win.findChildren(QWidget):
         if not w.isVisible() or not w.width() or w.window() is not win:
             continue
-        dock = next((d for d in win._right_docks() if d.isAncestorOf(w)), None)
+        dock = next((d for d in win.findChildren(QDockWidget) if d.isAncestorOf(w)), None)
         if dock is not None and not dock.geometry().intersects(win.rect()):
             continue  # behind another tab
         words = getattr(w, "text", "")  # (some panels have a field of that name)
@@ -131,3 +131,23 @@ def test_nothing_is_cut_off(win, size, state):
     finally:
         _close(win)
         settle()
+
+
+@pytest.mark.parametrize("which", ["import", "studio", "ai"])
+def test_the_drawing_windows_fit_a_scaled_screen(which):
+    """Without any photo: the empty windows."""
+    from ui_desktop.drawing_studio_dialog import BaseDrawingStudioDialog
+    from ui_desktop.local_ai_settings_dialog import LocalAiSettingsDialog
+    from ui_desktop.sketch_import_dialog import SketchImportDialog
+
+    app = create_application([])
+    dialog = {"import": SketchImportDialog, "studio": BaseDrawingStudioDialog, "ai": LocalAiSettingsDialog}[which]()
+    dialog.resize(940, 640)
+    dialog.show()
+    settle()
+    try:
+        assert dialog.width() <= 940 and dialog.height() <= 640
+        assert cut_off(dialog) == []
+    finally:
+        dialog.close()
+        app.setStyleSheet("")

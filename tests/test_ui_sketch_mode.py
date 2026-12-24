@@ -59,7 +59,7 @@ def test_new_sketch_on_xy_rectangle_circle_dimension_finish_and_json_round_trip(
     assert win.sketch_toolbar.isVisibleTo(win)
     assert not win.feature_tree.isEnabled() and not win._cmb_units.isEnabled()
     assert win.sketch_overlay.grid.line_count > 0
-    assert win.sketch_panel.dof_label.text() == "Fully set: nothing can move"
+    assert win.sketch_panel.dof_label.text() == "Nothing drawn yet"
 
     # 2. Rectangle from the origin (snaps -> coincident) to (80.3, 50.2) (grid -> 80 x 50)
     _tool(win, "rectangle")

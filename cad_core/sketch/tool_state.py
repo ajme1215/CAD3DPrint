@@ -205,7 +205,7 @@ class SketchToolState:
 
     def prompt(self) -> str:
         if self.tool == SELECT:
-            return "Select: click geometry (Ctrl = add to selection), Delete removes it."
+            return "Select: click a line, circle or point (Ctrl = add to selection), Delete removes it."
         if self.tool == DIMENSION:
             if self.pending_dim_line:
                 return "Dimension: click a second line for the angle between them (Esc cancels)."

@@ -116,9 +116,9 @@ _VARIANT_TITLES = {
 }
 _VARIANT_SUBTITLES = {
     "v1_literal": "Exact written dims, snapped",
-    "v2_symmetric": "Equalized bolt patterns && insets",
-    "v3_print_practical": "DFM clearances, walls, inner fillets",
-    "v4_polished": "DFM + concentric outer fillets",
+    "v2_symmetric": "Holes and edges made even",
+    "v3_print_practical": "Room for screws, thicker walls",
+    "v4_polished": "Printable, with round corners",
 }
 
 
@@ -592,7 +592,7 @@ class BaseDrawingStudioDialog(QDialog):
         solid_form_fn: SolidFormFn | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Base Drawing Studio — 2.5D & Multi-View Workbench")
+        self.setWindowTitle("Drawing Studio")
         self.resize(1380, 840)
 
         self.settings_manager = (
@@ -673,7 +673,7 @@ class BaseDrawingStudioDialog(QDialog):
         self.progress_bar.setValue(0)
         self.progress_bar.hide()
         self.lbl_status = QLabel("Ready. Add photo(s) or load a blueprint to start.", self)
-        self.lbl_status.setStyleSheet("color:#9FB0C4;")
+        self.lbl_status.setStyleSheet("color:#A3AEBD;")
         photo_row.addWidget(self.progress_bar)
         photo_row.addWidget(self.lbl_status)
         root.addLayout(photo_row)
@@ -745,7 +745,7 @@ class BaseDrawingStudioDialog(QDialog):
 
         self.blueprint_view = _BlueprintCanvasView(bp_tab)
         bp_vbox.addWidget(self.blueprint_view, 1)
-        self.left_tabs.addTab(bp_tab, "2D Blueprint Drawing")
+        self.left_tabs.addTab(bp_tab, "Drawing")
 
         src_tab = QWidget(self.left_tabs)
         src_vbox = QVBoxLayout(src_tab)
@@ -761,7 +761,7 @@ class BaseDrawingStudioDialog(QDialog):
         self.lbl_source_photo.setStyleSheet("background:#11161D; border:1px solid #2A3442;")
         self.lbl_source_photo.setMinimumSize(320, 240)
         src_vbox.addWidget(self.lbl_source_photo, 1)
-        self.left_tabs.addTab(src_tab, "Source Photo")
+        self.left_tabs.addTab(src_tab, "Photo")
 
         # Right Tabs: Suggestions | Dimensions & Thickness | Checks & Conflicts
         self.right_tabs = QTabWidget(splitter)
@@ -784,12 +784,13 @@ class BaseDrawingStudioDialog(QDialog):
         ch_vbox.addWidget(self.changes_list)
         sug_vbox.addWidget(changes_box, 1)
         self.suggestion_checkboxes: dict[str, QCheckBox] = {}
-        self.right_tabs.addTab(sug_tab, "Practical Suggestions")
+        self.right_tabs.addTab(sug_tab, "Suggestions")
 
         # Tab 1: Dimensions & Thickness
         dim_tab = QWidget(self.right_tabs)
         dim_vbox = QVBoxLayout(dim_tab)
         thick_form = QFormLayout()
+        thick_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         thick_row = QHBoxLayout()
         self.spin_thickness = LengthBox(lambda _unit: "Not on the drawing: type it here", dim_tab)
         self.spin_thickness.valueChanged.connect(self._on_thickness_edited)
@@ -813,7 +814,7 @@ class BaseDrawingStudioDialog(QDialog):
         self.dim_table.itemChanged.connect(self._on_dim_table_edited)
         self.dim_table.itemDelegate().commitData.connect(self._on_dim_cell_committed)
         dim_vbox.addWidget(self.dim_table, 1)
-        self.right_tabs.addTab(dim_tab, "Dimensions && Thickness")
+        self.right_tabs.addTab(dim_tab, "Sizes && Thickness")
 
         # Tab 2: Checks & Conflicts
         chk_tab = QWidget(self.right_tabs)
@@ -821,7 +822,7 @@ class BaseDrawingStudioDialog(QDialog):
         self.conflicts_list = QListWidget(chk_tab)
         self.conflicts_list.setWordWrap(True)
         chk_vbox.addWidget(self.conflicts_list, 1)
-        self.right_tabs.addTab(chk_tab, "Checks && Conflicts")
+        self.right_tabs.addTab(chk_tab, "Checks")
 
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
@@ -839,9 +840,9 @@ class BaseDrawingStudioDialog(QDialog):
         self.btn_load_bp.clicked.connect(self._load_blueprint_dialog)
         self.btn_export_svg = QPushButton("Export 2D SVG...", self)
         self.btn_export_svg.clicked.connect(self._export_svg_dialog)
-        self.btn_build_3d = main_button(QPushButton("Send to 3D CAD (Build Part)", self))
+        self.btn_build_3d = main_button(QPushButton("Build the Part", self))
         self.btn_build_3d.clicked.connect(lambda: self.send_to_3d(open_in_sketch_mode=False))
-        self.btn_build_edit = QPushButton("Send && Edit in Sketch Mode", self)
+        self.btn_build_edit = QPushButton("Build && Edit the Sketch", self)
         self.btn_build_edit.clicked.connect(lambda: self.send_to_3d(open_in_sketch_mode=True))
         self.btn_close = QPushButton("Close", self)
         self.btn_close.clicked.connect(self.reject)
@@ -881,7 +882,7 @@ class BaseDrawingStudioDialog(QDialog):
             self.lbl_engine_badge.setText("Engine: Local AI Setup Required")
             self.lbl_engine_badge.setStyleSheet("background:#382C16; border:1px solid #9B7424; color:#FFD782; padding:4px 8px; border-radius:3px; font-weight:600;")
         else:
-            self.lbl_engine_badge.setText("Engine: Non-AI Fallback (OpenCV + Tesseract)")
+            self.lbl_engine_badge.setText("Reads without AI")
             self.lbl_engine_badge.setStyleSheet("background:#1B2838; border:1px solid #35587D; color:#B4D4F4; padding:4px 8px; border-radius:3px; font-weight:600;")
 
     def open_local_ai_settings(self) -> int:
@@ -984,7 +985,7 @@ class BaseDrawingStudioDialog(QDialog):
         box.setIcon(QMessageBox.Icon.Information)
         box.setText(reason)
         btn_setup = box.addButton("Open Local AI Settings", QMessageBox.ButtonRole.AcceptRole)
-        btn_fb = box.addButton("Use Non-AI Fallback Once", QMessageBox.ButtonRole.ActionRole)
+        btn_fb = box.addButton("Read without AI This Once", QMessageBox.ButtonRole.ActionRole)
         box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
         box.exec()
         clicked = box.clickedButton()
@@ -1824,7 +1825,7 @@ class BaseDrawingStudioDialog(QDialog):
             text, color = "Two holes overlap, so there is no part to build. Check their diameters and the overall size.", "#F06464"
         elif bp is not None and missing_sizes(bp):
             asked = ", ".join(dict.fromkeys(m.what for m in missing_sizes(bp)))
-            text, color = f"Not on the drawing: {asked}. Type it under Dimensions & Thickness before the part can be built.", "#E8B04B"
+            text, color = f"Not on the drawing: {asked}. Type it under Sizes & Thickness before the part can be built.", "#E8B04B"
         elif bp is not None:
             measured = measured_from_drawing(bp)
             if measured:

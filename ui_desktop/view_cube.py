@@ -13,7 +13,7 @@ from vtkmodules.vtkCommonCore import vtkPoints, vtkUnsignedCharArray
 from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
 from vtkmodules.vtkCommonTransforms import vtkTransform
 from vtkmodules.vtkFiltersGeneral import vtkTransformPolyDataFilter
-from vtkmodules.vtkRenderingCore import vtkActor, vtkPolyDataMapper, vtkRenderer
+from vtkmodules.vtkRenderingCore import vtkActor, vtkFollower, vtkPolyDataMapper, vtkRenderer
 from vtkmodules.vtkRenderingFreeType import vtkVectorText
 
 from cad_core.sketch.picking import CameraState, pixel_ray
@@ -26,7 +26,7 @@ CUBE_PX, CUBE_GAP_PX = 104, 8
 #: The strip along each side of a face that means the edge or the corner (of half the side of the cube)
 _RIM = 0.34
 #: Half the height of what the little view shows; the cube goes from -1 to 1
-_HALF = 1.95
+_HALF = 2.05
 NAMES: dict[Spot, str] = {
     (0, -1, 0): "FRONT", (0, 1, 0): "BACK", (1, 0, 0): "RIGHT", (-1, 0, 0): "LEFT", (0, 0, 1): "TOP", (0, 0, -1): "BOTTOM",
 }
@@ -124,7 +124,7 @@ class ViewCube:
             text.SetText(name)
             text.Update()
             x0, x1, y0, y1, _z0, _z1 = text.GetOutput().GetBounds()
-            size = min(1.5 / (x1 - x0), 0.36 / (y1 - y0))
+            size = min(1.12 / (x1 - x0), 0.32 / (y1 - y0))
             m = vtkTransform()
             m.SetMatrix([
                 *(v for row in range(3) for v in (right[row], up[row], out[row], 1.004 * out[row])), 0.0, 0.0, 0.0, 1.0,
@@ -138,11 +138,10 @@ class ViewCube:
             self._add(on_face.GetOutput(), _TEXT_COLOR)
 
     def _make_axes(self) -> None:
-        """X, Y and Z from the corner at the left front bottom, a little outside the cube."""
-        start = np.full(3, -1.12)
-        for i, (color, _name) in enumerate(_AXES):
-            end = start.copy()
-            end[i] = 1.25
+        """X, Y and Z along the edges of the cube that are seen from the front, a little outside it."""
+        lines = (((-1.12, -1.12, -1.12), (1.3, -1.12, -1.12)), ((1.12, -1.12, -1.12), (1.12, 1.3, -1.12)), ((-1.12, -1.12, -1.12), (-1.12, -1.12, 1.3)))
+        for i, (color, name) in enumerate(_AXES):
+            start, end = (np.array(p) for p in lines[i])
             points, line = vtkPoints(), vtkCellArray()
             line.InsertNextCell(2)
             for p in (start, end):
@@ -151,6 +150,24 @@ class ViewCube:
             poly.SetPoints(points)
             poly.SetLines(line)
             self._add(poly, color, 2.5)
+            self._add_letter(name, end + (0.24 * np.eye(3)[i]), color)
+
+    def _add_letter(self, name: str, at: np.ndarray, color: tuple[float, float, float]) -> None:
+        """A letter that always faces the user."""
+        text = vtkVectorText()
+        text.SetText(name)
+        mapper, actor = vtkPolyDataMapper(), vtkFollower()
+        mapper.SetInputConnection(text.GetOutputPort())
+        actor.SetMapper(mapper)
+        text.Update()
+        x0, x1, y0, y1, *_z = text.GetOutput().GetBounds()
+        actor.SetOrigin(0.5 * (x0 + x1), 0.5 * (y0 + y1), 0.0)
+        actor.SetPosition(*(at - np.array(actor.GetOrigin())))
+        actor.SetScale(0.36)
+        actor.SetCamera(self.renderer.GetActiveCamera())
+        actor.GetProperty().SetColor(*color)
+        actor.GetProperty().LightingOff()
+        self.renderer.AddActor(actor)
 
     def _color(self) -> None:
         self._colors.SetNumberOfTuples(len(self._cells))

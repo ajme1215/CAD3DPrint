@@ -89,7 +89,7 @@ class WindowLayoutMixin:
         super().resizeEvent(event)
         if hasattr(self, "file_toolbar"):
             self.arrange_toolbars()
-            self.sketch_ribbon.fit(self.width())
+            self.sketch_ribbon.fit(self.width(), self.height())
 
     # -- what the window remembers ---------------------------------------------------------------------------------
 

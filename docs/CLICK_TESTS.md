@@ -1,6 +1,7 @@
 # Open click tests (start here)
 
-Last updated 2026-12-24. Start with part D, then F and G. All of them can be done in the test copy. It has the newest `print-tools`, with text and threads:
+Last updated 2026-12-24. Parts D, F and G were good. New are H (Lay Flat), I (Move / Rotate) and J (the new look). They need a newer test copy than
+the one from the last test: it is moved only after your OK. Start it with:
 
     cd ~/Projects/CAD3DPrint/.claude/worktrees/test && ../../../.venv/bin/python -m ui_desktop.app
 
@@ -76,3 +77,11 @@ Report what is wrong by its letter and step, for example "B3: ...". Older hand t
 3. Double-click **Move 1** in Feature History and set Turn Y to 0 and Turn Z to 45, then Enter. The new boss must still sit on the same face.
 4. Press Ctrl+Z twice and Ctrl+Y twice: the part must jump back and forth. Untick or suppress **Move 1**: the part is back where it was drawn, boss included.
 5. Save, close, open again: everything is as you left it, and Move X / Y / Z are in the Sizes list.
+
+## J. The new look (new, about 5 minutes)
+1. Open any part. Drag to turn it: it never tilts sideways. Point at a corner of the part and roll the wheel: the zoom goes to that corner. Click the
+   faces and corners of the cube at the top right: the view glides there.
+2. Move the mouse over the part, then click a face and an edge. You always see what you would pick, and what is picked.
+3. Make the window small, then as big as the screen. Open Hole, Move / Rotate, the Printing tab and a sketch in both. Is anything cut off?
+4. Drag a panel wider and close the program. Open it again: the panel is as wide as you left it. **View > Reset Layout** takes it back.
+5. Open your biggest part and turn it. Is it as fast as before? Also tell me every word or button you did not understand.

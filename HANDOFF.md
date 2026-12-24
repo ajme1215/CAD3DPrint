@@ -7,7 +7,7 @@ state, the code map, known issues and the roadmap.
 
 ## 0. Cold-start checklist
 1. Read `GEMINI.md` (hard rules) and this file.
-2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`9838 passed`** expected (~7.7k of them are the generated click matrix).
+2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`9947 passed`** expected (~7.7k of them are the generated click matrix).
    The generated sets (`test_sketch_click_matrix`, `test_sketch_random_actions`) carry the `slow` marker:
    `-m "not slow"` gives a quick check while iterating (814 tests, 7688 deselected), but the full `pytest -v` is what must pass before a commit.
    In one process the full run takes about 45 minutes, because every window a test leaves open slows the next ones. One process per
@@ -29,16 +29,17 @@ state, the code map, known issues and the roadmap.
    print([(d.kind, d.raw_text, d.provenance) for v in b.views for d in v.dimensions])
    PY
    ```
-4. **Current state (2026-12-24): start here.** The newest branch is **`print-tools`** (print checks, text, threads), checked out in `.claude/worktrees/overnight`. It sits on
+4. **Current state (2026-12-24): start here.** The newest branch is **`ui-polish`** (made from `print-tools`: print checks, text, threads, Lay Flat, Move / Rotate), checked out in `.claude/worktrees/overnight`. It sits on
    `named-sizes`, which has a review of everything since `main` with its fixes (§1), and that sits on `bracket-to-stl`. The branch `named-sizes` itself is not pushed
    after `674f6b5`, but `print-tools` contains all of it. `print-tools` was pushed as a backup on 2026-12-24 with the
    owner's OK. **Rule for pushes (owner, 2026-12-24): sizes that are already public on GitHub do not need the owner's OK again. Only photos, private files or new
    sizes from their sketches do.** Check every unpushed commit for those first. Pushing itself still needs the owner's word; normal push only, never `main`. See what is still
-   local with `git log --oneline print-tools --not --remotes=origin`. Nothing is half done: **next is what the owner reports from `docs/CLICK_TESTS.md`** (part D first), fixed before
+   local with `git log --oneline print-tools --not --remotes=origin`. **First comes what the owner reports from `docs/CLICK_TESTS.md`** (parts H, I and J are open), fixed before
    anything new. **Text and threads are built and reviewed too** (`docs/PRINT_TOOLS_PLAN.md` parts 2 and 3).
    **Lay Flat and Move / Rotate are built and reviewed** (2026-12-24, parts 4 and 5 of that plan; click tests H and I are open; not pushed). The owner's click tests of parts D, F and G
-   were good. **NEXT, in the owner's order: the UI polish** on the branch `ui-polish` (made from `print-tools`): the basics first, then 2 mockup pictures of a new layout and wait for the
-   owner's pick; **then `docs/AI_HELPER_PLAN.md`** (roadmap stage 5: plan only, wait for the owner's OK). Nothing is
+   were good. **UI polish: the basics are built** on `ui-polish` (orbit, zoom, gliding, view cube; nothing cut off; light and colors; one style, plain words), criticized by a fresh
+   subagent and fixed; not pushed; click test J. **WAITING for the owner's pick between two layouts**, `docs/mockups/mockup_A.png` (one strip on top) and `mockup_B.png` (tools down the left
+   side): build none of them before the pick. **Then `docs/AI_HELPER_PLAN.md`** (roadmap stage 5: plan only, wait for the owner's OK). Nothing is
    **merged into `main`**; merging needs the owner's OK. The main project folder
    is still on the older `holes-and-edges`. The worktree has no venv of its own: run `../../../.venv/bin/python` from there.
    - **Test copy:** the owner runs the app only from `.claude/worktrees/test` (detached; start:
@@ -56,8 +57,8 @@ state, the code map, known issues and the roadmap.
      - **5: built and reviewed** on the branch `named-sizes`, pushed as a backup (`docs/NAMED_SIZES_PLAN.md`). The click test is open;
        the state of each step is at the top of the plan.
      - **The owner's first click test** is worked in (`c781a68`, §1). The retest is open.
-     - **Test copy:** at the newest `print-tools` commit, moved 2026-12-24 with the owner's OK (`git -C ../test log -1 --oneline` shows which).
-   - **Waiting for the owner:** the click tests in `docs/CLICK_TESTS.md` (part D, print checks, first; then F text and G threads; then what the review changed, bracket and rim, Sizes panel, names and formulas), and the rest of the hand test in
+     - **Test copy:** at `d307bd0` (text and threads), so without Lay Flat, Move / Rotate and the new look. Ask the owner before moving it.
+   - **Waiting for the owner:** the click tests in `docs/CLICK_TESTS.md` (H Lay Flat, I Move / Rotate and J the new look first; then what the review changed, bracket and rim, Sizes panel, names and formulas), and the rest of the hand test in
      `docs/OVERNIGHT.md` (parts A to E). Fix what is reported there first.
    - What the local model read on the owner's sketches is in `Sketch Pics/solid_reading_results.md` in the main project folder (git-ignored, text only).
      No real sizes go into the public repo.
@@ -358,6 +359,9 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
   - `app.py` (entry point), `main_window.py` (`CadMainWindow`: menus / toolbars, sketch-mode state machine
     `idle` / `pick_face` / `editing`, document undo / redo), `viewport.py` (VTK viewport, picking, sketch input hooks,
     overlay renderer layer), `feature_tree.py`, `inspector.py`.
+  - The look (branch `ui-polish`): `theme.py` (colors and the one style sheet, `main_button`), `icons.py` (line drawings of the icons), `window_layout.py` (toolbars that
+    wrap, panels that scroll and remember their size; only `app.main()` saves the layout, so tests never do), `camera.py` (orbit, zoom to the mouse, glides) and
+    `view_cube.py`. `tests/test_ui_fits.py` opens every panel in four window sizes and fails when a text or button is cut off.
   - `sketch_mode.py` — `SketchOverlay` (VTK actors for grid / geometry / preview / guides / window / conflict
     highlight / glyphs / labels), `SketchPanel` (DOF readout, dimension table, Finish / Cancel), `HudWidget`
     (typed-value fields at the cursor), `InlineValueEditor` (in-canvas dimension entry), `ShortcutsDialog`
@@ -811,11 +815,6 @@ Start: `.\.venv\Scripts\python.exe -m ui_desktop.app`.
     subprocess from `sketch_ingest/label_ocr.py`).
 - **Phase 3C — print tools** (stage 4, `docs/PRINT_TOOLS_PLAN.md`): print checks, raised and cut text, and printable threads are built on `print-tools`,
   awaiting the click tests.
-- **Phase 3C.2 — Lay Flat and Move/Rotate: NEXT TASK, not started** (no code on any branch, checked 2026-12-24).
-  - **Lay Flat:** click a flat face, and the part turns so that this face lies on the plate. The print checks already say "lay it on another side"
-    (`print_export/print_checks.py`); this is the tool for it.
-  - **Move/Rotate:** move a body by typed distances and turn it by typed angles, with a preview.
-  - Like the other tools: one row in the history, one undo step, survives save and reload, exports a clean STL, one click test of 5 steps or fewer.
-  - **Decide with the owner first:** is Lay Flat a step in the history, or only the way the part stands for the print checks and the export? As a step, later sketches
-    and picked faces must follow it. A tool feature starts in `tool_features.py`, `tool_edit.py`, `document.py` and `ui_desktop/tool_mode.py`, as Text and Thread do.
-- **Phase 3D — polish:** overall UX / visual polish and robustness (scope to be agreed with the owner).
+- **Phase 3C.2 — Lay Flat and Move/Rotate:** built on `print-tools`, awaiting click tests H and I. Lay Flat is no history step: it is only how the part stands
+  for the print checks and the STL and 3MF exports.
+- **Phase 3D — polish:** the basics are built on `ui-polish` (see §0 point 4); the new layout waits for the owner's pick.

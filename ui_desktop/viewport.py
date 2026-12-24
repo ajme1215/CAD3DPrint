@@ -576,6 +576,8 @@ class CadViewportWidget(QWidget):
         self._grid_mapper.SetInputData(self._grid_poly)
         self._grid_actor = vtkActor()
         self._grid_actor.SetMapper(self._grid_mapper)
+        self._grid_mapper.SetResolveCoincidentTopologyToPolygonOffset()
+        self._grid_mapper.SetRelativeCoincidentTopologyLineOffsetParameters(0, 14)  # behind the faces of the part, which step back
         self._grid_actor.GetProperty().LightingOff()
         self._grid_actor.ForceTranslucentOn()  # it fades out toward its rim
         self._grid_actor.PickableOff()

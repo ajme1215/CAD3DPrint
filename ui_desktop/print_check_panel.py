@@ -6,7 +6,7 @@ import dataclasses
 import math
 from collections.abc import Sequence
 
-from PySide6.QtCore import QSettings, QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QSignalBlocker, QTimer, Signal, Qt
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -40,7 +40,7 @@ ABOUT = (
 _SETTINGS = "print_checks/"
 _GREY, _AMBER = "#A3AEBD", "#F2B457"
 _SMALLEST_MM = 0.1
-_LIST_HEIGHT = 110  # room for two or three problems, also when the panel has to scroll
+_LIST_HEIGHT = 220  # at most: with more problems the list scrolls
 #: The largest value of each limit. A size typed in the wrong unit is no wall limit, and one would take a lot of memory
 _LARGEST = {"bed_x_mm": 2000.0, "bed_y_mm": 2000.0, "bed_z_mm": 2000.0, "wall_mm": 5.0, "overhang_deg": 89.0, "hole_mm": 10.0}
 
@@ -97,10 +97,11 @@ class PrintCheckPanel(QWidget):
         box.addWidget(self.lbl_result)
         self.list = QListWidget(self)
         self.list.setWordWrap(True)
-        self.list.setMinimumHeight(_LIST_HEIGHT)
+        self.list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self.list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.list.currentRowChanged.connect(self.row_selected)
-        box.addWidget(self.list, 1)
+        self.list.installEventFilter(self)
+        box.addWidget(self.list)
         self.lbl_better = QLabel(self)
         self.lbl_better.setWordWrap(True)
         box.addWidget(self.lbl_better)
@@ -128,6 +129,7 @@ class PrintCheckPanel(QWidget):
         self.chk_on_bed.toggled.connect(self.bed_toggled)
         rows.addWidget(self.chk_on_bed)
         box.addWidget(stand)
+        box.addStretch(1)
         self.set_standing(False)
         self.lbl_about = QLabel(ABOUT, self)
         self.lbl_about.setWordWrap(True)
@@ -277,3 +279,18 @@ class PrintCheckPanel(QWidget):
             self.list.clear()
             self.list.addItems([problem_text(p, lambda mm: short_size(mm, self._unit.value)) for p in self._problems])
             self.list.setCurrentRow(selected)
+        self._fit_list()
+
+    def eventFilter(self, obj: QObject, event: QEvent) -> bool:  # noqa: N802 (Qt API)
+        if obj is self.list and event.type() in (QEvent.Type.Resize, QEvent.Type.Show):
+            QTimer.singleShot(0, self, self._fit_list)  # once the rows know the new width
+        return super().eventFilter(obj, event)
+
+    def _fit_list(self) -> None:
+        """As high as its rows; without any it goes away."""
+        self.list.setVisible(self.list.count() > 0)
+        self.list.doItemsLayout()
+        rows = sum(self.list.visualItemRect(self.list.item(i)).height() for i in range(self.list.count()))  # as they wrap
+        high = min(rows + 2 * self.list.frameWidth() + 2, _LIST_HEIGHT)
+        if high != self.list.height():
+            self.list.setFixedHeight(high)

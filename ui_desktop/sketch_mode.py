@@ -401,6 +401,7 @@ class SketchOverlay:
         self._plane = None
 
 
+NOTHING_YET = "Nothing drawn yet"
 FULLY_SET = "Fully set: nothing can move"
 
 
@@ -430,7 +431,7 @@ class SketchPanel(QWidget):
         self.plane_label = QLabel("", self)
         self.plane_label.setStyleSheet("color:#A3AEBD;")
         layout.addWidget(self.plane_label)
-        self.dof_label = QLabel(FULLY_SET, self)
+        self.dof_label = QLabel(NOTHING_YET, self)
         self.dof_label.setStyleSheet("font-size:11pt; font-weight:600;")
         layout.addWidget(self.dof_label)
         self.status_label = QLabel("", self)
@@ -483,10 +484,11 @@ class SketchPanel(QWidget):
         self._units = units
         dof = session.dof_analysis()
         self.title_label.setText(f"<b>{title}</b>")
-        self.plane_label.setText(f"Plane: {session.plane.name}")
-        self.dof_label.setText(free_text(dof.dof))
+        self.plane_label.setText("On a face of the part" if session.plane.name.startswith("Face ") else f"Plane: {session.plane.name}")
+        empty = not session.sketch.entities
+        self.dof_label.setText(NOTHING_YET if empty else free_text(dof.dof))
         self.dof_label.setStyleSheet(
-            "font-size:11pt; font-weight:600; color:%s;" % ("#6CCB7F" if dof.dof == 0 else "#59C7FF")
+            "font-size:11pt; font-weight:600; color:%s;" % ("#A3AEBD" if empty else "#6CCB7F" if dof.dof == 0 else "#59C7FF")
         )
         if status:
             self.status_label.setText(status)
@@ -496,7 +498,7 @@ class SketchPanel(QWidget):
             self.table.setRowCount(len(dims))
             for r, c in enumerate(dims):
                 formula = (formulas or {}).get(c.id, "")
-                name_it = QTableWidgetItem((getattr(c, "name", None) or plain_dimension_name(c)) + (f" = {formula}" if formula else ""))
+                name_it = QTableWidgetItem((getattr(c, "name", None) or plain_dimension_name(c, session.plane)) + (f" = {formula}" if formula else ""))
                 if formula:
                     name_it.setToolTip(f"Follows {formula}. A number typed here ends the formula; change it in the Sizes panel")
                 name_it.setFlags(name_it.flags() & ~Qt.ItemFlag.ItemIsEditable)

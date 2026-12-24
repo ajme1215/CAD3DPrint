@@ -35,6 +35,7 @@ from cad_core.modeling.features import (
     ThreadFeature,
 )
 from cad_core.modeling.formulas import Formula, FormulaError, check_name, parse_formula, work_out, work_out_each
+from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.size_links import SAME_MM, SizeLink, SizeLinks, SizeRef
 from cad_core.units import Length
 
@@ -74,19 +75,21 @@ class SizeTrial:
     warnings: list[str] = field(default_factory=list)
 
 
-def plain_dimension_name(constraint: object) -> str:
-    """What a sketch dimension without a name is called: its id ("c_w_13") says nothing to the user."""
+def plain_dimension_name(constraint: object, plane: SketchPlane | None = None) -> str:
+    """What a sketch dimension without a name is called: its id ("c_w_13") says nothing to the user. The sides of a rectangle are
+    named by the way they run on the part: X is its width, Y its depth and Z its height."""
     cid = str(getattr(constraint, "id", ""))
-    for start, word in (("c_w_", "Width"), ("c_ht_", "Height")):  # the sides of a rectangle
+    for start, word, way in (("c_w_", "Width", "x_dir"), ("c_ht_", "Height", "y_dir")):
         if cid.startswith(start):
-            return word
+            along = [abs(v) for v in getattr(plane, way)] if plane is not None else []
+            return next((name for name, v in zip(("Width", "Depth", "Height"), along) if v > 0.999), word)
     return {"length": "Length", "radius": "Radius", "diameter": "Diameter"}.get(_length_field(constraint), "Distance")
 
 
 def _keys(feature: Feature) -> list[tuple[str, str]]:
     """(key, label) of the lengths ``feature`` uses."""
     if isinstance(feature, SketchFeature):
-        return [(DIM + c.id, getattr(c, "name", None) or plain_dimension_name(c)) for c in feature.sketch.constraints if _length_field(c)]
+        return [(DIM + c.id, getattr(c, "name", None) or plain_dimension_name(c, feature.plane)) for c in feature.sketch.constraints if _length_field(c)]
     if isinstance(feature, ExtrudeFeature):
         return [("distance", "Distance")] if feature.extent in (ExtrudeExtent.BLIND, ExtrudeExtent.TO_POINT) else []
     if isinstance(feature, FilletFeature):
