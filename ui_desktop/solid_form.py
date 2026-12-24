@@ -30,6 +30,7 @@ from sketch_ingest.solid_parts import (
     FLAT_PART,
     KIND_NAMES,
     PYRAMID,
+    RIM_OR_HEAD,
     Prefill,
     SizeBox,
     SolidPart,
@@ -42,6 +43,7 @@ from sketch_ingest.solid_parts import (
     size_boxes,
     sizes_not_shown,
     slope_hint,
+    whole_length,
 )
 
 BUILD, FLAT, CANCEL = "build", "flat", "cancel"
@@ -415,11 +417,16 @@ class SolidPartDialog(QDialog):
         self._show_what_was_read()
         part = self.part
         height = pointed_height(part)
-        self.lbl_height.setVisible(part.kind in (CONE, PYRAMID))
+        self.lbl_height.setVisible(part.kind in (CONE, PYRAMID, RIM_OR_HEAD))
         self.lbl_height.setText(
             "Height: not known yet" if height is None
             else f"Height: {short_size(height, part.unit)}, straight up from the base to the tip"
         )
+        if part.kind == RIM_OR_HEAD:
+            whole = whole_length(part)
+            self.lbl_height.setText(
+                "Whole length: " + ("not known yet" if whole is None else f"{short_size(whole, part.unit)}, with the rim or head")
+            )
         reasons = reasons_not_to_build_solid(part, {key: edit.text().strip() for key, edit in self._edits.items()})
         self.lbl_problem.setText(" ".join(reasons))
         self.lbl_problem.setStyleSheet(f"color:{_RED if cannot_build_reason(part.kind) and part.kind else _AMBER};")

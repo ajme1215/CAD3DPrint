@@ -97,7 +97,18 @@ _ROUND = (
 # kind -> (what the question calls it, what a size can measure)
 _SIZES: dict[str, tuple[str, dict[str, str]]] = {
     CYLINDER: _ROUND,
-    RIM_OR_HEAD: _ROUND,  # often a bushing after all: then its sizes are there when the owner corrects the kind
+    # The same words as for a plain round part where they mean the same, so the sizes stay when the owner corrects the kind
+    RIM_OR_HEAD: (
+        "a round part with a wider rim or head at one end",
+        {
+            "rim_diameter": "across the rim or head, the widest size",
+            "rim_thickness": "how thick the rim or head is along the axis, a small size",
+            "outer_diameter": "across the long narrower part, smaller than rim_diameter",
+            "length": "along the axis, the long size",
+            "hole_diameter": "across the hole in the middle, the smallest diameter, only if there is a hole",
+            "hole_depth": "how deep the hole goes in, only if it is written",
+        },
+    ),
     BOX: (
         "a box with six flat faces",
         {

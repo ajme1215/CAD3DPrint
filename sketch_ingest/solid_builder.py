@@ -6,6 +6,7 @@ No AI here: the same sizes always give the same part.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 
 from cad_core.modeling.document import PartDocument
@@ -25,6 +26,7 @@ from cad_core.sketch.constraints import (
     HorizontalConstraint,
     HorizontalDistanceConstraint,
     HorizontalPointsConstraint,
+    PointOnCircleConstraint,
     RadiusConstraint,
     VerticalConstraint,
     VerticalDistanceConstraint,
@@ -35,16 +37,22 @@ from cad_core.sketch.solver import Sketch
 from cad_core.units import DocumentUnits, Length, Unit
 from sketch_ingest.solid_parts import (
     BENT_BRACKET,
+    BLIND_FROM_RIM,
     BOX,
     CONE,
     CYLINDER,
+    HEX_CORNERS,
     NO_HOLE,
     PYRAMID,
+    RIM_OR_HEAD,
+    ROUND_RIM,
     THROUGH,
+    WITH_RIM,
     SolidPart,
     leg_hole_count,
     pointed_height,
     reasons_not_to_build_solid,
+    whole_length,
 )
 
 ORIGIN_ID = "origin"  # the sketch editor's name for the origin
@@ -87,6 +95,62 @@ def _build_cylinder(doc: PartDocument, part: SolidPart) -> None:
     _hole_from_the_top(doc, part, _mm(part, "length"), None)
 
 
+def _build_rim_or_head(doc: PartDocument, part: SolidPart) -> None:
+    """The rim or head lies on the print bed and the round part goes up from it.
+
+    The round part starts where its length is measured from: at the bottom, inside the rim, if the length is over
+    everything, else on top of the rim. So the length in the history is the one from the sketch, also after changes.
+    """
+    rim = _new_sketch("sk_rim", "Rim or Head")
+    if part.choices["rim_shape"] == ROUND_RIM:
+        _round_outline(rim, "rim_diameter", _mm(part, "rim_diameter"))
+    else:
+        _hexagon(rim, "rim_diameter", _mm(part, "rim_diameter"), corners=part.choices["rim_shape"] == HEX_CORNERS)
+    thickness, length = _mm(part, "rim_thickness"), _mm(part, "length")
+    _add_extrude(doc, rim, "Rim or Head Thickness", thickness, "ext_rim", OperationType.NEW_BODY, SketchPlane.XY())
+    body = _new_sketch("sk_body", "Round Part")
+    _round_outline(body, "outer_diameter", _mm(part, "outer_diameter"))
+    if part.choices["length_is"] == WITH_RIM:
+        _add_extrude(doc, body, "Length", length, "ext_body", OperationType.ADD, SketchPlane.XY())
+    else:
+        on_rim = SketchPlane.XY(thickness)
+        _add_extrude(
+            doc, body, "Length", length, "ext_body", OperationType.ADD, on_rim, FaceRef("ext_rim", "end_cap", on_rim)
+        )
+    whole = whole_length(part)
+    assert whole is not None  # ``reasons_not_to_build_solid`` has checked it
+    if part.choices["hole"] == BLIND_FROM_RIM:
+        bottom = SketchPlane((0.0, 0.0, 0.0), (0.0, 0.0, -1.0), (1.0, 0.0, 0.0))
+        _hole_in(doc, part, FaceRef("ext_rim", "start_cap", bottom), whole, None)
+    else:
+        _hole_in(doc, part, FaceRef("ext_body", "end_cap", SketchPlane.XY(whole)), whole, None)
+
+
+def _round_outline(sketch: Sketch, key: str, diameter_mm: float) -> None:
+    circle = sketch.add_circle(sketch.points[ORIGIN_ID], 0.5 * diameter_mm)
+    sketch.add_constraint(DiameterConstraint(f"dim_{key}", circle.id, Length.from_mm(diameter_mm), name=key))
+
+
+def _hexagon(sketch: Sketch, key: str, across_mm: float, *, corners: bool) -> None:
+    """A hexagon around the origin with two level sides, sized from corner to corner or from flat side to flat side."""
+    radius = 0.5 * across_mm if corners else 0.5 * across_mm / math.cos(math.pi / 6.0)
+    around = sketch.add_circle(sketch.points[ORIGIN_ID], radius, construction=True)
+    points = [
+        sketch.add_point(radius * math.cos(k * math.pi / 3.0), radius * math.sin(k * math.pi / 3.0)) for k in range(6)
+    ]
+    sides = [sketch.add_line(points[k], points[(k + 1) % 6]) for k in range(6)]
+    for k, point in enumerate(points):
+        sketch.add_constraint(PointOnCircleConstraint(f"corner_{k}", point.id, around.id))
+    for k, side in enumerate(sides[1:], start=1):
+        sketch.add_constraint(EqualConstraint(f"same_side_{k}", sides[0].id, side.id))
+    sketch.add_constraint(HorizontalConstraint("level", sides[1].id))
+    size = Length.from_mm(across_mm)
+    if corners:
+        sketch.add_constraint(DiameterConstraint(f"dim_{key}", around.id, size, name=key))
+    else:
+        sketch.add_constraint(VerticalDistanceConstraint(f"dim_{key}", points[5].id, points[1].id, size, name=key))
+
+
 def _build_box(doc: PartDocument, part: SolidPart) -> None:
     sketch = _new_sketch("sk_base", "Base")
     sketch.add_rectangle(0.0, 0.0, _mm(part, "width"), _mm(part, "depth"), width_name="width", height_name="depth")
@@ -121,17 +185,30 @@ def _extrude_to_the_tip(doc: PartDocument, sketch: Sketch, part: SolidPart) -> N
 def _extrude(
     doc: PartDocument, sketch: Sketch, name: str, distance_mm: float, extent: ExtrudeExtent = ExtrudeExtent.BLIND
 ) -> None:
-    doc.add_feature(SketchFeature(id=sketch.id, name=sketch.name, plane=SketchPlane.XY(), sketch=sketch))
+    _add_extrude(doc, sketch, name, distance_mm, "ext_base", OperationType.NEW_BODY, SketchPlane.XY(), extent=extent)
+
+
+def _add_extrude(
+    doc: PartDocument, sketch: Sketch, name: str, distance_mm: float, feature_id: str, operation: OperationType,
+    plane: SketchPlane, face_ref: FaceRef | None = None, extent: ExtrudeExtent = ExtrudeExtent.BLIND,
+) -> None:
+    doc.add_feature(SketchFeature(id=sketch.id, name=sketch.name, plane=plane, sketch=sketch, face_ref=face_ref))
     doc.add_feature(
         ExtrudeFeature(
-            id="ext_base", name=name, sketch_id=sketch.id, distance=Length.from_mm(distance_mm),
-            operation=OperationType.NEW_BODY, extent=extent,
+            id=feature_id, name=name, sketch_id=sketch.id, distance=Length.from_mm(distance_mm),
+            operation=operation, extent=extent,
         )
     )
 
 
 def _hole_from_the_top(doc: PartDocument, part: SolidPart, top_mm: float, place: tuple[float, float] | None) -> None:
-    """The hole sits on the top face and follows it when the height is changed. ``place`` ``None``: on the axis."""
+    _hole_in(doc, part, FaceRef("ext_base", "end_cap", SketchPlane.XY(top_mm)), top_mm, place)
+
+
+def _hole_in(
+    doc: PartDocument, part: SolidPart, face: FaceRef, through_mm: float, place: tuple[float, float] | None
+) -> None:
+    """The hole sits on ``face`` and follows it when the height is changed. ``place`` ``None``: on the axis."""
     if part.choices["hole"] == NO_HOLE:
         return
     sketch = _new_sketch("sk_hole", "Hole Position")
@@ -140,11 +217,8 @@ def _hole_from_the_top(doc: PartDocument, part: SolidPart, top_mm: float, place:
         _place_hole(sketch, diameter, place, ("hole_from_left", "hole_from_front"))
     else:
         sketch.add_circle(sketch.points[ORIGIN_ID], 0.5 * diameter, construction=True)
-    plane = SketchPlane.XY(top_mm)
     doc.add_feature(
-        SketchFeature(
-            id=sketch.id, name=sketch.name, plane=plane, sketch=sketch, face_ref=FaceRef("ext_base", "end_cap", plane)
-        )
+        SketchFeature(id=sketch.id, name=sketch.name, plane=face.fallback_plane, sketch=sketch, face_ref=face)
     )
     through = part.choices["hole"] == THROUGH
     doc.add_feature(
@@ -153,7 +227,7 @@ def _hole_from_the_top(doc: PartDocument, part: SolidPart, top_mm: float, place:
             name="Hole",
             sketch_id=sketch.id,
             diameter=Length.from_mm(diameter),
-            depth=Length.from_mm(top_mm if through else _mm(part, "hole_depth")),
+            depth=Length.from_mm(through_mm if through else _mm(part, "hole_depth")),
             extent=ExtrudeExtent.THROUGH_ALL if through else ExtrudeExtent.BLIND,
         )
     )
@@ -257,4 +331,5 @@ _BUILDERS: dict[str, Callable[[PartDocument, SolidPart], None]] = {
     CONE: _build_cone,
     CYLINDER: _build_cylinder,
     PYRAMID: _build_pyramid,
+    RIM_OR_HEAD: _build_rim_or_head,
 }

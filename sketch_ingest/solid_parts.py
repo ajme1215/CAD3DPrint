@@ -13,7 +13,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
-from sketch_ingest.size_text import UNIT_MM, limit_text
+from sketch_ingest.size_text import UNIT_MM, limit_text, short_size
 
 FLAT_PART = "flat_part"
 BOX = "box"
@@ -37,12 +37,16 @@ KIND_NAMES: dict[str, tuple[str, str]] = {
 }
 
 # Kinds that ``solid_builder`` can build
-BUILDABLE_KINDS: frozenset[str] = frozenset({BOX, CYLINDER, BENT_BRACKET, CONE, PYRAMID})
+BUILDABLE_KINDS: frozenset[str] = frozenset({BOX, CYLINDER, BENT_BRACKET, CONE, PYRAMID, RIM_OR_HEAD})
 
 NO_HOLE, THROUGH, BLIND = "none", "through", "blind"
+BLIND_FROM_RIM = "blind_from_rim"  # only on a part with a rim, whose two ends are not the same
+ROUND_RIM, HEX_FLATS, HEX_CORNERS = "round", "hex_flats", "hex_corners"
+WITH_RIM, WITHOUT_RIM = "with_rim", "without_rim"
 MAX_SIZE_MM = 2000.0
 MIN_SIZE_MM = 0.05  # far below what can be printed; smaller ones do not build reliably
 _TOL_MM = 0.01  # the thinnest wall that counts as one
+_FLATS_OF_CORNERS = math.cos(math.pi / 6.0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -71,6 +75,30 @@ _HOLE_COUNT = tuple((str(n), str(n) if n else "None") for n in range(MAX_LEG_HOL
 _CHOICES: dict[str, tuple[ChoiceBox, ...]] = {
     BOX: (ChoiceBox("hole", "Hole in the top", _HOLE.options),),
     CYLINDER: (ChoiceBox("hole", "Hole along the middle", _HOLE.options),),
+    # Sketches often leave open which way a hexagon is measured and whether a length includes the rim
+    RIM_OR_HEAD: (
+        ChoiceBox(
+            "rim_shape", "Rim or head",
+            (
+                (ROUND_RIM, "Round"),
+                (HEX_FLATS, "Hexagon, size from flat side to flat side"),
+                (HEX_CORNERS, "Hexagon, size from corner to corner"),
+            ),
+        ),
+        ChoiceBox(
+            "length_is", "The length is measured",
+            ((WITH_RIM, "Over everything, with the rim or head"), (WITHOUT_RIM, "Without the rim or head")),
+        ),
+        ChoiceBox(
+            "hole", "Hole along the middle",
+            (
+                (NO_HOLE, "No hole"),
+                (THROUGH, "All the way through"),
+                (BLIND_FROM_RIM, "To a depth, from the rim or head"),
+                (BLIND, "To a depth, from the other end"),
+            ),
+        ),
+    ),
     BENT_BRACKET: (
         ChoiceBox("lying_holes", "Holes in the lying leg", _HOLE_COUNT),
         ChoiceBox("standing_holes", "Holes in the standing leg", _HOLE_COUNT),
@@ -110,6 +138,12 @@ _SIZES: dict[str, tuple[SizeBox, ...]] = {
         SizeBox("height", "Height"),
     ),
     CYLINDER: (SizeBox("outer_diameter", "Outer diameter"), SizeBox("length", "Length")),
+    RIM_OR_HEAD: (
+        SizeBox("outer_diameter", "Diameter beside the rim or head"),
+        SizeBox("rim_diameter", "Rim or head, size across"),
+        SizeBox("rim_thickness", "Rim or head, thickness"),
+        SizeBox("length", "Length"),
+    ),
     BENT_BRACKET: (
         SizeBox("lying_leg", "Lying leg, outside length"),
         SizeBox("standing_leg", "Standing leg, outside height"),
@@ -215,9 +249,9 @@ def size_boxes(part: SolidPart) -> list[SizeBox]:
     """The sizes this part needs, with the choices made so far."""
     boxes = list(_SIZES.get(part.kind, ()))
     hole = part.choices.get("hole")
-    if hole in (THROUGH, BLIND):
+    if hole in (THROUGH, BLIND, BLIND_FROM_RIM):
         boxes.append(_HOLE_DIAMETER)
-        if hole == BLIND:
+        if hole != THROUGH:
             boxes.append(_HOLE_DEPTH)
         if part.kind == BOX:
             boxes.extend(_HOLE_PLACE)
@@ -268,6 +302,21 @@ def pointed_height(part: SolidPart) -> float | None:
     return height if height > _TOL_MM else None
 
 
+def rim_across_flats(part: SolidPart) -> float | None:
+    """The narrowest size across the rim or head: a hexagon is narrower between its flat sides than between corners."""
+    across = part.size("rim_diameter")
+    return across * _FLATS_OF_CORNERS if across is not None and part.choices.get("rim_shape") == HEX_CORNERS else across
+
+
+def whole_length(part: SolidPart) -> float | None:
+    """The length of a part with a rim or a head over everything. ``None``: not known yet."""
+    length, thickness = part.size("length"), part.size("rim_thickness")
+    measured = part.choices.get("length_is")
+    if length is None or (measured == WITHOUT_RIM and thickness is None):
+        return None
+    return {WITH_RIM: length, WITHOUT_RIM: length + (thickness or 0.0)}.get(measured or "")
+
+
 def choice_boxes(part: SolidPart) -> list[ChoiceBox]:
     return list(_CHOICES.get(part.kind, ()))
 
@@ -276,7 +325,7 @@ def _every_box(kind: str) -> dict[str, SizeBox]:
     """The sizes a kind can need, whatever is chosen."""
     if kind not in _SIZES:
         return {}
-    boxes = [*_SIZES[kind], *((_HOLE_DIAMETER, _HOLE_DEPTH) if kind in (BOX, CYLINDER) else ())]
+    boxes = [*_SIZES[kind], *((_HOLE_DIAMETER, _HOLE_DEPTH) if kind in (BOX, CYLINDER, RIM_OR_HEAD) else ())]
     if kind == BENT_BRACKET:
         boxes += _LEG_HOLE_DIAMETER.values()
     if kind in (CONE, PYRAMID):
@@ -322,6 +371,8 @@ def fit_problems(part: SolidPart) -> list[str]:
 
     if part.kind == BENT_BRACKET:
         return _bracket_problems(part, given)
+    if part.kind == RIM_OR_HEAD:
+        return _rim_problems(part, given)
     if part.kind in (CONE, PYRAMID):
         slope = part.choices.get("slope", "")
         reach = _reach(part)
@@ -342,6 +393,25 @@ def fit_problems(part: SolidPart) -> list[str]:
             at, full = given.get(place), given.get(side)
             if at is not None and full is not None and not radius + _TOL_MM < at < full - radius - _TOL_MM:
                 wrong.append(f"The hole runs into the {name}.")
+    return wrong
+
+
+def _rim_problems(part: SolidPart, given: dict[str, float | None]) -> list[str]:
+    wrong = []
+    body, rim, thickness = given["outer_diameter"], rim_across_flats(part), given["rim_thickness"]
+    hole, whole = given.get("hole_diameter"), whole_length(part)
+    if body is not None and rim is not None and rim <= body + _TOL_MM:
+        if part.choices.get("rim_shape") == HEX_CORNERS and part.size("rim_diameter") > body:  # type: ignore[operator]
+            wrong.append(f"The head is only {short_size(rim, part.unit)} from flat side to flat side, not wider than the part.")
+        else:
+            wrong.append("The rim or head must be wider than the rest of the part.")
+    if whole is not None and thickness is not None and thickness >= whole - _TOL_MM:
+        wrong.append("The rim or head is as thick as the whole part is long, or thicker.")
+    if body is not None and hole is not None and hole >= body - _TOL_MM:
+        wrong.append("The hole is as wide as the part or wider.")
+    depth = given.get("hole_depth")
+    if depth is not None and whole is not None and depth >= whole - _TOL_MM:
+        wrong.append(f"The hole is as deep as the part or deeper. If it goes through, choose \"{dict(_HOLE.options)[THROUGH]}\".")
     return wrong
 
 
@@ -461,6 +531,11 @@ def prefill(reading: SolidReading, kind: str | None = None) -> Prefill:
 # (small, large, share): the small size has to be less than this share of the large one
 _MUST_FIT: dict[str, tuple[tuple[str, str, float], ...]] = {
     CYLINDER: (("hole_diameter", "outer_diameter", 1.0), ("hole_depth", "length", 1.0)),
+    RIM_OR_HEAD: (
+        ("hole_diameter", "outer_diameter", 1.0),
+        ("outer_diameter", "rim_diameter", 1.0),
+        ("rim_thickness", "length", 1.0),
+    ),
     BOX: (("hole_diameter", "width", 1.0), ("hole_diameter", "depth", 1.0), ("hole_depth", "height", 1.0)),
     BENT_BRACKET: (
         *((f"{leg}_hole_diameter", "strip_width", 1.0) for leg in LEGS),
@@ -470,7 +545,7 @@ _MUST_FIT: dict[str, tuple[tuple[str, str, float], ...]] = {
         *((f"{leg}_hole_diameter", f"{leg}_leg", 0.5) for leg in LEGS),
     ),
 }
-_DIAMETERS = ("hole_diameter", "outer_diameter", "base_diameter")
+_DIAMETERS = ("hole_diameter", "outer_diameter", "base_diameter", "rim_diameter")
 _SIGN_AS_DIGIT_RE = re.compile(r"\s*[9068]\s*(\d.*)")
 
 

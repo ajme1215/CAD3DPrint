@@ -1,6 +1,6 @@
 # Sketch to solid part: say what it is, confirm, then build
 
-**State (2026-12-23): steps 1 to 4 are built, see "Progress" at the end. Step 5 is not started.** What came before it is done (`138bc96`): the program no
+**State (2026-12-23): steps 1 to 5 are built, see "Progress" at the end.** What came before it is done (`138bc96`): the program no
 longer builds a part from guessed sizes, and it refuses a sketch it does not understand.
 
 **Why:** the Drawing Studio can only build flat outlines. A bent bracket became a flat plate and a pyramid became a slab.
@@ -88,3 +88,13 @@ middle of the outline, which must be a circle or made of straight lines. It is a
 - Sizes that cannot fit each other are marked in the form, with the reason. A 9 in front of a fraction gets the hint that it may be a Ø.
   Nothing is corrected by itself. The local model still reads such a Ø as a 9.
 - To try a changed question on the real model: `tests/solid_sheets.py` and `tests/more_solid_sheets.py` (`rough_photo` makes a sheet harder).
+
+**Step 5, cylinder with a rim or a head (built 2026-12-23).** The rim or head lies on the print bed (z = 0) and the round part goes up from it.
+- The form asks three things that sketches leave open: round or hexagon (and if the hexagon is measured between flat sides or between corners),
+  whether the length includes the rim or head, and the hole (none, through, to a depth from the rim, to a depth from the other end). The whole
+  length is shown before Build.
+- The length in the history is the one that was typed. If it is over everything, a thicker rim leaves the whole length alone; if it is
+  without the rim, a thicker rim makes the part longer.
+- Real model: `BushingWithRim` and `hexHeadPin` open this form. On both, some sizes land in the wrong box; those boxes are marked and Build
+  stays off until they are corrected. On made-up sheets nearly all sizes land right.
+- Left out: a rim that is not at the end, a rim at both ends, real threads, a countersunk or domed head.

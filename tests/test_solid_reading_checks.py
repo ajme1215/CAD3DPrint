@@ -7,10 +7,11 @@ import numpy as np
 import pytest
 
 from sketch_ingest import DrawingIngestHarness
-from sketch_ingest.solid_parts import BENT_BRACKET, BOX, CYLINDER, KIND_NAMES, ReadSize, SolidReading, prefill
+from sketch_ingest.solid_parts import BENT_BRACKET, BOX, CYLINDER, KIND_NAMES, RIM_OR_HEAD, ReadSize, SolidReading, prefill
+from sketch_ingest.solid_reader import read_solid
 from more_solid_sheets import MORE_SHEETS, draw_more, rough_photo
 from solid_sheets import draw_sheet, paper
-from test_solid_reading import BUSHING, Model
+from test_solid_reading import BUSHING, Model, said
 
 
 def fill(kind, *sizes, unit="in"):
@@ -96,3 +97,28 @@ def test_the_sheets_for_trying_the_real_model_can_be_drawn(name):
     sheet = draw_more(name)
     assert np.count_nonzero(sheet != paper()) > 5000
     assert rough_photo(sheet, 1).shape == sheet.shape
+
+
+# ---- A rim or a head --------------------------------------------------------------------------------------
+
+
+def test_the_sizes_of_a_rim_land_in_their_boxes_and_the_questions_stay_open():
+    said_sizes = [
+        said("52 mm", 52, "rim_diameter"), said("7 mm", 7, "rim_thickness"), said("31 mm", 31, "outer_diameter"),
+        said("38 mm", 38, "length"), said("hole 17 mm", 17, "hole_diameter"),
+    ]
+    got = prefill(read_solid([draw_sheet("bushing with rim")], Model("rimmed_tube", said_sizes)))
+    assert got.part.sizes == {
+        "rim_diameter": 52, "rim_thickness": 7, "outer_diameter": 31, "length": 38, "hole_diameter": 17,
+    }
+    assert got.part.choices == {} and not got.doubtful
+
+
+def test_a_rim_narrower_than_the_part_marks_both_boxes():
+    got = fill(RIM_OR_HEAD, ("31", 31, "outer_diameter"), ("26", 26, "rim_diameter"), unit="mm")
+    assert {"outer_diameter", "rim_diameter"} <= got.doubtful
+
+
+def test_a_rim_that_is_a_plain_bushing_keeps_its_sizes():
+    reading = SolidReading(RIM_OR_HEAD, sizes=[ReadSize("31", 31, "mm", "outer_diameter"), ReadSize("38", 38, "mm", "length")])
+    assert prefill(reading, CYLINDER).part.sizes == {"outer_diameter": 31, "length": 38}

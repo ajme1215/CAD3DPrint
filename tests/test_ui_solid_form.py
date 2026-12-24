@@ -358,3 +358,30 @@ def test_the_photo_of_a_pyramid_becomes_the_part(studio):
     m = dlg.generated_document.last_build.metrics
     height = (35**2 - 20**2 - 20**2) ** 0.5
     assert [m.bbox_max_mm[i] - m.bbox_min_mm[i] for i in range(3)] == pytest.approx([40, 40, height], abs=1e-3)
+
+
+def test_the_photo_of_a_bushing_with_a_rim_becomes_the_part(studio):
+    lengths = []
+
+    def owner(reading, part):
+        dlg = SolidPartDialog(reading=reading, part=part)
+        assert not dlg.btn_build.isEnabled() and "Whole length: not known yet" in dlg.lbl_height.text()
+        answer(dlg, "rim_shape", "round")
+        answer(dlg, "hole", "through")
+        assert not dlg.btn_build.isEnabled() and "The length is measured" in dlg.lbl_problem.text()
+        for measured in ("with_rim", "without_rim"):
+            answer(dlg, "length_is", measured)
+            lengths.append(dlg.lbl_height.text())
+        dlg.btn_build.click()
+        return dlg.outcome, dlg.part
+
+    sizes = [
+        said("52 mm", 52, "rim_diameter"), said("7 mm", 7, "rim_thickness"), said("31 mm", 31, "outer_diameter"),
+        said("38 mm", 38, "length"), said("hole 17 mm", 17, "hole_diameter"),
+    ]
+    dlg, _ = studio("bushing with rim", Model("rimmed_tube", sizes), answer=owner)
+    assert "38 mm" in lengths[0] and "45 mm" in lengths[1]
+    assert dlg.generated_document is not None, dlg.lbl_status.text()
+    m = dlg.generated_document.last_build.metrics
+    assert [m.bbox_max_mm[i] - m.bbox_min_mm[i] for i in range(3)] == pytest.approx([52, 52, 45], abs=1e-3)
+    assert m.volume_mm3 == pytest.approx(np.pi / 4 * (52**2 * 7 + 31**2 * 38 - 17**2 * 45), rel=1e-6)
