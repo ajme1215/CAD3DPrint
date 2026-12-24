@@ -8,6 +8,7 @@ from typing import Any
 
 from cad_core.modeling.edge_refs import EdgeRef
 from cad_core.modeling.planes import SketchPlane
+from cad_core.modeling.placement import Put
 from cad_core.modeling.references import FaceRef
 from cad_core.modeling.tool_features import (
     CircularPatternFeature,
@@ -85,6 +86,8 @@ class SketchFeature:
     # The face the places in this sketch are measured from: the origin of ``plane`` stays on it (None: the origin stays
     # where it was when the sketch was made). Holes measured from the end of a part follow that end this way.
     origin_ref: FaceRef | None = None
+    # Where its face had been moved to when ``plane`` was last found on it (None: there was no Move)
+    plane_put: Put | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -99,6 +102,8 @@ class SketchFeature:
             data["face_ref"] = self.face_ref.to_dict()
         if self.origin_ref is not None:
             data["origin_ref"] = self.origin_ref.to_dict()
+        if self.plane_put is not None:
+            data["plane_put"] = self.plane_put.to_dict()
         return data
 
     @classmethod
@@ -111,6 +116,7 @@ class SketchFeature:
             suppressed=bool(data.get("suppressed", False)),
             face_ref=FaceRef.from_dict(data["face_ref"]) if data.get("face_ref") else None,
             origin_ref=FaceRef.from_dict(data["origin_ref"]) if data.get("origin_ref") else None,
+            plane_put=Put.from_dict(data.get("plane_put")),
         )
 
 

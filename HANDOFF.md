@@ -7,7 +7,7 @@ state, the code map, known issues and the roadmap.
 
 ## 0. Cold-start checklist
 1. Read `GEMINI.md` (hard rules) and this file.
-2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`9716 passed`** expected (~7.7k of them are the generated click matrix).
+2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`9838 passed`** expected (~7.7k of them are the generated click matrix).
    The generated sets (`test_sketch_click_matrix`, `test_sketch_random_actions`) carry the `slow` marker:
    `-m "not slow"` gives a quick check while iterating (814 tests, 7688 deselected), but the full `pytest -v` is what must pass before a commit.
    In one process the full run takes about 45 minutes, because every window a test leaves open slows the next ones. One process per
@@ -36,7 +36,9 @@ state, the code map, known issues and the roadmap.
    sizes from their sketches do.** Check every unpushed commit for those first. Pushing itself still needs the owner's word; normal push only, never `main`. See what is still
    local with `git log --oneline print-tools --not --remotes=origin`. Nothing is half done: **next is what the owner reports from `docs/CLICK_TESTS.md`** (part D first), fixed before
    anything new. **Text and threads are built and reviewed too** (`docs/PRINT_TOOLS_PLAN.md` parts 2 and 3).
-   **NEXT TASK after those reports: Lay Flat and Move/Rotate** (§6, Phase 3C.2; asked for by the owner on 2026-12-24, nothing of it is built). Nothing is
+   **Lay Flat and Move / Rotate are built and reviewed** (2026-12-24, parts 4 and 5 of that plan; click tests H and I are open; not pushed). The owner's click tests of parts D, F and G
+   were good. **NEXT, in the owner's order: the UI polish** on the branch `ui-polish` (made from `print-tools`): the basics first, then 2 mockup pictures of a new layout and wait for the
+   owner's pick; **then `docs/AI_HELPER_PLAN.md`** (roadmap stage 5: plan only, wait for the owner's OK). Nothing is
    **merged into `main`**; merging needs the owner's OK. The main project folder
    is still on the older `holes-and-edges`. The worktree has no venv of its own: run `../../../.venv/bin/python` from there.
    - **Test copy:** the owner runs the app only from `.claude/worktrees/test` (detached; start:

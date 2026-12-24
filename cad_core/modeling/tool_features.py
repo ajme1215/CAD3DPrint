@@ -343,7 +343,11 @@ class RoundPick:
             "place": self.place, "places": self.places, "sketch_id": self.sketch_id, "point_id": self.point_id,
             "along_mm": self.along_mm,
         }
-        return data if self.put is None else {**data, "put": self.put.to_dict(), "made_by": self.made_by}
+        if self.put is not None:
+            data["put"] = self.put.to_dict()
+        if self.made_by is not None:
+            data["made_by"] = self.made_by
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> RoundPick:

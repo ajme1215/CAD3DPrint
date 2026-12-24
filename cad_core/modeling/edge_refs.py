@@ -295,8 +295,8 @@ def edge_ref_from_pick(shape: TopoDS_Shape, edge_index: int, face_refs: Mapping[
 
     ``face_refs``: face index -> linked reference of the same shape (``BuildResult.face_refs``). Raises
     ``IndexError`` for an index out of range and ``FeatureError`` (a ``ValueError``, plain words) for an edge a
-    fillet / chamfer cannot use (not in ``pickable_edge_indices``: a seam or a degenerated edge). ``put``: of the body, for an
-    edge without a linked face.
+    fillet / chamfer cannot use (not in ``pickable_edge_indices``: a seam or a degenerated edge). ``put``: of what it
+    belongs to (``moved_parts.put_at``), for an edge without a linked face.
     """
     topo = _Topology(shape)
     if not 0 <= edge_index < len(topo.edges):
@@ -327,6 +327,11 @@ def edge_ref_from_pick(shape: TopoDS_Shape, edge_index: int, face_refs: Mapping[
         raised=raised,
         put=refs[0].put if refs[0] is not None and refs[0].is_linked else put,
     )
+
+
+def edge_faces(shape: TopoDS_Shape, edge_index: int) -> list[int]:
+    """The faces beside edge ``edge_index``."""
+    return _Topology(shape).adjacent[edge_index]
 
 
 def face_edge_indices(shape: TopoDS_Shape, face_index: int) -> list[int]:
@@ -728,8 +733,7 @@ def resolve_edge_refs(
         if not hits and not ambiguous:
             here = carry(ref, places or {})
             now = np.array([here.start_mm, here.mid_mm, here.end_mm], dtype=np.float64)
-            # it went along with the body, or it is of something added after the Move, which did not
-            hits = _rule_geometry(topo, ref, now, face_keys) or _rule_geometry(topo, ref, want, face_keys)
+            hits = _rule_geometry(topo, ref, now, face_keys)
         if not hits:
             res.missing.append(ri)
             continue

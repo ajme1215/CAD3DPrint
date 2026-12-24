@@ -111,10 +111,12 @@ def linear_moves(direction: Vec3, spacing_mm: float, count: int) -> list[gp_Trsf
     return out
 
 
-def axis_of(axis: str, edge: TopoDS_Edge | None, picked: EdgeRef | None, *, round_ok: bool) -> tuple[Vec3, Vec3]:
+def axis_of(
+    axis: str, edge: TopoDS_Edge | None, picked: EdgeRef | None, *, round_ok: bool, since: Placement = Placement(),
+) -> tuple[Vec3, Vec3]:
     """(point, unit direction) of a pattern's axis: X / Y / Z through the origin, or the found ``edge``: along a
     straight one, or (``round_ok``) through the centre of a round one. A straight edge keeps the direction it had when
-    it was picked."""
+    it was picked, and a round one turns the same way round. ``since``: how the part was moved since then."""
     if axis in ("X", "Y", "Z"):
         i = "XYZ".index(axis)
         return (0.0, 0.0, 0.0), (float(i == 0), float(i == 1), float(i == 2))
@@ -125,13 +127,13 @@ def axis_of(axis: str, edge: TopoDS_Edge | None, picked: EdgeRef | None, *, roun
         line = curve.Line()
         p, d = line.Location(), line.Direction()
         v = (d.X(), d.Y(), d.Z())
-        want = [b - a for a, b in zip(picked.start_mm, picked.end_mm)] if picked is not None else v
+        want = since.direction(tuple(b - a for a, b in zip(picked.start_mm, picked.end_mm))) if picked is not None else v
         sign = -1.0 if sum(a * b for a, b in zip(v, want)) < 0.0 else 1.0
     elif round_ok and curve.GetType() == GeomAbs_Circle:
         pos = curve.Circle().Position()
         p, d = pos.Location(), pos.Direction()
         v = (d.X(), d.Y(), d.Z())
-        sign = -1.0 if max(v, key=abs) < 0.0 else 1.0
+        sign = -1.0 if max(since.inverse().direction(v), key=abs) < 0.0 else 1.0
     else:
         raise FeatureError("Click a straight or a round edge" if round_ok else "The direction needs a straight edge")
     return (p.X(), p.Y(), p.Z()), (sign * v[0], sign * v[1], sign * v[2])

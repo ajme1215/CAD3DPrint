@@ -13,6 +13,7 @@ from dataclasses import replace
 import numpy as np
 from OCP.TopoDS import TopoDS_Shape
 
+from cad_core.modeling import moved_parts
 from cad_core.modeling.document import BuildResult
 from cad_core.modeling.edge_refs import same_face
 from cad_core.modeling.errors import FeatureError
@@ -63,7 +64,7 @@ def stand_on(shape: TopoDS_Shape, face_index: int, mesh: PrintMesh | None = None
 def choose(build: BuildResult, face_index: int) -> FacePick:
     """What to remember of a face to stand on. A face that several steps share names one of them, so it can move with that step."""
     assert build.shape is not None
-    pick = face_pick(build.shape, face_index, build.face_refs, build.put)
+    pick = face_pick(build.shape, face_index, build.face_refs, build.put_at(face_index))
     if pick.ref is not None or pick.normal is None:
         return pick
     face = get_indexed_faces(build.shape)[face_index]
@@ -112,11 +113,15 @@ def _find(build: BuildResult, pick: FacePick) -> int | None:
 def without_step(build: BuildResult | None, pick: FacePick, feature_id: str) -> FacePick:
     """``pick`` when that step is deleted. A new step may get its id, so the pick only keeps its plane as it is now."""
     if pick.ref is None or pick.ref.feature_id != feature_id:
-        return pick
+        if build is None or not build.along:
+            return pick
+        return moved_parts.without_step(pick, feature_id, build.places, moved_parts.beside(feature_id, build.along, build.body_name))
     if build is None or build.shape is None or pick.normal is None:
         return replace(pick, ref=None, put=None)
     point, normal = _plane_now(build, pick)
-    return replace(pick, point_mm=tuple(point.tolist()), normal=tuple(normal.tolist()), ref=None, put=build.put)
+    beside = moved_parts.beside(feature_id, build.along, build.body_name)
+    put = Put(beside, build.places.get(beside, Placement())) if build.along else None
+    return replace(pick, point_mm=tuple(point.tolist()), normal=tuple(normal.tolist()), ref=None, put=put)
 
 
 def standing(build: BuildResult, pick: FacePick | None, mesh: PrintMesh | None = None) -> Placement:

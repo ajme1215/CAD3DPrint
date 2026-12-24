@@ -127,7 +127,17 @@ Feature History: double-click to edit it, tick it off, delete it, undo it.
    box around it) or around the origin.
 2. The three distances are in the Sizes list and may have names and formulas; they may be 0 or negative. Angles are not in that list, as in every other step.
 3. What is made on the part after the Move (sketch on a face, hole, fillet, shell, text, thread, mirror about a face, pattern along an edge) stays on the same place of the
-   part when the Move is changed, ticked off or deleted. Lay Flat keeps its face too.
-4. What is drawn on an origin plane or an offset plane stays where it is, before and after the Move: the Move takes along the body, not the sketches it was drawn with.
+   part when the Move is changed, ticked off or deleted. So does what is made on that (a pin on a boss on the moved part), and an offset plane from a face of it. Lay Flat
+   keeps its face too.
+4. What is drawn on an origin plane stays where it is, before and after the Move: the Move takes along the body, not the sketches it was drawn with.
 5. Each pick on a moved part keeps where the part had been moved to then (`placement.Put`, `"put"` in the file, only after a Move). `BuildResult.places` says where each
    step and body is now, and `placement.carry` takes the pick along. Files without a Move are what they always were.
+6. `moved_parts.py` keeps account of what goes along: a step made on something that was moved gets its place. A face no step is known to have made belongs to the step whose
+   shape it lies on, else to what most of its border touches (`put_at`). A pick is only looked for where its own thing is now: never a second try at the old place.
+
+**What the review of Move / Rotate changed (2026-12-24):** a fresh subagent found six things, all reproduced.
+- Fixed: what was made on a boss that was made after the Move stayed behind; copies about a round edge could turn the other way round; when the step under something was ticked
+  off or deleted, it stood where the part was before the Move changed; something on a chamfer of a part that was *not* moved jumped along, and Measure could take the next
+  hole; a thread on a body that was moved and then joined; a damaged file now says so.
+- Left: (a) when a kept body was joined to another one (`keep_tool`, only possible by hand in the file), a Move of one loses the links of the other; (b) each step of the live
+  preview takes about a second on a part with a 100 mm M30 thread.

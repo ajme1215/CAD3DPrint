@@ -7,6 +7,7 @@ import math
 
 import numpy as np
 import pytest
+from OCP.BRepAdaptor import BRepAdaptor_Curve
 
 from cad_core import Length, PartDocument, Sketch, SketchFeature, SketchPlane
 from cad_core.modeling.errors import FeatureError
@@ -21,14 +22,15 @@ from cad_core.modeling.features import (
     OperationType,
 )
 from cad_core.modeling.face_picks import face_pick
-from cad_core.modeling.lay_flat import standing
-from cad_core.modeling.operations import _volume, analyze_shape, boolean_common, get_indexed_faces, inspect_face
+from cad_core.modeling.lay_flat import choose, standing
+from cad_core.modeling.operations import _volume, analyze_shape, boolean_common, get_indexed_edges, get_indexed_faces, inspect_edge, inspect_face
 from cad_core.modeling.placement import Placement
 from cad_core.modeling.references import FaceRef
 from cad_core.modeling.size_links import SizeRef
 from cad_core.modeling.sizes import change_sizes, list_sizes, name_size, type_name_value, type_size
 from cad_core.modeling.tool_edit import MSG_TOOL_INPUT, ToolSession
 from cad_core.modeling.tool_features import MirrorFeature, MoveFeature
+from cad_core.units import Angle
 from tests.test_kernel_review import Part
 from tests.test_lay_flat import box_of
 from tests.test_thread_core import bolt, round_at
@@ -140,7 +142,7 @@ def _face_sketch(doc, face: int, circles):
     """A sketch on a face of the part, like the window starts it."""
     build, n = doc.last_build, len(doc.features)
     plane, ref = SketchPlane.from_shape_face(build.shape, face), build.face_ref(face)
-    ref = dataclasses.replace(ref, fallback_plane=plane) if ref is not None else FaceRef.fixed(plane, build.put)
+    ref = dataclasses.replace(ref, fallback_plane=plane) if ref is not None else FaceRef.fixed(plane, build.put_at(face))
     sk = Sketch(id=f"sk_{n}", name=f"Sketch {n}")
     for world, r in circles:
         u, v = plane.to_local(world)
@@ -294,6 +296,233 @@ def test_the_part_may_still_grow_under_the_move(name):
     same_body(place_of(turned).shape(plain.last_build.shape), turned.last_build.shape)
 
 
+# ---- What was made on something that was made on the moved part ------------------------------------------------
+
+
+def _outline(doc, face: int, corners):
+    """A sketch of straight lines on a face; ``corners``: places of the plate as drawn."""
+    sid = _face_sketch(doc, face, [])
+    feat = doc.get_feature(sid)
+    ids = [feat.sketch.add_point(*map(float, feat.plane.to_local(_on_part(doc, *c)))) for c in corners]
+    for a, b in zip(ids, ids[1:] + ids[:1]):
+        feat.sketch.add_line(a, b)
+    return sid
+
+
+def _block(doc):
+    """A block on the top of the plate, X 6..18, Y 5..13, Z 10..15, not in its middle."""
+    sid = _outline(doc, _face(doc, 20, 10, 10), [(6, 5, 10), (18, 5, 10), (18, 13, 10), (6, 13, 10)])
+    doc.add_feature(ExtrudeFeature("block", "Block", sid, mm(5.0)))
+
+
+def _pin_at(face, center, r=1.0):
+    def make(doc):
+        sid = _face_sketch(doc, _face(doc, *face), [(_on_part(doc, *center), r)])
+        doc.add_feature(ExtrudeFeature("pin", "Pin", sid, mm(4.0)))
+
+    return make
+
+
+def _hole_in_block(doc):
+    s = SolidFeatureSession(doc, "hole")
+    s.set_placement_face(_face(doc, 12, 9, 15))
+    s.add_center_world(_on_part(doc, 8, 7, 15))
+    s.set_fields(extent=ExtrudeExtent.THROUGH_ALL.value)
+    assert s.update().ok, s.last_preview.message
+    s.commit(doc)
+
+
+def _pin_on_a_plane(doc):
+    _tool("plane", [("face", (12, 9, 15))], offset=2.0)(doc)
+    doc.rebuild()
+    fid = doc.features[-1].id
+    plane = doc.last_build.tool_planes[fid]
+    sk = Sketch(id="on_plane", name="On plane")
+    u, v = plane.to_local(_on_part(doc, 8, 7, 17))
+    sk.add_circle(sk.add_point(float(u), float(v)), 1.0)
+    doc.add_feature(SketchFeature(sk.id, sk.name, plane, sk, face_ref=FaceRef(fid, "plane", plane)))
+    doc.add_feature(ExtrudeFeature("pin", "Pin", sk.id, mm(4.0), direction=ExtrudeDirection.REVERSE))
+
+
+def _chamfer_one_piece(doc):
+    """The edge of the block is cut in two by a slot; one of the two is chamfered."""
+    sid = _outline(doc, _face(doc, 12, 9, 15), [(9, 4, 15), (11, 4, 15), (11, 14, 15), (9, 14, 15)])
+    doc.add_feature(ExtrudeFeature("slot", "Slot", sid, mm(5.0), OperationType.CUT, ExtrudeDirection.REVERSE))
+    doc.rebuild()
+    s = SolidFeatureSession(doc, "chamfer")
+    s.toggle_edge(_edge(doc, 7.5, 5, 15))
+    assert s.update(distance=0.5).ok, s.last_preview.message
+    s.commit(doc)
+
+
+ON_THE_BLOCK = {
+    "pin on its top": _pin_at((12, 9, 15), (8, 7, 15)),
+    "pin on its side": _pin_at((18, 9, 12.5), (18, 7, 13)),
+    "hole": _hole_in_block,
+    "text": _tool("text", [("face", (12, 9, 15))], text="F", height=4.0),
+    "pin on a plane over it": _pin_on_a_plane,
+    "pattern along its edge": _tool("linear_pattern", [("edge", (12, 5, 15))], sources=["block"], spacing=14.0, count=2),
+    "chamfer on one piece of its edge": _chamfer_one_piece,
+}
+
+
+@pytest.mark.parametrize("name", ON_THE_BLOCK)
+def test_what_is_made_on_something_that_was_made_on_the_moved_part_goes_along_too(name):
+    doc = plate(holes=())
+    fid = move(doc, **FIRST)
+    _block(doc)
+    doc.rebuild()
+    ON_THE_BLOCK[name](doc)
+    build = doc.rebuild()
+    assert build.success, [s.message for s in build.feature_statuses]
+    before, first = build.shape, place_of(doc)
+    for turned in (dict(FIRST, dx=99.0), dict(FIRST, rx=180.0), SECOND):  # along the top, half round, anything
+        change(doc, fid, **turned)
+        same_body(first.inverse().then(place_of(doc)).shape(before), doc.last_build.shape)
+    doc = reloaded(doc)
+    doc.remove_feature(fid)
+    assert doc.rebuild().success
+    same_body(first.inverse().shape(before), doc.last_build.shape)
+
+
+def test_copies_about_a_round_edge_go_the_same_way_round():
+    doc = plate(holes=((20.0, 10.0),), dia=6.0)
+    fid = move(doc, **FIRST)
+    _boss(doc)
+    doc.rebuild()
+    s = ToolSession(doc, "circular_pattern", source_ids=["boss"])
+    shape = s.pick_shape()
+    rim = [i for i in s.pickable_edge_indices() if inspect_edge(shape, i).radius_mm == pytest.approx(3.0)]
+    top = _on_part(doc, 20, 10, 10)
+    s.click_edge(next(i for i in rim if math.dist(_center(shape, i), top) < 1e-6))
+    assert s.update(angle=30.0, count=2).ok, s.last_preview.message
+    s.commit(doc)
+    before, first = doc.rebuild().shape, place_of(doc)
+    for turned in (dict(FIRST, rx=180.0), dict(FIRST, ry=-90.0), SECOND):
+        change(doc, fid, **turned)
+        same_body(first.inverse().then(place_of(doc)).shape(before), doc.last_build.shape)
+
+
+def _center(shape, i) -> np.ndarray:
+    c = BRepAdaptor_Curve(get_indexed_edges(shape)[i]).Circle().Location()
+    return np.array([c.X(), c.Y(), c.Z()])
+
+
+@pytest.mark.parametrize("how", ["switched off", "deleted"])
+@pytest.mark.parametrize("name", ["pin on its top", "pin on a plane over it", "mirror about its side", "up to its top"])
+def test_when_the_step_under_it_is_gone_it_still_goes_along(name, how):
+    """The place it was picked at is a place on the part, not one in the room."""
+    more = {
+        "mirror about its side": _tool("mirror", [("face", (18, 9, 12.5))]),
+        "up to its top": lambda doc: _up_to_the_block(doc),
+    }
+    doc = plate(holes=())
+    fid = move(doc, **FIRST)
+    _block(doc)
+    doc.rebuild()
+    {**ON_THE_BLOCK, **more}[name](doc)
+    doc.rebuild()
+    if how == "deleted":
+        doc.remove_feature("block")
+    else:
+        doc.set_suppressed("block", True)
+    build = doc.rebuild()
+    assert build.success and any(s.warning for s in build.feature_statuses)
+    before, first = build.shape, place_of(doc)
+    doc = reloaded(doc)
+    doc.get_feature(fid).dx, doc.get_feature(fid).rz = mm(77.0), Angle.from_degrees(90.0)
+    assert doc.rebuild().success
+    same_body(first.inverse().then(place_of(doc)).shape(before), doc.last_build.shape)
+
+
+def _up_to_the_block(doc):
+    """A slab beside the plate, from the plane of its bottom to that of the top of the block."""
+    top = doc.last_build.face_ref(_face(doc, 12, 9, 15))
+    sid = _face_sketch(doc, _face(doc, 20, 10, 0), [(_on_part(doc, 40, 10, 0), 4.0)])
+    doc.add_feature(ExtrudeFeature("up", "Up", sid, mm(1.0), extent=ExtrudeExtent.UP_TO_FACE, up_to_face=top))
+
+
+# ---- What was not moved stays -----------------------------------------------------------------------------------
+
+
+def _beside_the_part():
+    """The plate moved, then a bar from an origin plane with a row of holes 10 mm apart."""
+    doc = plate(holes=())
+    fid = move(doc, dx=5.0)
+    sk = Sketch(id="bar_sk", name="Bar sketch")
+    sk.add_rectangle(0.0, 18.0, 50.0, 20.0)
+    doc.add_feature(SketchFeature(sk.id, sk.name, SketchPlane.XY(), sk))
+    doc.add_feature(ExtrudeFeature("bar", "Bar", sk.id, mm(30.0)))
+    dots = Sketch(id="dots", name="Dots")
+    for x in (10.0, 20.0, 30.0, 40.0):
+        dots.add_point(x, 30.0)
+    doc.add_feature(SketchFeature(dots.id, dots.name, SketchPlane.XY(offset_z=30.0), dots))
+    doc.add_feature(HoleFeature("holes", "Holes", "dots", mm(4.0), extent=ExtrudeExtent.THROUGH_ALL))
+    assert doc.rebuild().success
+    return doc, fid
+
+
+def test_something_on_a_chamfer_of_a_part_that_was_not_moved_stays_there():
+    doc, fid = _beside_the_part()
+    s = SolidFeatureSession(doc, "chamfer")
+    s.toggle_edge(edge_at(s.pick_shape(), 25, 38, 30))
+    assert s.update(distance=5.0).ok, s.last_preview.message
+    s.commit(doc)
+    shape = doc.rebuild().shape
+    slope = next(i for i in range(len(get_indexed_faces(shape))) if 0.1 < abs((inspect_face(shape, i).normal or (0, 0, 0))[2]) < 0.9)
+    doc.lay_flat = choose(doc.last_build, slope)
+    stood = standing(doc.last_build, doc.lay_flat)
+    sid = _face_sketch(doc, slope, [(_middle(doc, slope), 1.0)])
+    doc.add_feature(ExtrudeFeature("pin", "Pin", sid, mm(4.0)))
+    doc.rebuild()
+    pin = _middle(doc, round_at(doc.last_build.shape, 1.0))
+    doc.get_feature(fid).dy = mm(-3.0)
+    assert doc.rebuild().success
+    assert _middle(doc, round_at(doc.last_build.shape, 1.0)) == pytest.approx(pin)
+    doc.remove_feature("pin")
+    assert standing(doc.rebuild(), doc.lay_flat).turn == stood.turn
+
+
+def test_a_measured_hole_of_a_part_that_was_not_moved_is_not_taken_for_the_next_one():
+    doc, fid = _beside_the_part()
+    s = ToolSession(doc, "measure")
+    shape = s.pick_shape()
+    walls = [i for i in range(len(get_indexed_faces(shape))) if inspect_face(shape, i).radius_mm == pytest.approx(2.0)]
+    s.click_face(next(i for i in walls if inspect_face(shape, i).centroid_mm[0] == pytest.approx(20.0)))
+    s.click_face(face_at(shape, x=0))
+    assert s.update().ok
+    s.commit(doc)
+    want = [m.rows for m in doc.rebuild().measurements.values()]
+    doc.get_feature(fid).dx = mm(15.0)
+    assert doc.rebuild().success
+    assert [m.rows for m in doc.last_build.measurements.values()] == want
+
+
+def test_a_thread_on_a_body_that_was_moved_before_it_was_joined():
+    p = Part()
+    p.block(0, 10, rects=[(0, 0, 40, 20)])
+    p.add(ExtrudeFeature, p.sketch(0, circles=[(60, 10, 4)]), mm(25.0), OperationType.NEW_BODY, body_name="Pin")
+    p.add(MoveFeature, dx=mm(-40.0), body_name="Pin")
+    p.add(BooleanFeature, BooleanOp.UNION, "Main", "Pin")
+    assert p.ok()
+    s = ToolSession(p.doc, "thread")
+    s.click_face(round_at(s.pick_shape(), 4.0))
+    assert s.update().ok, s.last_preview.message
+    s.commit(p.doc)
+    assert reloaded(p.doc).rebuild().success
+
+
+def test_a_damaged_place_is_said_in_plain_words():
+    doc = plate(holes=())
+    move(doc, **FIRST)
+    _boss(doc)
+    doc.rebuild()
+    data = doc.to_dict()
+    next(f for f in data["features"] if f.get("face_ref"))["face_ref"]["put"]["turn"] = [[0.0] * 3] * 3
+    with pytest.raises(ValueError, match="The file is damaged"):
+        PartDocument.from_dict(data)
+
+
 def test_a_step_before_the_move_can_still_be_edited():
     doc = plate(holes=())
     STEPS["fillet"](doc)
@@ -435,7 +664,7 @@ def test_the_part_still_stands_on_the_chosen_face(known):
     build = p.build()
     face = face_at(build.shape, x=40 if known else -40)
     assert (build.face_ref(face) is not None) == known
-    p.doc.lay_flat = face_pick(build.shape, face, build.face_refs, build.put)
+    p.doc.lay_flat = face_pick(build.shape, face, build.face_refs, build.put_at(face))
     fid = move(p.doc, **SECOND)
     for _ in range(2):
         build = p.doc.last_build
@@ -449,8 +678,10 @@ def test_a_new_body_in_place_of_the_old_one_was_not_moved():
     p.block(0, 10, rects=[(0, 0, 40, 20)])
     p.add(MoveFeature, dx=mm(5.0))
     p.add(ExtrudeFeature, p.sketch(0, rects=[(0, 0, 10, 10)]), mm(5.0), OperationType.NEW_BODY)
-    assert p.ok() and p.built.put is None
-    assert p.built.face_ref(face_at(p.built.shape, z=5)).put is None
+    assert p.ok()
+    face = face_at(p.built.shape, z=5)
+    assert p.built.put_at(face).place.stays
+    assert p.built.face_ref(face).put is None
 
 
 def test_an_unknown_middle_is_refused():

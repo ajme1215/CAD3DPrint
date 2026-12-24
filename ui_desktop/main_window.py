@@ -1445,7 +1445,9 @@ class CadMainWindow(ToolModeMixin, StandModeMixin, QMainWindow):
         # Phase 3B: remember the face link (the producing feature + role), else a fixed copy of the plane
         # (a linked reference keeps exactly the plane the sketch is drawn on as its fallback)
         ref = self._last_build.face_ref(face_index)
-        self._sketch_face_ref = dataclasses.replace(ref, fallback_plane=plane) if ref is not None else FaceRef.fixed(plane, self._last_build.put)
+        self._sketch_face_ref = dataclasses.replace(ref, fallback_plane=plane) if ref is not None else FaceRef.fixed(
+            plane, self._last_build.put_at(face_index)
+        )
         _, name = self._next_sketch_id()
         self._enter_sketch(SketchEditSession(plane, name=name), f"{name} (new, on face #{face_index})")
         return True
@@ -1552,6 +1554,7 @@ class CadMainWindow(ToolModeMixin, StandModeMixin, QMainWindow):
             new_feat.suppressed = old.suppressed
             new_feat.face_ref = old.face_ref  # a re-edited face sketch stays linked to its face
             new_feat.origin_ref = old.origin_ref  # ... and its places stay measured from the same end
+            new_feat.plane_put = old.plane_put
             idx = self.document.features.index(old)
             self.document.features[idx] = new_feat
             label = f"Edit {old.name}"
@@ -2966,7 +2969,7 @@ class CadMainWindow(ToolModeMixin, StandModeMixin, QMainWindow):
             )
             return False
         if ref is None:
-            ref = FaceRef.fixed(plane, build.put)
+            ref = FaceRef.fixed(plane, build.put_at(face_index))
         self._stop_face_pick()
         session.set_fields(up_to_face=ref, extent=ExtrudeExtent.UP_TO_FACE.value)
         self.feature_panel.set_face_label(describe_face_ref(self.document, ref))

@@ -245,6 +245,11 @@ def _along(frame: gp_Ax2, point: gp_Pnt) -> tuple[float, float]:
     return along, math.sqrt(max(0.0, sum(c * c for c in v) - along * along))
 
 
+def _after(sketch_id: str, made_by: str, places: Places) -> Placement:
+    """How what was made from a sketch was moved after it. The sketch itself may be on something that was moved before."""
+    return places.get(sketch_id, Placement()).inverse().then(places.get(made_by, Placement()))
+
+
 def _drawn(features: Iterable[Feature], places: Places) -> list[tuple[str | None, SketchFeature]]:
     """The sketches where the part shows them. One whose feature was moved after it is there with that feature (its id), and as it
     was drawn only if something else uses it too."""
@@ -255,7 +260,7 @@ def _drawn(features: Iterable[Feature], places: Places) -> list[tuple[str | None
         users = [f.id for f in features if getattr(f, "sketch_id", None) == sketch.id]
         if not users or any(fid not in places for fid in users):
             out.append((None, sketch))
-        out += [(fid, replace(sketch, plane=places[fid].plane(sketch.plane))) for fid in users if fid in places]
+        out += [(fid, replace(sketch, plane=_after(sketch.id, fid, places).plane(sketch.plane))) for fid in users if fid in places]
     return out
 
 
@@ -264,7 +269,7 @@ def round_pick(
 ) -> RoundPick:
     """What to remember of a clicked rod or hole. ``FeatureError`` for any other face. ``features``: those the part is made
     of; a circle or point of their sketches on the axis is remembered too, so the thread moves along when it is moved.
-    ``places``: what was moved; ``put``: where the body was moved to."""
+    ``places``: what was moved; ``put``: where the body was moved to (``moved_parts.put_at``)."""
     found = _read_round(get_indexed_faces(shape)[index])
     if found is None:
         raise FeatureError("that face is not round: click the side of a rod or the wall of a hole")
@@ -312,7 +317,7 @@ def follow_sketch(pick: RoundPick, sketches: Mapping[str, SketchFeature], places
     if sketch is None or pick.point_id not in sketch.sketch.points:
         return carry(pick, places)
     origin, normal = _center(sketch, pick.point_id)
-    move = places.get(pick.made_by or "", Placement())
+    move = _after(sketch.id, pick.made_by, places) if pick.made_by is not None else Placement()
     origin, normal = move.points(origin), move.directions(normal)
     return replace(pick, point_mm=tuple((origin + pick.along_mm * normal).tolist()), axis=tuple(normal.tolist()))
 

@@ -106,7 +106,10 @@ class Placement:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> Placement:
-        return cls.of(np.array(data["turn"], dtype=np.float64).reshape(3, 3), np.array(data["shift"], dtype=np.float64).reshape(3))
+        turn, shift = (np.array(data[key], dtype=np.float64) for key in ("turn", "shift"))
+        if turn.shape != (3, 3) or shift.shape != (3,) or np.abs(turn @ turn.T - np.eye(3)).max() > 1e-6 or np.linalg.det(turn) < 0:
+            raise ValueError("The file is damaged: a place on a moved part is not a turn and a shift")
+        return cls.of(turn, shift)
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,19 +137,20 @@ def body_key(body_name: str) -> str:
     return f"body:{body_name}"
 
 
-def put_of(key: str, places: Places) -> Put | None:
-    return Put(key, places[key]) if key in places else None
-
-
 P = TypeVar("P")
 
 
-def carry(pick: P, places: Places) -> P:
-    """``pick`` (anything with a ``put`` and a ``moved``) on the same place of its body now."""
+def moved_since(pick: Any, places: Places) -> Placement:
+    """How the thing ``pick`` (anything with a ``put``) is on was moved since it was picked."""
     put = getattr(pick, "put", None)
-    if put is None:
+    now = places.get(put.of, Placement()) if put is not None else None
+    return Placement() if now is None or now == put.place else put.place.inverse().then(now)
+
+
+def carry(pick: P, places: Places) -> P:
+    """``pick`` (anything with a ``put`` and a ``moved``) on the same place of the part now."""
+    move = moved_since(pick, places)
+    if move.stays:
         return pick
-    now = places.get(put.of, Placement())
-    if now == put.place:
-        return pick
-    return replace(pick.moved(put.place.inverse().then(now)), put=Put(put.of, now))  # type: ignore[attr-defined,type-var]
+    of = pick.put.of  # type: ignore[attr-defined]
+    return replace(pick.moved(move), put=Put(of, places.get(of, Placement())))  # type: ignore[attr-defined,type-var]

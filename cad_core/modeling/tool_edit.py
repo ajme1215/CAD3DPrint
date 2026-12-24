@@ -43,6 +43,7 @@ from cad_core.modeling.font_outlines import clean_text
 from cad_core.modeling.measure import Measurement
 from cad_core.modeling.operations import analyze_shape
 from cad_core.modeling.planes import SketchPlane
+from cad_core.modeling.placement import Put
 from cad_core.modeling.references import FaceRef
 from cad_core.modeling.text_ops import face_middle, face_under
 from cad_core.modeling.thread_ops import round_pick, suggest_size
@@ -238,10 +239,11 @@ class ToolSession(SolidFeatureSession):
     def plane_choices(self) -> list[tuple[str, FaceRef]]:
         """The planes to choose from; a face that was clicked comes last."""
         out = [(name, FaceRef.fixed(plane)) for name, plane in ORIGIN_PLANES]
-        planes = self.pick_build().tool_planes
+        planes, places = self.pick_build().tool_planes, self.pick_build().places
         for f in self.base_document().features[: self.index]:
             if isinstance(f, PlaneFeature) and f.id in planes:
-                out.append((f.name, FaceRef(f.id, "plane", planes[f.id])))
+                put = Put(f.id, places[f.id]) if f.id in places else None
+                out.append((f.name, FaceRef(f.id, "plane", planes[f.id], put=put)))
         ref = self.plane_ref
         # the chosen one exactly as it is stored (the plane it names may have moved since)
         out = [(name, ref if same_face(r, ref) else r) for name, r in out]
@@ -261,7 +263,7 @@ class ToolSession(SolidFeatureSession):
         except ValueError:
             raise FeatureError("that face is not flat: click a flat face") from None
         ref = self.pick_face_refs().get(index)
-        return FaceRef.fixed(plane, self.pick_put()) if ref is None else dataclasses.replace(ref, fallback_plane=plane)
+        return FaceRef.fixed(plane, self.pick_put(index)) if ref is None else dataclasses.replace(ref, fallback_plane=plane)
 
     def used_plane(self) -> SketchPlane | None:
         """The plane the last ``update`` used (mirror, text) or made (offset plane)."""
@@ -337,7 +339,7 @@ class ToolSession(SolidFeatureSession):
         shape = self.pick_shape()
         if shape is None:
             raise IndexError("There is no model to pick on")
-        return face_pick(shape, index, self.pick_face_refs(), self.pick_put())
+        return face_pick(shape, index, self.pick_face_refs(), self.pick_put(index))
 
     def click_edge(self, index: int) -> bool:
         """A click on edge ``index`` of the pick model. True: added / used; False: taken away.
@@ -368,7 +370,7 @@ class ToolSession(SolidFeatureSession):
             self._put_text(index, point)
             return True
         if self.kind == "thread":
-            pick = round_pick(self.pick_shape(), index, self._features_before(), self.pick_build().places, self.pick_put())
+            pick = round_pick(self.pick_shape(), index, self._features_before(), self.pick_build().places, self.pick_put(index))
             if pick != self.feature.face:  # the same one again keeps the size that was chosen
                 self.feature.face, self.feature.size = pick, suggest_size(pick)
             return True

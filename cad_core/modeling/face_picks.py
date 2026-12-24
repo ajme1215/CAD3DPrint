@@ -70,7 +70,7 @@ class FacePick:
 
 def face_pick(shape: TopoDS_Shape, face_index: int, face_refs: Mapping[int, FaceRef], put: Put | None = None) -> FacePick:
     """The pick of face ``face_index`` (``get_indexed_faces`` order, as the viewport picks it). ``IndexError`` for a
-    bad index. ``put``: of the body, for a face without a link."""
+    bad index. ``put``: of what the face belongs to (``moved_parts.put_at``), for a face without a link."""
     from cad_core.modeling.operations import get_indexed_faces, inspect_face  # local: operations imports features
 
     info = inspect_face(shape, face_index)
@@ -109,15 +109,10 @@ def find_face(
     shape: TopoDS_Shape, pick: FacePick, face_refs: Mapping[int, FaceRef], places: Places | None = None,
 ) -> int | None:
     """Index of the picked face on ``shape``, or None when it is not there any more (or not clear which one it is). ``places``: what
-    was moved. A face that did not go along with the body is one of something added after the Move."""
-    here = carry(pick, places or {})
-    found = _find_face(shape, here, face_refs)
-    return _find_face(shape, pick, face_refs) if found is None and here is not pick else found
-
-
-def _find_face(shape: TopoDS_Shape, pick: FacePick, face_refs: Mapping[int, FaceRef]) -> int | None:
+    was moved."""
     from cad_core.modeling.operations import get_indexed_faces, inspect_face  # local: operations imports features
 
+    pick = carry(pick, places or {})
     faces = get_indexed_faces(shape)
     if pick.ref is not None:
         linked = [i for i, ref in face_refs.items() if same_face(ref, pick.ref)]

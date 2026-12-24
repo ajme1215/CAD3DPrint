@@ -46,6 +46,7 @@ from cad_core.modeling.edge_refs import (
     EdgeRef,
     describe_edge_ref,
     edge_index_of,
+    edge_faces,
     edge_ref_from_pick,
     face_edge_indices,
     resolve_edge_refs,
@@ -78,7 +79,8 @@ from cad_core.modeling.features import (
 from cad_core.modeling.hole_ops import CENTER_MERGE_TOL_MM, default_direction, hole_centers
 from cad_core.modeling.hole_standards import CSK_ANGLE_DEG, preset_fields, preset_matches
 from cad_core.modeling.operations import get_indexed_edges, select_edges
-from cad_core.modeling.placement import Put, body_key, put_of
+from cad_core.modeling.moved_parts import put_at
+from cad_core.modeling.placement import Put
 from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.references import FaceRef, identify_faces
 from cad_core.sketch.commands import pretty_id
@@ -729,9 +731,11 @@ class SolidFeatureSession:
         ``edge_index`` argument) is a ``get_indexed_edges`` / ``get_indexed_faces`` index of this shape."""
         return self._pick_model()[0]
 
-    def pick_put(self) -> Put | None:
-        """Where the Move steps have put the body the feature works on."""
-        return put_of(body_key(getattr(self.feature, "body_name", self._active_body_name())), self.pick_build().places)
+    def pick_put(self, face_index: int) -> Put | None:
+        """Where the Move steps have put what face ``face_index`` of ``pick_shape()`` belongs to."""
+        build, (shape, refs) = self.pick_build(), self._pick_model()
+        body = getattr(self.feature, "body_name", self._active_body_name())
+        return None if shape is None else put_at(shape, face_index, refs, build.tools, build.places, build.along, body)
 
     def pick_face_refs(self) -> dict[int, FaceRef]:
         """Face index of ``pick_shape()`` -> its linked reference (faces whose producer is identified)."""
@@ -784,7 +788,8 @@ class SolidFeatureSession:
         if edge_index not in self.pickable_edge_indices():
             return None
         try:
-            return edge_ref_from_pick(shape, edge_index, refs, self.pick_put())
+            put = self.pick_put(edge_faces(shape, edge_index)[0]) if self.pick_build().along else None
+            return edge_ref_from_pick(shape, edge_index, refs, put)
         except FeatureError:  # edge_ref_from_pick refuses an edge a reference can never find again
             return None
 
@@ -1009,7 +1014,7 @@ class SolidFeatureSession:
             raise IndexError("There is no model to place holes on")
         plane = SketchPlane.from_shape_face(shape, face_index)
         ref = face_refs.get(face_index)
-        ref = dataclasses.replace(ref, fallback_plane=plane) if ref is not None else FaceRef.fixed(plane, self.pick_put())
+        ref = dataclasses.replace(ref, fallback_plane=plane) if ref is not None else FaceRef.fixed(plane, self.pick_put(face_index))
         sid = _next_sketch_id(self.base_document(), [self.feature.id])
         self.placement = HolePlacement(face_index, ref, plane, sid, self._placement_name())
         self.feature.sketch_id = sid
