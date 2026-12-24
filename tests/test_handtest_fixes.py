@@ -247,7 +247,7 @@ def test_right_drag_pans_and_right_click_asks_for_the_context_menu_in_sketch_mod
 
     ev("RightButtonPressEvent", 50, 50)
     ev("RightButtonReleaseEvent", 50, 50)
-    assert calls == ["rotate"] and menus == []  # outside sketch mode: orbit, no sketch menu
+    assert calls == ["pan"] and menus == []  # outside sketch mode: what the mouse preset says, no sketch menu
     vp.sketch_input_enabled = True
     calls.clear()
     ev("RightButtonPressEvent", 50, 50)

@@ -85,3 +85,13 @@ Report what is wrong by its letter and step, for example "B3: ...". Older hand t
 3. Make the window small, then as big as the screen. Open Hole, Move / Rotate, the Printing tab and a sketch in both. Is anything cut off?
 4. Drag a panel wider and close the program. Open it again: the panel is as wide as you left it. **View > Reset Layout** takes it back.
 5. Open your biggest part and turn it. Is it as fast as before? Also tell me every word or button you did not understand.
+
+## K. Moving the view, clicking, tips (new, about 5 minutes)
+1. **Edit > Settings**: choose the mouse of the program you know best (Fusion, Bambu Studio or Blender). Turn, shift and zoom, also while you point at a corner of
+   the part. It turns around the spot under the mouse, never tilts, and never gets lost.
+2. On a part with holes, move the mouse over the middle of a hole, then over its rim: the label says "Hole, ..." and then "Rim of the hole, ...". Click both.
+   Where things lie behind each other, press **Space** a few times and click, or right-click for the list.
+3. Start a sketch and draw a circle. Click inside it: the area is picked. Click its line: the line is picked. Press Esc, then **P**, and click two points: the bottom bar
+   shows the keys that help.
+4. Rest the mouse on some tools, also in the menus. Then press **Ctrl+F** and type "round the corners" or words of your own. Which words did not find the tool?
+5. Press **F1**, search for "hole" and give it a key that another tool has. You are warned first. Use it, try the new key, then **Reset All Keys**.

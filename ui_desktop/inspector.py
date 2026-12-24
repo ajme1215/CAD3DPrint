@@ -84,6 +84,8 @@ class PropertyInspectorWidget(QWidget):
         self._feature: Feature | None = None
         self._apply_callbacks: list[Callable[[], None]] = []
         self._selected_edge_id: int | None = None
+        #: What a face or edge is called at the mouse: ("face", index) -> "Hole, 6.5 mm"
+        self.words_for: Callable[[str, int], str] = lambda _kind, _index: ""
         self._last_face_info: FaceInfo | None = None
         self._last_edge_info: EdgeInfo | None = None
         self._units = DocumentUnits()
@@ -528,11 +530,11 @@ class PropertyInspectorWidget(QWidget):
         cx, cy, cz = (units.to_display(c) for c in info.centroid_mm)
         suf = units.display_unit.value
 
-        self._sel_form.addRow("Selection:", QLabel(FACE_WORDS.get(info.surface_type, "Curved face"), self._sel_group))
+        self._sel_form.addRow("Selection:", QLabel(self.words_for("face", info.face_index) or FACE_WORDS.get(info.surface_type, "Curved face"), self._sel_group))
         self._sel_form.addRow("Area:", QLabel(f"{area_disp:.3f} {units.area_suffix().replace('^2', '²')}", self._sel_group))
         if info.radius_mm is not None:
             self._sel_form.addRow("Radius:", QLabel(units.format_length(info.radius_mm), self._sel_group))
-        if info.normal is not None:
+        if info.normal is not None and info.radius_mm is None:
             self._sel_form.addRow("Faces:", QLabel(_direction_words(info.normal), self._sel_group))
         self._sel_form.addRow("Middle:", QLabel(f"({cx:.2f}, {cy:.2f}, {cz:.2f}) {suf}", self._sel_group))
 
@@ -548,7 +550,7 @@ class PropertyInspectorWidget(QWidget):
         sx, sy, sz = (units.to_display(c) for c in info.start_mm)
         ex, ey, ez = (units.to_display(c) for c in info.end_mm)
 
-        self._sel_form.addRow("Selection:", QLabel(EDGE_WORDS.get(info.curve_type, "Curved edge"), self._sel_group))
+        self._sel_form.addRow("Selection:", QLabel(self.words_for("edge", info.edge_index) or EDGE_WORDS.get(info.curve_type, "Curved edge"), self._sel_group))
         self._sel_form.addRow("Length:", QLabel(units.format_length(info.length_mm), self._sel_group))
         if info.radius_mm is not None:
             self._sel_form.addRow("Radius:", QLabel(units.format_length(info.radius_mm), self._sel_group))

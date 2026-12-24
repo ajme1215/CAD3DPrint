@@ -7,7 +7,7 @@ state, the code map, known issues and the roadmap.
 
 ## 0. Cold-start checklist
 1. Read `GEMINI.md` (hard rules) and this file.
-2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`9947 passed`** expected (~7.7k of them are the generated click matrix).
+2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`10063 passed`** expected (~7.7k of them are the generated click matrix).
    The generated sets (`test_sketch_click_matrix`, `test_sketch_random_actions`) carry the `slow` marker:
    `-m "not slow"` gives a quick check while iterating (814 tests, 7688 deselected), but the full `pytest -v` is what must pass before a commit.
    In one process the full run takes about 45 minutes, because every window a test leaves open slows the next ones. One process per
@@ -34,11 +34,13 @@ state, the code map, known issues and the roadmap.
    after `674f6b5`, but `print-tools` contains all of it. `print-tools` was pushed as a backup on 2026-12-24 with the
    owner's OK. **Rule for pushes (owner, 2026-12-24): sizes that are already public on GitHub do not need the owner's OK again. Only photos, private files or new
    sizes from their sketches do.** Check every unpushed commit for those first. Pushing itself still needs the owner's word; normal push only, never `main`. See what is still
-   local with `git log --oneline print-tools --not --remotes=origin`. **First comes what the owner reports from `docs/CLICK_TESTS.md`** (parts H, I and J are open), fixed before
+   local with `git log --oneline print-tools --not --remotes=origin`. **First comes what the owner reports from `docs/CLICK_TESTS.md`** (parts H to K are open), fixed before
    anything new. **Text and threads are built and reviewed too** (`docs/PRINT_TOOLS_PLAN.md` parts 2 and 3).
    **Lay Flat and Move / Rotate are built and reviewed** (2026-12-24, parts 4 and 5 of that plan; click tests H and I are open; not pushed). The owner's click tests of parts D, F and G
    were good. **UI polish: the basics are built** on `ui-polish` (orbit, zoom, gliding, view cube; nothing cut off; light and colors; one style, plain words), criticized by a fresh
-   subagent and fixed; not pushed; click test J. **WAITING for the owner's pick between two layouts**, `docs/mockups/mockup_A.png` (one strip on top) and `mockup_B.png` (tools down the left
+   subagent and fixed; not pushed; click test J. **Then the owner's three first wishes** (they "bug me most"): moving the view (mouse presets like Fusion, Bambu Studio,
+   Blender), clicking (inside is the face, near the rim the rim; labels; Space for the next thing), tips (cards, key hints, tool search, shortcuts that can be changed);
+   built, click test K. **WAITING for the owner's pick between two layouts**, `docs/mockups/mockup_A.png` (one strip on top) and `mockup_B.png` (tools down the left
    side): build none of them before the pick. **Then `docs/AI_HELPER_PLAN.md`** (roadmap stage 5: plan only, wait for the owner's OK). Nothing is
    **merged into `main`**; merging needs the owner's OK. The main project folder
    is still on the older `holes-and-edges`. The worktree has no venv of its own: run `../../../.venv/bin/python` from there.
@@ -362,10 +364,17 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
   - The look (branch `ui-polish`): `theme.py` (colors and the one style sheet, `main_button`), `icons.py` (line drawings of the icons), `window_layout.py` (toolbars that
     wrap, panels that scroll and remember their size; only `app.main()` saves the layout, so tests never do), `camera.py` (orbit, zoom to the mouse, glides) and
     `view_cube.py`. `tests/test_ui_fits.py` opens every panel in four window sizes and fails when a text or button is cut off.
+  - Moving the view: `mouse.py` (the presets: which button turns, shifts), `settings_dialog.py` (Edit > Settings), `camera.py` (`keep_in_sight`: a piece of the part always stays in view).
+  - Clicking: `cad_core/sketch/model_picking.py` `things_under()` gives everything under the mouse, the likeliest first; `pick_rules.py` / `pick_mode.py` say what the open
+    tool can use, name it at the mouse and step through what overlaps. `cad_core/modeling/shape_facts.py` tells holes, rods and flat faces apart and finds their rims;
+    `cad_core/sketch/areas.py` the closed areas of a sketch. `tests/test_real_mouse.py` moves and clicks a real mouse in a virtual screen (Xvfb, xdotool) at 1.0x and 1.45x;
+    it is skipped where these are missing.
+  - Tips: `commands.py` is the one table of all commands (name, sentence, search words, shortcut, picture) with the search and the `Keymap`. **A new tool needs a row there
+    and an action in `_init_tips(first, also)` at the end of `_build_menus_and_toolbar`** (an assertion says so). `tip_pictures.py` draws the moving pictures, `tips.py` has the cards, the
+    search box, the keys for the bottom bar (`keys_now`) and Help > Keyboard Shortcuts.
   - `sketch_mode.py` — `SketchOverlay` (VTK actors for grid / geometry / preview / guides / window / conflict
     highlight / glyphs / labels), `SketchPanel` (DOF readout, dimension table, Finish / Cancel), `HudWidget`
-    (typed-value fields at the cursor), `InlineValueEditor` (in-canvas dimension entry), `ShortcutsDialog`
-    (Help cheat sheet, from `SKETCH_SHORTCUTS`).
+    (typed-value fields at the cursor), `InlineValueEditor` (in-canvas dimension entry).
   - `sketch_ui.py` (fix round) — code-drawn icons, `FlowLayout`, `SketchRibbon` (the grouped tool panel),
     `CommandLine` (prompt line), `HoverTip`, `QuickTipsPanel`.
   - `sketch_import_dialog.py` — Phase 2 import & review dialog (+ import mode choice, Edit in Sketch Mode).

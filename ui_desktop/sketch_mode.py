@@ -12,7 +12,6 @@ undo) and ``cad_core.sketch.tool_state`` (tools, snapping). This module only dra
   dimension table, and Finish / Cancel buttons.
 * ``HudWidget``: the floating typed-value box next to the cursor (never takes focus; the window forwards
   keys to ``SketchToolState``). ``InlineValueEditor``: the in-place dimension value editor.
-* ``SKETCH_SHORTCUTS`` / ``ShortcutsDialog``: the keyboard cheat sheet (Help menu).
 """
 
 from __future__ import annotations
@@ -26,8 +25,6 @@ from PySide6.QtCore import QEvent, QObject, QPoint, Qt, Signal
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QDialog,
-    QDialogButtonBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -59,7 +56,7 @@ from cad_core.sketch.editor import SketchEditSession, constraint_references, dim
 from cad_core.sketch.tool_state import HudView, PreviewState
 from cad_core.modeling.sizes import plain_dimension_name
 from cad_core.units import DocumentUnits, Length, MM_PER_INCH, Unit
-from ui_desktop.viewport import fill_polyline_polydata
+from ui_desktop.viewport import fill_polyline_polydata, fill_triangles_polydata
 from ui_desktop.theme import main_button
 from ui_desktop.window_layout import scrolling
 
@@ -167,6 +164,19 @@ class _LineLayer:
         self._renderer.RemoveActor(self.actor)
 
 
+class _FillLayer(_LineLayer):
+    """Closed areas, filled see-through."""
+
+    def __init__(self, renderer: vtkRenderer, color: tuple[float, float, float], opacity: float) -> None:
+        super().__init__(renderer, color, 1.0, offset=-2)
+        self.actor.GetProperty().SetOpacity(opacity)
+
+    def fill(self, triangles: np.ndarray | None) -> None:
+        shown = triangles is not None and len(triangles) > 0
+        fill_triangles_polydata(self.poly, triangles if shown else np.zeros((0, 3, 3)))
+        self.actor.SetVisibility(1 if shown else 0)
+
+
 class SketchOverlay:
     """VTK actors that draw a ``SketchEditSession`` on its plane in the 3D viewport."""
 
@@ -177,6 +187,8 @@ class SketchOverlay:
         self._renderer = top
         self.grid = _LineLayer(renderer, COLOR_GRID, 1.0, offset=-1)
         self.grid.actor.GetProperty().SetOpacity(0.55)
+        self.area = _FillLayer(top, COLOR_SELECTED, 0.28)
+        self.hover_area = _FillLayer(top, COLOR_HOVER, 0.30)
         self.construction = _LineLayer(top, COLOR_CONSTRUCTION, 1.2)
         self.free = _LineLayer(top, COLOR_FREE, 2.4, point_size=7.0)
         self.constrained = _LineLayer(top, COLOR_CONSTRAINED, 2.4, point_size=7.0)
@@ -382,7 +394,7 @@ class SketchOverlay:
 
     def clear(self) -> None:
         for layer in (
-            self.grid, self.construction, self.free, self.constrained, self.hover, self.selected, self.preview,
+            self.grid, self.area, self.hover_area, self.construction, self.free, self.constrained, self.hover, self.selected, self.preview,
             self.marker, self.guides, self.window, self.conflict, self.sel_points,
         ):
             layer.set([])
@@ -691,58 +703,3 @@ class InlineValueEditor(QLineEdit):
             ev.accept()
             return
         super().keyPressEvent(ev)
-
-
-# (key, action) rows of Help > Keyboard Shortcuts; single keys work while sketching
-SKETCH_SHORTCUTS: tuple[tuple[str, str], ...] = (
-    ("L", "Line"),
-    ("P", "Polyline (chained lines)"),
-    ("A", "3-point arc; in a polyline: toggle line / tangent arc"),
-    ("R", "Rectangle"),
-    ("C", "Circle"),
-    ("T", "Trim (click the piece to remove)"),
-    ("O", "Offset (type the distance, click the side)"),
-    ("D", "Dimension (Shift+click two lines = angle)"),
-    ("X", "Toggle construction on the selection"),
-    ("N", "Look At: view straight down onto the sketch plane"),
-    ("+ / - or wheel", "Polygon: more / fewer sides (3-64) while placing it"),
-    ("Right-drag / middle-drag", "Pan (the sketch view stays square to the plane); wheel zooms"),
-    ("Esc", "Cancel the shape in progress, then back to Select"),
-    ("Delete", "Delete the selected geometry / constraints"),
-    ("0-9 . - /", "Type a value into the HUD while drawing (e.g. 25, 1/2)"),
-    ("Tab / Shift+Tab", "Next / previous HUD field"),
-    ("Enter", "Place the point with the typed values; finish a spline / end a polyline"),
-    ("Shift", "Force horizontal / vertical from the previous point"),
-    ("Ctrl", "Hold: no snapping (raw cursor); Ctrl+click: add to selection"),
-    ("Drag (Select)", "On geometry: drag it (constraints stay solved); on empty space: window select"),
-    ("Window select", "Left-to-right: entities fully inside; right-to-left: anything crossing"),
-    ("Double-click a dimension", "Edit its value in place"),
-    ("Ctrl+Z / Ctrl+Y", "Undo / redo inside the sketch"),
-    ("Right-click", "Menu with only the constraints / dimensions that fit the selection"),
-    ("Constrain button", "With a selection: applied at once; without: pick the geometry (Enter applies, Esc ends)"),
-    ("F1", "This list (also: Shortcuts link on the command line)"),
-)
-
-
-class ShortcutsDialog(QDialog):
-    """Help > Keyboard Shortcuts: the sketching cheat sheet."""
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("Keyboard Shortcuts")
-        layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("<b>Sketch mode</b>", self))
-        self.table = QTableWidget(len(SKETCH_SHORTCUTS), 2, self)
-        self.table.setHorizontalHeaderLabels(["Key", "Action"])
-        self.table.verticalHeader().setVisible(False)
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        for r, (key, what) in enumerate(SKETCH_SHORTCUTS):
-            self.table.setItem(r, 0, QTableWidgetItem(key))
-            self.table.setItem(r, 1, QTableWidgetItem(what))
-        layout.addWidget(self.table)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
-        self.resize(560, 520)

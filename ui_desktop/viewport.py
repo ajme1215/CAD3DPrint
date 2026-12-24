@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 
 import numpy as np
@@ -31,12 +31,14 @@ from vtkmodules.vtkRenderingCore import (  # noqa: E402
 
 from cad_core.modeling.feature_edit import arrow_hit
 from cad_core.modeling.planes import SketchPlane
-from cad_core.sketch.model_picking import pick_edge, pick_face
+from cad_core.sketch.model_picking import Hit, Under, pick_edge, pick_face, things_under
 from cad_core.sketch.picking import CameraState, pick_on_plane, pixel_ray, world_to_display
 from cad_core.tessellation import DisplayMesh
 from cad_core.units import MM_PER_INCH, Unit
 from ui_desktop import camera as cam_math
+from ui_desktop import mouse
 from ui_desktop.camera import Pose
+from ui_desktop.pick_rules import FlatArea, PickRule
 from ui_desktop.view_cube import Spot, ViewCube, spot_view
 
 
@@ -165,6 +167,7 @@ PART_COLOR = (0.74, 0.77, 0.81)
 EDGE_COLOR = (0.17, 0.20, 0.25)
 #: A change of the view takes this long; a part that is slow to draw does not glide
 GLIDE_MS = 260
+WHEEL_MS = 130
 SLOW_FRAME_MS = 90.0
 #: After a slow hover pick (a part with very many triangles) the next one waits this many times as long
 HOVER_REST = 3.0
@@ -182,7 +185,11 @@ BED_BELOW_MM = 0.02  # just under the part, or the two would flicker
 LIT_COLOR = (1.0, 0.85, 0.1)  # the one that is selected in the list
 #: An edge is picked within this many pixels: while only edges are picked, and while a click can also mean a face
 EDGE_PICK_PX = 12.0
-EDGE_OR_FACE_PICK_PX = 6.0
+EDGE_OR_FACE_PICK_PX = 8.0
+#: With nothing usable under the mouse, a face this near is taken
+NEAR_FACE_PX = 5.0
+#: The mouse may shake this far without losing the thing chosen with the "next" key
+TURN_PX = 6.0
 ARROW_COLOR = (1.0, 0.74, 0.15)
 ARROW_HOVER_COLOR = (1.0, 0.95, 0.45)
 ARROW_PICK_PX = 12.0
@@ -192,8 +199,8 @@ ARROW_PICK_PX = 12.0
 class SelectionInfo:
     """Emitted when the user picks an analytical B-Rep face or edge in the 3D viewport."""
 
-    kind: str  # "face" | "edge" | "none"
-    entity_id: int  # 0-based B-Rep face_index or edge_index (-1 if none)
+    kind: str  # "face" | "edge" | "sketch" | "none"
+    entity_id: int  # 0-based B-Rep face_index or edge_index (-1 if none); "sketch": which of ``flat_areas``
     # Phase 3B run 2: where the click was (display pixels, VTK convention) and the picked world point (mm), when
     # known (hole centres are placed at the click)
     display_xy: tuple[float, float] | None = None
@@ -201,9 +208,9 @@ class SelectionInfo:
 
 
 class _CadInteractorStyle(vtkInteractorStyleTrackballCamera):
-    """CAD navigation style: Left-click picks face/edge, Left/Right-drag orbits, Shift+drag/Middle-drag pans.
+    """CAD navigation style: a left click picks a face / edge; what a drag does is set by the mouse preset (``ui_desktop/mouse.py``).
 
-    Orbiting keeps Z up on the screen, the wheel zooms toward the mouse (``ui_desktop/camera.py`` has the math); nothing of VTK's own
+    Orbiting turns around the spot under the mouse and keeps Z up on the screen, the wheel zooms toward the mouse (``ui_desktop/camera.py`` has the math); nothing of VTK's own
     camera handling is used. A press that does not move
     more than ``DRAG_THRESHOLD_PX`` is a click and leaves the view alone.
 
@@ -216,7 +223,7 @@ class _CadInteractorStyle(vtkInteractorStyleTrackballCamera):
 
     While a solid feature is edited (Phase 3B) the depth arrow can be grabbed: a left press on the arrow
     (``CadViewportWidget.arrow_hit_display``) is forwarded as ``arrow_pressed`` / ``arrow_dragged`` /
-    ``arrow_released`` (display coordinates) instead of orbiting; a left drag anywhere else still orbits.
+    ``arrow_released`` (display coordinates) instead of orbiting; a left drag anywhere else does what the preset says.
 
     Mouse moves without a button pressed ask the viewport for a (coalesced) hover pick of the edge or face under the cursor.
     """
@@ -237,6 +244,7 @@ class _CadInteractorStyle(vtkInteractorStyleTrackballCamera):
         self._nav_last: tuple[int, int] = (0, 0)
         self._nav_point: tuple[float, float, float] = (0.0, 0.0, 0.0)
         self._nav_moved = False
+        self._nav_keep = False  # the drag may push the part out of the view: hold on to it
         self._cube_spot: Spot | None = None  # the left button went down on this part of the view cube
         self.AddObserver("CharEvent", self._on_char)
         self.AddObserver("LeaveEvent", self._on_leave)
@@ -264,15 +272,35 @@ class _CadInteractorStyle(vtkInteractorStyleTrackballCamera):
         self.end_arrow_drag()
         self._vp.stop_hover()
 
+    def _is_drag(self, x: float, y: float, start: tuple[float, float]) -> bool:
+        """A hand shakes a little while it clicks; on a scaled screen that is more pixels."""
+        return math.hypot(x - start[0], y - start[1]) >= self.DRAG_THRESHOLD_PX * self._vp._pixel_ratio()
+
     # -- turning, shifting and zooming with a drag ----------------------------------------------------------------
+
+    def _start_drag(self, button: str) -> None:
+        """A button went down: move the view as the preset says. While sketching a turn becomes a shift."""
+        inter = self.GetInteractor()
+        what = self._vp.mouse_preset.drag(button, bool(inter.GetShiftKey()), bool(inter.GetControlKey()))
+        if self._vp.sketch_input_enabled and (what == mouse.ORBIT or button == mouse.RIGHT):
+            what = mouse.PAN
+        if what is None:
+            self._start("")  # nothing moves, but a drag is no click either
+        else:
+            {mouse.ORBIT: self.StartRotate, mouse.PAN: self.StartPan, mouse.ZOOM: self.StartDolly}[what]()
 
     def _start(self, nav: str) -> None:
         self._vp.finish_glide()
-        self._vp.stop_hover()
+        self._vp.hold_hover()  # what is lit up stays so for a click
         x, y = self.GetInteractor().GetEventPosition()
         self._nav, self._nav_last, self._nav_moved = nav, (x, y), False
         self._press_pos = (x, y)
-        self._nav_point = self._vp.orbit_pivot(x, y) if nav == "orbit" else self._vp.point_under(x, y)
+        self._nav_keep = nav != "orbit"
+        if nav == "orbit":
+            self._nav_point, on_part = self._vp.orbit_pivot(x, y)
+            self._nav_keep = not on_part
+        elif nav:
+            self._nav_point = self._vp.point_under(x, y)
 
     def StartRotate(self) -> None:  # noqa: N802 (VTK name)
         self._start("orbit")
@@ -290,14 +318,15 @@ class _CadInteractorStyle(vtkInteractorStyleTrackballCamera):
 
     def _navigate(self, x: int, y: int) -> None:
         if not self._nav_moved:
-            if math.hypot(x - self._press_pos[0], y - self._press_pos[1]) < self.DRAG_THRESHOLD_PX:
+            if not self._is_drag(x, y, self._press_pos):
                 return
             self._nav_moved, self._nav_last = True, (x, y)  # from here on: no jump of the first few pixels
+            self._vp.stop_hover()
             return
         dx, dy = x - self._nav_last[0], y - self._nav_last[1]
         self._nav_last = (x, y)
-        if dx or dy:
-            self._vp.navigate(self._nav or "", dx, dy, self._nav_point)
+        if self._nav and (dx or dy):
+            self._vp.navigate(self._nav, dx, dy, self._nav_point, keep=self._nav_keep)
 
     def _on_mouse_move(self, obj: object, event: str) -> None:
         x, y = self.GetInteractor().GetEventPosition()
@@ -314,7 +343,7 @@ class _CadInteractorStyle(vtkInteractorStyleTrackballCamera):
             inter = self.GetInteractor()
             shift, ctrl = bool(inter.GetShiftKey()), bool(inter.GetControlKey())
             if self._left_down:
-                if not self._dragging and math.hypot(x - self._press_pos[0], y - self._press_pos[1]) >= self.DRAG_THRESHOLD_PX:
+                if not self._dragging and self._is_drag(x, y, self._press_pos):
                     self._dragging = True
                 if self._dragging:
                     self._vp.sketch_dragged.emit(float(x), float(y), shift, ctrl)
@@ -352,10 +381,10 @@ class _CadInteractorStyle(vtkInteractorStyleTrackballCamera):
             self._vp.arrow_pressed.emit(float(x), float(y))
             return
         self._left_down = True
-        if inter.GetShiftKey() and self._cube_spot is None:
-            self.StartPan()
+        if self._cube_spot is not None:
+            self.StartRotate()  # dragging the cube turns the view with every preset
         else:
-            self.StartRotate()
+            self._start_drag(mouse.LEFT)
 
     def _on_left_up(self, obj: object, event: str) -> None:
         inter = self.GetInteractor()
@@ -392,38 +421,28 @@ class _CadInteractorStyle(vtkInteractorStyleTrackballCamera):
         self._wheel(-1)
 
     def _wheel(self, step: int) -> None:
-        handler = self._vp.sketch_wheel_handler
-        if self._vp.sketch_input_enabled and handler is not None and handler(step):
-            return
-        self._vp.zoom_at(*self.GetInteractor().GetEventPosition(), cam_math.ZOOM_STEP**step)
+        self._vp.wheel(*self.GetInteractor().GetEventPosition(), float(step))
 
     def _on_right_down(self, obj: object, event: str) -> None:
-        inter = self.GetInteractor()
-        if self._vp.sketch_input_enabled:
-            # the sketch view stays normal to the plane: right-drag pans; a click opens the context menu
-            self._right_press = inter.GetEventPosition()
-            self.StartPan()
-            return
-        if inter.GetShiftKey():
-            self.StartPan()
-        else:
-            self.StartRotate()
+        # the sketch view stays normal to the plane: right-drag pans; a click opens the context menu
+        self._right_press = self.GetInteractor().GetEventPosition()
+        self._start_drag(mouse.RIGHT)
 
     def _on_right_up(self, obj: object, event: str) -> None:
         self.EndPan()
         self.EndRotate()
         press, self._right_press = self._right_press, None
-        if press is not None and self._vp.sketch_input_enabled:
+        if press is not None:
             x, y = self.GetInteractor().GetEventPosition()
-            if math.hypot(x - press[0], y - press[1]) < self.DRAG_THRESHOLD_PX:
-                self._vp.sketch_context_requested.emit(float(x), float(y))
+            if not self._is_drag(x, y, press):
+                asked = self._vp.sketch_context_requested if self._vp.sketch_input_enabled else self._vp.pick_list_requested
+                asked.emit(float(x), float(y))
 
     def _on_middle_down(self, obj: object, event: str) -> None:
-        inter = self.GetInteractor()
-        if inter.GetControlKey():
-            self.StartDolly()
-        else:
-            self.StartPan()
+        if self.GetInteractor().GetRepeatCount() > 0:  # double click
+            self._vp.fit_all()
+            return
+        self._start_drag(mouse.MIDDLE)
 
     def _on_middle_up(self, obj: object, event: str) -> None:
         self.EndPan()
@@ -444,6 +463,8 @@ class CadViewportWidget(QWidget):
     arrow_pressed = Signal(float, float)  # left press on the depth arrow (feature editing): display x, y
     arrow_dragged = Signal(float, float)  # mouse move while the arrow is held
     arrow_released = Signal(float, float)  # left release ending an arrow drag
+    hovered = Signal(object)  # SelectionInfo of what is lit up under the mouse now ("none": nothing)
+    pick_list_requested = Signal(float, float)  # right click without a drag, not while sketching: x, y
     edge_hovered = Signal(int)  # Phase 3B run 2: edge under the cursor while picking edges (-1: none)
     selection_cleared = Signal()  # the face / edge selection highlight was removed
 
@@ -468,6 +489,7 @@ class CadViewportWidget(QWidget):
 
         self.vtk_widget = QVTKRenderWindowInteractor(self)
         layout.addWidget(self.vtk_widget)
+        self.vtk_widget._getPixelRatio = self._pixel_ratio  # VTK's own asks for the screen the mouse is on, also in the middle of a drag
         self.setMinimumSize(260, 180)  # the panels do not squeeze it away
 
         self.renderer = vtkRenderer()
@@ -556,6 +578,7 @@ class CadViewportWidget(QWidget):
         self._hover_face_actor.PickableOff()
         self._hover_face_actor.VisibilityOff()
         self.hover_face: int | None = None
+        self.hover_area: int | None = None
         self.selected_face: int | None = None
 
         # Edge highlight actor
@@ -675,6 +698,12 @@ class CadViewportWidget(QWidget):
         # edges the hover may highlight (None: every edge); e.g. no seams while picking fillet / chamfer edges
         self.hover_edge_filter: frozenset[int] | None = None
         self._hover_pos: tuple[float, float] | None = None
+        # what the open tool can use, asked for every pick (None: everything), and the finished sketches that can be clicked
+        self.pick_rule: Callable[[], PickRule] | None = None
+        self.flat_areas: Sequence[FlatArea] = ()
+        self._turn: tuple[tuple[float, float], Under, int] | None = None  # chosen with the "next" key: where, of what, which
+        self.mouse_at: tuple[float, float] | None = None  # where the mouse was last, while it is over the view
+        self.mouse_moved_at = 0.0
         self._hover_timer = QTimer(self)
         self._hover_timer.setSingleShot(True)
         self._hover_timer.setInterval(HOVER_PICK_MS)
@@ -685,6 +714,14 @@ class CadViewportWidget(QWidget):
         self._glide_timer = QTimer(self)
         self._glide_timer.setInterval(8)
         self._glide_timer.timeout.connect(self._glide_on)
+        self._glide_ms, self._glide_pace = float(GLIDE_MS), cam_math.eased
+        self._render_timer = QTimer(self)
+        self._render_timer.setSingleShot(True)
+        self._render_timer.setInterval(0)
+        self._render_timer.timeout.connect(self._render)
+        self.mouse_preset = mouse.preset(None)
+        self.wheel_reversed = False
+        self._wheel_rest = 0.0
 
         # Depth arrow (extrude distance handle), drawn on the overlay layer so the solid never hides it
         self._arrow_line = vtkLineSource()
@@ -926,6 +963,12 @@ class CadViewportWidget(QWidget):
             self.go_to(saved)
         self._render()
 
+    def set_flat_areas(self, areas: Sequence[FlatArea]) -> None:
+        """The closed areas of the finished sketches: a click inside one picks its sketch."""
+        self.flat_areas, self._turn = tuple(areas), None
+        if self.hover_area is not None:
+            self._show_hover_face(None)
+
     def set_reference_sketches(self, polylines_world: list[np.ndarray]) -> None:
         """Show finished sketch curves (world (N, 3) polylines) as thin reference wires."""
         fill_polyline_polydata(self._ref_sketch_poly, polylines_world)
@@ -1122,6 +1165,12 @@ class CadViewportWidget(QWidget):
         return arrow_hit(self.camera_state(), self.arrow_start, self.arrow_end, (x, y), ARROW_PICK_PX)
 
     def eventFilter(self, obj, event) -> bool:  # noqa: N802 (Qt API)
+        if obj is self.vtk_widget and event.type() == QEvent.Type.Wheel:
+            # here and not in VTK's widget: that one rounds a touch pad to whole notches
+            at, delta = event.position(), event.angleDelta()
+            ratio = self._pixel_ratio()
+            self.wheel(round(at.x() * ratio), round((self.vtk_widget.height() - at.y() - 1) * ratio), (delta.y() or delta.x()) / 120.0)
+            return True
         if obj is self.vtk_widget and event.type() in (QEvent.Type.FocusOut, QEvent.Type.Leave):
             self._style.end_arrow_drag()
             self.stop_hover()
@@ -1170,7 +1219,7 @@ class CadViewportWidget(QWidget):
         """Remove the displayed body (empty part): faces, edges and pick highlights."""
         self._display_mesh = None
         self.picked_edges = ()
-        self.hover_edge = None
+        self.hover_edge = self._turn = None
         self._picked_edge_actor.VisibilityOff()
         self._hover_edge_actor.VisibilityOff()
         for poly in (self._face_poly, self._edge_poly):
@@ -1188,7 +1237,7 @@ class CadViewportWidget(QWidget):
         self._display_mesh = mesh
         self.clear_selection()
         self.picked_edges = ()
-        self.hover_edge = None
+        self.hover_edge = self._turn = None
         self._picked_edge_actor.VisibilityOff()
         self._hover_edge_actor.VisibilityOff()
 
@@ -1212,43 +1261,129 @@ class CadViewportWidget(QWidget):
             return self._display_mode in ("shaded_edges", "wireframe") or self.pick_model_mode == "edges"
         return True
 
+    def things_at(self, x: float, y: float, *, edges: bool | None = None, faces: bool | None = None, strict: bool = True) -> Under:
+        """What can be picked at display pixel (x, y), the likeliest first, honouring the selection mode unless ``edges`` / ``faces``
+        say otherwise. ``strict``: only what the open tool can use."""
+        mesh = self._display_mesh
+        rule = self.pick_rule() if self.pick_rule is not None and strict else PickRule()
+        both = edges is None and faces is None
+        want_edges = (self._selection_mode in {"auto", "edge"} if edges is None else edges) and self._pick_target_visible(self._edge_actor)
+        want_faces = (self._selection_mode in {"auto", "face"} if faces is None else faces) and self._pick_target_visible(self._face_actor)
+        camera, ratio = self.camera_state(), self._pixel_ratio()
+        found = Under()
+        if mesh is not None and (want_edges or want_faces):
+            allowed = self.hover_edge_filter if strict else None
+            found = things_under(
+                mesh, camera, x, y, scale=ratio,
+                edge_px=(EDGE_PICK_PX if self._selection_mode == "edge" else EDGE_OR_FACE_PICK_PX) * ratio,
+                near_px=NEAR_FACE_PX * ratio if rule.near else 0.0, see_through=self._display_mode == "wireframe",
+                usable=lambda kind, i: (kind == "face" or allowed is None or i in allowed) and rule.usable(kind, i),
+                faces=want_faces, edges=want_edges, rims=rule.rims,
+            )
+        return self._with_sketches(found, camera, x, y) if both and self.flat_areas and rule.sketches else found
+
+    def _with_sketches(self, found: Under, camera: CameraState, x: float, y: float) -> Under:
+        """The finished sketches among the rest: before a face they lie on or in front of, after everything else when behind."""
+        origin, way = pixel_ray(camera, x, y)
+        mesh = self._display_mesh
+        seen = pick_face(mesh, camera, x, y) if mesh is not None and self._pick_target_visible(self._face_actor) else None
+        limit = float((np.asarray(seen[1]) - origin) @ way) + 0.05 if seen is not None else math.inf
+        front: list[tuple[float, float, Hit]] = []
+        behind: list[tuple[float, float, Hit]] = []
+        for i, flat in enumerate(self.flat_areas):
+            uv = pick_on_plane(camera, flat.plane, x, y)
+            if uv is None or not flat.area.holds(uv):
+                continue
+            point = np.asarray(flat.plane.to_world(np.asarray(uv, dtype=np.float64)), dtype=np.float64).reshape(3)
+            far = float((point - origin) @ way)
+            (front if far <= limit else behind).append((round(far, 3), flat.area.mm2, Hit("sketch", i, cam_math._t3(point))))
+        first = 1 if found.hits and found.sure and found.hits[0].kind == "edge" else 0
+        ahead, back = ([h for _far, _size, h in sorted(part, key=lambda p: p[:2])] for part in (front, behind))
+        return Under((*found.hits[:first], *ahead, *found.hits[first:], *back), found.sure + len(ahead))
+
     def pick_entity(
         self, x: float, y: float, *, edges: bool | None = None, faces: bool | None = None
     ) -> SelectionInfo:
-        """The B-Rep edge (first) or face of the loaded model under display pixel (x, y), honouring the selection
+        """The B-Rep edge or face of the loaded model under display pixel (x, y), honouring the selection
         mode unless ``edges`` / ``faces`` say otherwise. No highlight, no signal. A model hidden behind a preview
-        is still picked when ``pick_model_mode`` is set. An edge behind the model is only picked in wireframe."""
-        mesh = self._display_mesh
-        none = SelectionInfo(kind="none", entity_id=-1, display_xy=(float(x), float(y)))
-        if mesh is None:
-            return none
-        want_edges = self._selection_mode in {"auto", "edge"} if edges is None else edges
-        want_faces = self._selection_mode in {"auto", "face"} if faces is None else faces
+        is still picked when ``pick_model_mode`` is set. An edge behind the model is only picked in wireframe.
+        The one chosen with ``next_thing`` stays chosen until the mouse goes somewhere else."""
+        turn = self._turn_here(x, y) if edges is None and faces is None else None
+        if turn is not None:
+            return self._info(turn[1].hits[turn[2]], x, y)
+        under = self.things_at(x, y, edges=edges, faces=faces)
+        return self._info(under.hits[0] if under.sure else None, x, y)
 
-        camera = self.camera_state()
-        if want_edges and self._pick_target_visible(self._edge_actor):
-            tol = (EDGE_PICK_PX if self._selection_mode == "edge" else EDGE_OR_FACE_PICK_PX) * self._pixel_ratio()
-            hit = pick_edge(mesh, camera, x, y, tol, see_through=self._display_mode == "wireframe")
-            if hit is not None:
-                return SelectionInfo("edge", hit[0], (float(x), float(y)), hit[1])
-        if want_faces and self._pick_target_visible(self._face_actor):
-            hit = pick_face(mesh, camera, x, y)
-            if hit is not None:
-                return SelectionInfo("face", hit[0], (float(x), float(y)), hit[1])
-        return none
+    @staticmethod
+    def _info(hit: Hit | None, x: float, y: float) -> SelectionInfo:
+        at = (float(x), float(y))
+        return SelectionInfo("none", -1, at) if hit is None else SelectionInfo(hit.kind, hit.index, at, hit.point)
+
+    def _turn_here(self, x: float, y: float) -> tuple[tuple[float, float], Under, int] | None:
+        turn = self._turn
+        if turn is not None and math.dist(turn[0], (x, y)) > TURN_PX * self._pixel_ratio():
+            self._turn = turn = None
+        return turn
+
+    def choice(self) -> tuple[int, int] | None:
+        """(which, of how many) of what lies under the mouse is lit up; None when it was not chosen with ``next_thing``."""
+        return None if self._turn is None else (self._turn[2] + 1, len(self._turn[1].hits))
+
+    def next_thing(self, step: int = 1) -> bool:
+        """Light up the next thing under the mouse, also one that is hidden; a click then takes it. False: there is no other."""
+        if self.mouse_at is None or self.sketch_input_enabled or self.gliding:
+            return False
+        x, y = self.mouse_at
+        turn = self._turn_here(x, y)
+        at, under, k = turn if turn is not None else ((x, y), self.things_at(x, y), -1)
+        if turn is None:
+            k = 0 if under.sure else (-1 if step > 0 else 0)
+        if len(under.hits) < (2 if under.sure else 1):
+            return False
+        self._turn = (at, under, (k + step) % len(under.hits))
+        self._hover_timer.stop()
+        self._hover_pos = None
+        self.hover_at(x, y)
+        return True
+
+    def take(self, hit: Hit, x: float, y: float) -> None:
+        """Pick this one (chosen from a list), as if it had been clicked."""
+        self._take(self._info(hit, x, y), hidden=True)
 
     def _handle_pick(self, x: int, y: int) -> None:
-        if self._display_mesh is None:
+        if self._display_mesh is None and not self.flat_areas:
             self.entity_selected.emit(SelectionInfo(kind="none", entity_id=-1, display_xy=(float(x), float(y))))
             return
         sel = self.pick_entity(x, y)
+        if sel.kind == "none" and self.pick_rule is not None:
+            # nothing the tool can use: it gets what is there, to say why not
+            there = self.things_at(x, y, strict=False)
+            sel = self._info(there.hits[0] if there.sure else None, x, y)
+        self._take(sel, hidden=self._turn is not None)
+
+    def _take(self, sel: SelectionInfo, *, hidden: bool = False) -> None:
+        self._turn = None
+        self._on_top((self._hl_face_actor, self._hl_edge_actor), hidden)
         if sel.kind == "edge":
             self._highlight_edge(sel.entity_id)
         elif sel.kind == "face":
             self._highlight_face(sel.entity_id)
+        elif sel.kind == "sketch":
+            self._highlight_area(sel.entity_id)
         else:
             self.clear_selection()
+        self.hovered.emit(SelectionInfo("none", -1))  # its label has done its work
         self.entity_selected.emit(sel)
+
+    def _on_top(self, actors: Sequence[vtkActor], top: bool) -> None:
+        """Draw these over the part, so that something chosen behind it can be seen, or in their place."""
+        here, there = (self.overlay_renderer, self.renderer) if top else (self.renderer, self.overlay_renderer)
+        for actor in actors:
+            if not here.HasViewProp(actor):
+                there.RemoveActor(actor)
+                here.AddActor(actor)
+                if actor in (self._hover_face_actor, self._hl_face_actor):
+                    actor.GetProperty().SetOpacity(0.6 if top else 1.0)
 
     # -- Phase 3B run 2: picked edges, hover pick ----------------------------------------------------------------
 
@@ -1308,54 +1443,76 @@ class CadViewportWidget(QWidget):
     def queue_hover(self, x: float, y: float) -> None:
         """Remember the pointer and pick once the moves pause (coalesced: one pick per ``HOVER_PICK_MS``, fewer when the part has
         so many triangles that a pick takes long)."""
-        self._hover_pos = (float(x), float(y))
+        self._hover_pos = self.mouse_at = (float(x), float(y))
+        self.mouse_moved_at = time.monotonic()
         if not self._hover_timer.isActive():
             self._hover_timer.start()
+
+    def hold_hover(self) -> None:
+        """Nothing new is looked for under the mouse for now."""
+        self._hover_timer.stop()
+        self._hover_pos = None
+
+    def point_out(self, hit: Hit) -> None:
+        """Light up one thing of a list, also when it is hidden."""
+        if self._show_hover(self._info(hit, 0.0, 0.0), on_top=True):
+            self._render()
 
     def stop_hover(self) -> None:
         """The mouse left the part, or is busy with something else: nothing is lit up as under it."""
         self._hover_timer.stop()
-        self._hover_pos = None
-        if self.cube.set_hover(None) or self.hover_face is not None or self.hover_edge is not None:
-            self._show_hover_face(None)
-            self.set_hover_edge(None)
+        self._hover_pos = self.mouse_at = self._turn = None
+        if self.cube.set_hover(None) or self.hover_face is not None or self.hover_edge is not None or self.hover_area is not None:
+            self._show_hover(SelectionInfo("none", -1))
             self._render()
+        self.hovered.emit(SelectionInfo("none", -1))
 
     def _flush_hover(self) -> None:
         pos, self._hover_pos = self._hover_pos, None
-        if pos is None or self.sketch_input_enabled or self._display_mesh is None:
+        if pos is None or self.sketch_input_enabled or (self._display_mesh is None and not self.flat_areas):
             return
+        self.mouse_at = pos
         start = time.perf_counter()
-        if self.edge_hover_enabled:
-            edge = self.hover_at(*pos)
-            self._light_up(self.pick_entity(*pos, edges=False) if edge < 0 else None)
-        else:
-            sel = self.pick_entity(*pos)
-            self.set_hover_edge(sel.entity_id if sel.kind == "edge" else None)
-            self._light_up(sel)
+        self.hover_at(*pos)
         self._hover_timer.setInterval(max(HOVER_PICK_MS, round(HOVER_REST * 1000.0 * (time.perf_counter() - start))))
 
-    def _light_up(self, sel: SelectionInfo | None) -> None:
-        face = sel.entity_id if sel is not None and sel.kind == "face" else None
-        if face != self.hover_face:
-            self._show_hover_face(face)
-            self._render()
+    def _show_hover(self, sel: SelectionInfo, *, on_top: bool = False) -> bool:
+        """Light up what a click would pick (no drawing yet). True: something changed."""
+        now = [sel.entity_id if sel.kind == kind else None for kind in ("face", "edge", "sketch")]
+        if now == [self.hover_face, self.hover_edge, self.hover_area]:
+            return False
+        self.hover_face, self.hover_edge, self.hover_area = now
+        self._on_top((self._hover_face_actor, self._hover_edge_actor), on_top or self._turn is not None)
+        if sel.kind == "sketch":
+            lit = self._fill_area(self._hover_face_poly, sel.entity_id)
+        else:
+            lit = sel.kind == "face" and sel.entity_id != self.selected_face and self._fill_face(self._hover_face_poly, sel.entity_id)
+        self._hover_face_actor.SetVisibility(1 if lit else 0)
+        lines = [sel.entity_id] if sel.kind == "edge" else self._rims_of(sel.entity_id) if lit and sel.kind == "face" else []
+        filled = bool(lines) and self._edge_lines_polydata(self._hover_edge_poly, lines)
+        self._hover_edge_actor.SetVisibility(1 if filled and self.model_visible else 0)
+        return True
+
+    def _rims_of(self, face: int) -> list[int]:
+        """The rims of a hole or rod: seen from straight above there is nothing else of it to light up."""
+        rims = self.pick_rule().rims if self.pick_rule is not None else ()
+        return [e for ring, wall, _inside in rims if face in wall for e in ring]
 
     def _show_hover_face(self, face: int | None) -> None:
-        lit = face is not None and face != self.selected_face and self._fill_face(self._hover_face_poly, face)
-        self.hover_face = face
-        self._hover_face_actor.SetVisibility(1 if lit else 0)
+        self._show_hover(SelectionInfo("none", -1) if face is None else SelectionInfo("face", face))
 
     def hover_at(self, x: float, y: float) -> int:
-        """Pick the edge under display pixel (x, y) and pre-highlight it; returns its index (-1: none)."""
-        sel = self.pick_entity(x, y, edges=True, faces=False)
+        """Light up what a click at display pixel (x, y) would pick; returns the index of an edge (-1: no edge)."""
+        sel = self.pick_entity(x, y)
+        if sel.kind == "edge" and self.hover_edge_filter is not None and sel.entity_id not in self.hover_edge_filter:
+            sel = self._info(None, x, y)  # an edge that cannot be picked (a seam): no pre-highlight
         edge = sel.entity_id if sel.kind == "edge" else -1
-        if edge >= 0 and self.hover_edge_filter is not None and edge not in self.hover_edge_filter:
-            edge = -1  # an edge that cannot be picked (a seam): no pre-highlight
         changed = (None if edge < 0 else edge) != self.hover_edge
-        self.set_hover_edge(edge)
+        if self._show_hover(sel):
+            self._render()
         if changed:
             self.edge_hovered.emit(edge)
+        self.hovered.emit(sel)
         return edge
 
     def clear_edge_highlights(self) -> None:
@@ -1368,15 +1525,35 @@ class CadViewportWidget(QWidget):
         if not self._fill_face(self._hl_face_poly, face_id):
             self.clear_selection()
             return
-        self._hl_edge_actor.VisibilityOff()
+        rims = self._rims_of(face_id)
+        self._hl_edge_actor.SetVisibility(1 if rims and self._edge_lines_polydata(self._hl_edge_poly, rims) else 0)
         self._hl_face_actor.VisibilityOn()
         self.selected_face = face_id
         self._show_hover_face(None)
         self._render()
 
+    def _highlight_area(self, index: int) -> None:
+        if not self._fill_area(self._hl_face_poly, index):
+            self.clear_selection()
+            return
+        self._hl_edge_actor.VisibilityOff()
+        self._hl_face_actor.VisibilityOn()
+        self.selected_face = None
+        self._show_hover_face(None)
+        self._render()
+
+    def _fill_area(self, poly: vtkPolyData, index: int) -> bool:
+        """Fill ``poly`` with a closed area of a finished sketch."""
+        if not 0 <= index < len(self.flat_areas):
+            return False
+        fill_triangles_polydata(poly, self.flat_areas[index].triangles)
+        poly.GetPointData().Initialize()
+        return True
+
     def _fill_face(self, poly: vtkPolyData, face_id: int) -> bool:
         """Fill ``poly`` with the triangles of a face of the loaded mesh; False when it has none."""
-        assert self._display_mesh is not None
+        if self._display_mesh is None:
+            return False
         tris = self._display_mesh.triangles[self._display_mesh.face_ids == face_id]
         if tris.size == 0:
             return False
@@ -1412,6 +1589,7 @@ class CadViewportWidget(QWidget):
         return self._glide[1] if self._glide is not None else Pose.of(self.camera_state())
 
     def _apply(self, pose: Pose) -> None:
+        self._turn = None
         cam = self.renderer.GetActiveCamera()
         cam.SetFocalPoint(*pose.focal)
         cam.SetPosition(*pose.eye)
@@ -1427,11 +1605,17 @@ class CadViewportWidget(QWidget):
 
     def go_to(self, pose: Pose, glide: bool = True) -> None:
         """Change the view, gliding when there is someone to see it. ``camera_state`` and ``pose`` are those of the end at once."""
-        self.finish_glide()
-        if glide and self._initialized and self.isVisible() and GLIDE_MS > 0:
-            self._glide = (self.pose(), pose, time.perf_counter())
+        self._glide_to(pose, GLIDE_MS if glide else 0, cam_math.eased)
+
+    def _glide_to(self, pose: Pose, ms: float, pace: Callable[[float], float]) -> None:
+        """From what is seen now, also in the middle of another glide."""
+        self._glide = None
+        if ms > 0 and self._initialized and self.isVisible():
+            self._glide = (Pose.of(self.camera_state()), pose, time.perf_counter())
+            self._glide_ms, self._glide_pace = ms, pace
             self._glide_timer.start()
             return
+        self._glide_timer.stop()
         self._apply(pose)
         self._render()
 
@@ -1441,11 +1625,11 @@ class CadViewportWidget(QWidget):
             return
         start, end, since = self._glide
         now = time.perf_counter()
-        share = 1000.0 * (now - since) / GLIDE_MS
+        share = 1000.0 * (now - since) / min(self._glide_ms, max(GLIDE_MS, 1))
         if share >= 1.0:
             self.finish_glide()
             return
-        self._apply(cam_math.between(start, end, cam_math.eased(share)))
+        self._apply(cam_math.between(start, end, self._glide_pace(share)))
         self._render()
         if 1000.0 * (time.perf_counter() - now) > SLOW_FRAME_MS:
             self.finish_glide()
@@ -1507,18 +1691,40 @@ class CadViewportWidget(QWidget):
         far = float(np.dot(np.array(pose.focal) - origin, -np.array(pose.back))) / max(float(np.dot(way, -np.array(pose.back))), 1e-9)
         return tuple(float(v) for v in origin + far * way)  # type: ignore[return-value]
 
-    def orbit_pivot(self, x: float, y: float) -> cam_math.Vec3:
-        """The view turns around the middle of the part; when that is not in sight, around what is under the mouse."""
+    def orbit_pivot(self, x: float, y: float) -> tuple[cam_math.Vec3, bool]:
+        """What the view turns around, and whether it is a spot of the part: the one under the mouse. Beside the part, its middle, or
+        the nearest corner of it that is in sight."""
+        mesh, state = self._pivot_mesh(), self.camera_state()
+        if mesh is not None:
+            hit = pick_face(mesh, state, x, y)
+            if hit is not None:
+                return hit[1], True
         box = self._part_box()
         if box is None:
-            return self.pose().focal
+            return self.pose().focal, False
         middle = tuple(float(v) for v in 0.5 * (box[0] + box[1]))
-        w, h = self.display_size()
-        u, v = world_to_display(self.camera_state(), middle)
-        return middle if 0 <= u <= w and 0 <= v <= h else self.point_under(x, y)  # type: ignore[return-value]
+        w, h = state.width_px, state.height_px
+        u, v = world_to_display(state, middle)
+        if mesh is None or (0 <= u <= w and 0 <= v <= h):
+            return middle, False  # type: ignore[return-value]
+        points = mesh.vertices[:: max(1, len(mesh.vertices) // 20000)]
+        forward, right, up = state.basis()
+        rel = points - np.asarray(state.position)
+        depth = rel @ forward
+        px = h / (2.0 * (state.parallel_scale if state.parallel else math.tan(math.radians(state.view_angle_deg) / 2.0) * np.maximum(depth, 1e-9)))
+        across, high = w / 2.0 + rel @ right * px, h / 2.0 + rel @ up * px
+        seen = (depth > 0.0) & (across >= 0) & (across <= w) & (high >= 0) & (high <= h)
+        if not seen.any():
+            return middle, False  # type: ignore[return-value]
+        near = int(np.argmin(np.where(seen, np.hypot(across - x, high - y), np.inf)))
+        return tuple(float(c) for c in points[near]), True  # type: ignore[return-value]
 
-    def navigate(self, how: str, dx: float, dy: float, point: cam_math.Vec3) -> None:
-        """One move of the mouse during a drag, in display pixels."""
+    def _pivot_mesh(self) -> DisplayMesh | None:
+        """The part the view turns around, unless a sketch is drawn over it or it is hidden."""
+        return self._display_mesh if self._sketch_plane is None and self.model_drawn and self.has_model else None
+
+    def navigate(self, how: str, dx: float, dy: float, point: cam_math.Vec3, *, keep: bool = True) -> None:
+        """One move of the mouse during a drag, in display pixels. ``keep``: hold on to the part at the rim of the view."""
         pose, ratio = self.pose(), self._pixel_ratio()
         if how == "orbit":
             pose = cam_math.orbit(pose, dx / ratio, dy / ratio, point)
@@ -1527,21 +1733,43 @@ class CadViewportWidget(QWidget):
         else:
             pose = self._zoomed(pose, 1.01 ** (dy / ratio), point)
         self._under = None
-        self._apply(pose)
-        self._render()
+        self._apply(self._kept(pose) if keep else pose)
+        self._render_soon()
+
+    def _kept(self, pose: Pose) -> Pose:
+        """Never lose the part: a piece of it stays in the view. While sketching: of the part or the sketch, whatever is there."""
+        box = self._part_box()
+        if box is None or self._sketch_plane is not None:
+            return pose
+        return cam_math.keep_in_sight(pose, tuple(box[0].tolist()), tuple(box[1].tolist()), *self.display_size())
+
+    def _render_soon(self) -> None:
+        """Draw once for all the moves of the mouse that came in while the last picture was drawn."""
+        if not self._render_timer.isActive():
+            self._render_timer.start()
 
     def _zoomed(self, pose: Pose, factor: float, at: cam_math.Vec3) -> Pose:
         box = self._part_box()
         size = max(float(np.linalg.norm(box[1] - box[0])) if box is not None else 2.0 * EMPTY_HALF_MM, 1.0)
-        return cam_math.zoom(pose, factor, at, least_mm=2e-3 * size, most_mm=20.0 * size)
+        most = 5.0 * size if self.bed is None else max(5.0 * size, 1.5 * max(self.bed[1]))
+        return cam_math.zoom(pose, factor, at, least_mm=2e-3 * size, most_mm=max(most, pose.half_mm))
 
     def zoom_at(self, x: int, y: int, factor: float) -> None:
         """Nearer (``factor`` over 1) or farther; what is under display pixel (x, y) stays there."""
-        self.finish_glide()
         if self._under is None or self._under[0] != (x, y):  # the next notches of the wheel hold on to the same point
             self._under = (x, y), self.point_under(x, y)
-        self._apply(self._zoomed(self.pose(), factor, self._under[1]))
-        self._render()
+        self._glide_to(self._kept(self._zoomed(self.pose(), factor, self._under[1])), WHEEL_MS, cam_math.braked)
+
+    def wheel(self, x: int, y: int, notches: float) -> None:
+        """The wheel was turned (a touch pad sends small parts of a notch). A sketch tool may use whole notches for itself."""
+        if self.sketch_input_enabled and self.sketch_wheel_handler is not None:
+            total = self._wheel_rest + notches
+            step = int(math.copysign(1, total)) if abs(total) >= 1.0 - 1e-9 else 0
+            if self.sketch_wheel_handler(step):
+                self._wheel_rest = total - step
+                return
+        self._wheel_rest = 0.0
+        self.zoom_at(x, y, cam_math.ZOOM_STEP ** (-notches if self.wheel_reversed else notches))
 
     # -- the view cube ----------------------------------------------------------------------------------------------
 
@@ -1577,6 +1805,7 @@ class CadViewportWidget(QWidget):
     def shutdown(self) -> None:
         self._hover_timer.stop()
         self._glide_timer.stop()
+        self._render_timer.stop()
         self._glide = None
         if self._initialized:
             self.vtk_widget.Finalize()

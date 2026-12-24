@@ -162,7 +162,7 @@ class ToolModeMixin:
         session = self.tool_session
         if session is None:
             return ""
-        return f"{session.feature.name}: {TOOL_MENU[session.kind][1]}. Enter = OK, Esc = Cancel."
+        return f"{session.feature.name}: {TOOL_MENU[session.kind][1]}."
 
     def plane_lines(self) -> list[np.ndarray]:
         """Outlines of the offset planes of the document that are not hidden (the open tool draws its own)."""

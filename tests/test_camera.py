@@ -2,6 +2,7 @@
 
 import math
 import time
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -10,9 +11,10 @@ from PySide6.QtWidgets import QApplication
 from cad_core.sketch.picking import world_to_display
 from cad_core.tessellation import tessellate_shape
 from tests.test_tools_core import face_at, plate
+from ui_desktop import mouse
 from ui_desktop import viewport as viewport_module
 from ui_desktop.app import create_application
-from ui_desktop.camera import Pose, between, eased, fit, is_upright, orbit, pan, upright, zoom
+from ui_desktop.camera import Pose, between, braked, eased, fit, is_upright, orbit, pan, upright, zoom
 from ui_desktop.main_window import CadMainWindow
 from ui_desktop.view_cube import NAMES, spot_at, spot_view
 from ui_desktop.viewport import CadViewportWidget, smooth_normals
@@ -170,14 +172,15 @@ def test_a_drag_orbits_and_the_wheel_zooms_to_the_mouse(view):
         inter.InvokeEvent(kind)
 
     w, h = view.display_size()
+    pivot, on_part = view.orbit_pivot(w // 2, h // 2)
+    assert on_part
     event("LeftButtonPressEvent", w // 2, h // 2)
     for i in range(1, 12):
         event("MouseMoveEvent", w // 2 + 9 * i, h // 2 + 4 * i)
     event("LeftButtonReleaseEvent", w // 2 + 99, h // 2 + 44)
     turned = view.pose()
     assert is_upright(turned) and np.dot(turned.back, before.back) < 0.95 and view._style._nav is None
-    middle = (20.0, 10.0, 5.0)
-    assert np.array(world_to_display(view.camera_state(), middle)) == pytest.approx((w / 2, h / 2), abs=1.0)
+    assert np.array(world_to_display(view.camera_state(), pivot)) == pytest.approx((w // 2, h // 2), abs=0.01), "the spot under the mouse stays there"
     spot = world_to_display(view.camera_state(), (30.0, 15.0, 10.0))
     x, y = round(spot[0]), round(spot[1])
     at = view.point_under(x, y)
@@ -185,6 +188,119 @@ def test_a_drag_orbits_and_the_wheel_zooms_to_the_mouse(view):
         event("MouseWheelForwardEvent", x, y)
     assert view.pose().half_mm < 0.5 * turned.half_mm
     assert np.array(world_to_display(view.camera_state(), at)) == pytest.approx((x, y), abs=0.5)
+
+
+def _drag(view, button, shift, ctrl, start, by):
+    """(turned, shifted, zoomed) by a drag."""
+    inter, before = view._interactor, view.pose()
+    for i, kind in enumerate([f"{button}ButtonPressEvent"] + 10 * ["MouseMoveEvent"] + [f"{button}ButtonReleaseEvent"]):
+        share = min(i, 10) / 10
+        inter.SetEventInformation(round(start[0] + share * by[0]), round(start[1] + share * by[1]), ctrl, shift, chr(0), 0, None)
+        inter.InvokeEvent(kind)
+    after = view.pose()
+    turned = np.dot(before.back, after.back) < 1 - 1e-6
+    zoomed = abs(after.half_mm / before.half_mm - 1) > 1e-6
+    return turned, not turned and not zoomed and np.linalg.norm(np.subtract(before.focal, after.focal)) > 1e-3, zoomed
+
+
+@pytest.mark.parametrize(
+    "key, turns, shifts, zooms, nothing",
+    [
+        ("bambu", [("Left", 0, 0)], [("Middle", 0, 0), ("Right", 0, 0), ("Left", 1, 0)], [("Middle", 0, 1)], []),
+        ("fusion", [("Middle", 1, 0)], [("Middle", 0, 0)], [("Middle", 1, 1)], [("Left", 0, 0), ("Right", 0, 0)]),
+        ("blender", [("Middle", 0, 0)], [("Middle", 1, 0)], [("Middle", 0, 1)], [("Left", 0, 0), ("Right", 0, 0)]),
+    ],
+)
+def test_every_mouse_preset_does_what_its_program_does(view, key, turns, shifts, zooms, nothing):
+    picked = []
+    view.entity_selected.connect(picked.append)
+    view.mouse_preset = mouse.PRESETS[key]
+    try:
+        for drags, wanted in ((turns, (True, False, False)), (shifts, (False, True, False)), (zooms, (False, False, True)), (nothing, (False,) * 3)):
+            for button, shift, ctrl in drags:
+                view.set_view_preset("iso")
+                w, h = view.display_size()
+                assert _drag(view, button, shift, ctrl, (w // 2, h // 2), (60, 45)) == wanted, (button, shift, ctrl)
+        assert picked == [], "a drag is no click"
+    finally:
+        view.mouse_preset = mouse.preset(None)
+
+
+def _part_in_view(view, spare=20.0):
+    state = view.camera_state()
+    points = np.array([world_to_display(state, p) for p in view.display_mesh.vertices])
+    w, h = view.display_size()
+    return bool(((points[:, 0] > spare) & (points[:, 0] < w - spare) & (points[:, 1] > spare) & (points[:, 1] < h - spare)).any())
+
+
+@pytest.mark.parametrize("by", [(4000, 0), (-4000, 0), (0, 3000), (0, -3000), (2500, 2500)])
+def test_the_part_is_never_lost(view, by):
+    view.set_view_preset("iso")
+    w, h = view.display_size()
+    _drag(view, "Right", 0, 0, (w // 2, h // 2), by)
+    assert _part_in_view(view)
+    for x, y in ((5, 5), (w - 5, h - 5)):  # zoom at an empty corner of the view, then far away
+        view.set_view_preset("iso")
+        for _ in range(6):
+            view.wheel(x, y, 1.0)
+        low, high = view._part_box()
+        assert np.allclose(view._kept(view.pose()).focal, view.pose().focal, atol=0.05)
+        for _ in range(100):
+            view.wheel(x, y, -1.0)
+        assert _part_in_view(view, 0.0) and view.pose().half_mm < 6 * np.linalg.norm(high - low)
+
+
+def test_beside_the_part_the_view_turns_around_the_part(view):
+    view.set_view_preset("iso")
+    pivot, on_part = view.orbit_pivot(3, 3)
+    assert not on_part and pivot == pytest.approx((20.0, 10.0, 5.0), abs=1e-6)
+    view._apply(replace(view.pose(), focal=(70.0, 40.0, 5.0)))  # its middle is out of the view, a corner is not
+    w, h = view.display_size()
+    pivot, on_part = view.orbit_pivot(w - 3, 3)
+    u, v = world_to_display(view.camera_state(), pivot)
+    if _part_in_view(view, 0.0):
+        assert on_part and 0 <= u <= w and 0 <= v <= h
+    view.set_view_preset("iso")
+
+
+def test_a_touch_pad_zooms_in_small_steps_and_the_wheel_can_be_turned_around(view):
+    view.set_view_preset("iso")
+    w, h = view.display_size()
+    start = view.pose().half_mm
+    for _ in range(8):
+        view.wheel(w // 2, h // 2, 0.125)
+    assert view.pose().half_mm == pytest.approx(start / 1.18, rel=1e-6)
+    view.wheel_reversed = True
+    view.wheel(w // 2, h // 2, 1.0)
+    view.wheel_reversed = False
+    assert view.pose().half_mm == pytest.approx(start, rel=1e-6)
+
+
+def test_a_zoom_glide_keeps_the_point_under_the_mouse_all_the_way():
+    start, at = pose(), (15.0, 2.0, -6.0)
+    end = zoom(start, 1.6, at, least_mm=0.01, most_mm=1e5)
+    for t in np.linspace(0, 1, 9):
+        assert on_screen(between(start, end, t), at) == pytest.approx(on_screen(start, at), abs=1e-6)
+    assert braked(0) == 0 and braked(1) == 1 and braked(0.2) > 0.4
+
+
+def test_the_settings_window_changes_the_mouse_at_once_and_keeps_it():
+    create_application([])
+    win = CadMainWindow(init_vtk=False)
+    assert win.viewport.mouse_preset.key == "bambu"
+    dialog = win.show_settings()
+    win.load_document(plate())
+    dialog.buttons["blender"].setChecked(True)
+    dialog.chk_reversed.setChecked(True)
+    assert win.viewport.mouse_preset.key == "blender" and win.viewport.wheel_reversed and ("Middle-drag", "turn") in win.command_line.keys
+    win.close()
+    again = CadMainWindow(init_vtk=False)
+    try:
+        assert again.viewport.mouse_preset.key == "blender" and again.viewport.wheel_reversed
+    finally:
+        for key in (mouse.PRESET_KEY, mouse.REVERSE_KEY):
+            again.settings.remove(key)
+        again.close()
 
 
 def test_a_click_on_the_cube_turns_the_view_and_selects_nothing(view):

@@ -511,7 +511,7 @@ def test_hole_and_fillet_keys_do_not_clash_with_sketch_keys():
     win = _window(_plate())
     assert HOLE_KEY == "H" and FILLET_KEY == "F"
     assert win.act_hole.shortcut().toString() == "H" and win.act_fillet.shortcut().toString() == "F"
-    assert win.act_chamfer.shortcut().isEmpty()
+    assert win.act_chamfer.shortcut().toString() == "C"  # the circle's key, which only works in a sketch
     for key in (HOLE_KEY, FILLET_KEY):
         assert key not in SKETCH_TOOL_KEYS and key not in SKETCH_COMMAND_KEYS and key != EXTRUDE_KEY
     menu_texts = [a.text() for a in win.solid_toolbar.actions()]

@@ -21,6 +21,8 @@ ORBIT_PX = 420.0
 ZOOM_STEP = 1.18
 #: Room around the part when it is fitted into the view
 FIT_MARGIN = 1.18
+#: So much of the part (pixels) stays in the view, whatever is done with the mouse
+KEEP_PX = 70.0
 #: A glide between a normal and a flat (parallel) view goes through this view angle, which looks the same as flat
 _NARROW_DEG = 1.0
 VIEW_ANGLE_DEG = 30.0
@@ -119,6 +121,61 @@ def pan(pose: Pose, dx_px: float, dy_px: float, height_px: int, at: Vec3) -> Pos
     return replace(pose, focal=_t3(np.array(pose.focal) + shift))
 
 
+def _outline(pose: Pose, low: Vec3, high: Vec3, height_px: int) -> np.ndarray | None:
+    """The corners of the box on the screen, in pixels from the middle of the view, in order around it; None when all of it is
+    behind the eye."""
+    corners = np.array([[x, y, z] for x in (low[0], high[0]) for y in (low[1], high[1]) for z in (low[2], high[2])], dtype=float)
+    seen = (corners - np.array(pose.eye)) @ np.column_stack([pose.right, pose.up, -np.array(pose.back)])
+    near = 1e-3 * pose.distance
+    points = [p for p in seen if p[2] >= near]
+    for i in range(8):  # an edge of the box that runs past the eye is cut off just in front of it
+        for bit in (1, 2, 4):
+            a, b = seen[i], seen[i | bit]
+            if not i & bit and (a[2] < near) != (b[2] < near):
+                points.append(a + (near - a[2]) / (b[2] - a[2]) * (b - a))
+    if not points:
+        return None
+    at = np.array(points)
+    flat = at[:, :2] * (height_px / (2.0 * pose.half_mm) * (1.0 if pose.parallel else pose.distance / at[:, 2:]))
+    order = sorted(set(map(tuple, flat.round(3).tolist())))
+    halves: list[list[tuple[float, float]]] = []
+    for run in (order, order[::-1]):  # Andrew's convex hull
+        half: list[tuple[float, float]] = []
+        for p in run:
+            while len(half) > 1 and (half[-1][0] - half[-2][0]) * (p[1] - half[-2][1]) <= (half[-1][1] - half[-2][1]) * (p[0] - half[-2][0]):
+                half.pop()
+            half.append(p)
+        halves.append(half)
+    return np.array(halves[0][:-1] + halves[1][:-1] or order[:1])
+
+
+def keep_in_sight(pose: Pose, low: Vec3, high: Vec3, width_px: int, height_px: int) -> Pose:
+    """``pose``, shifted as little as needed so that a piece of the part (the box ``low`` .. ``high``) stays in the view."""
+    half = np.array([width_px, height_px]) / 2.0
+    inner = half - np.minimum(0.25 * half, KEEP_PX)
+    middle = 0.5 * (np.array(low) + np.array(high))
+    for _ in range(20):  # nearer things move faster on the screen, and a corner may need two directions: come closer in steps
+        around = _outline(pose, low, high, height_px)
+        if around is None:
+            return fit(pose.back, pose.up, low, high, width_px / max(height_px, 1))
+        sides = np.roll(around, -1, axis=0) - around
+        ways = np.vstack([np.eye(2), np.column_stack([sides[:, 1], -sides[:, 0]])])
+        long = np.linalg.norm(ways, axis=1)
+        ways = ways[long > 1e-9] / long[long > 1e-9, None]
+        at, reach = around @ ways.T, np.abs(ways) @ inner
+        beyond, short = at.min(axis=0) - reach, at.max(axis=0) + reach  # over 0 / under 0: apart in this direction
+        gap = np.where(beyond > 0.0, beyond, np.where(short < 0.0, short, 0.0))
+        worst = int(np.argmax(np.abs(gap)))
+        if abs(gap[worst]) < 0.5:
+            return pose
+        off = gap[worst] * ways[worst]
+        mm = 2.0 * pose.half_mm / max(height_px, 1)
+        if not pose.parallel:
+            mm *= max(0.05, float(np.dot(np.array(pose.eye) - middle, pose.back)) / pose.distance)
+        pose = replace(pose, focal=_t3(np.array(pose.focal) + mm * (off[0] * pose.right + off[1] * np.array(pose.up))))
+    return pose
+
+
 def fit(back: Vec3, up: Vec3, low: Vec3, high: Vec3, aspect: float, margin: float = FIT_MARGIN) -> Pose:
     """The nearest view that shows the whole box ``low`` .. ``high``. ``aspect``: width of the view / height."""
     middle = 0.5 * (np.array(low) + np.array(high))
@@ -162,7 +219,9 @@ def between(a: Pose, b: Pose, t: float) -> Pose:
     half = math.exp((1.0 - t) * math.log(a.half_mm) + t * math.log(b.half_mm))
     angles = [_NARROW_DEG if p.parallel else p.angle_deg for p in (a, b)]
     angle = math.exp((1.0 - t) * math.log(angles[0]) + t * math.log(angles[1]))
-    focal = _t3((1.0 - t) * np.array(a.focal) + t * np.array(b.focal))
+    # as the zoom goes, so goes the shift: a zoom to the mouse keeps its point under the mouse all the way
+    s = (a.half_mm - half) / (a.half_mm - b.half_mm) if abs(a.half_mm / b.half_mm - 1.0) > 1e-3 else t
+    focal = _t3((1.0 - s) * np.array(a.focal) + s * np.array(b.focal))
     return Pose(focal, back, up, half, a.parallel and b.parallel, angle)
 
 
@@ -170,3 +229,8 @@ def eased(t: float) -> float:
     """Starts and stops softly."""
     t = max(0.0, min(1.0, t))
     return t * t * (3.0 - 2.0 * t)
+
+
+def braked(t: float) -> float:
+    """Starts at once and stops softly: for the wheel, where the next notch comes before the glide is over."""
+    return 1.0 - (1.0 - max(0.0, min(1.0, t))) ** 3

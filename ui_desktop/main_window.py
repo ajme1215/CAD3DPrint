@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -69,6 +70,7 @@ from cad_core.modeling.sizes import (
 )
 from cad_core.modeling.tool_edit import TOOL_KINDS, ToolSession
 from cad_core.sketch.annotations import dimension_at, entities_in_polygon, glyph_at
+from cad_core.sketch.areas import Area
 from cad_core.sketch.commands import (
     DIMENSION_TITLES,
     SKETCH_COMMANDS,
@@ -119,13 +121,19 @@ from ui_desktop.drawing_studio_dialog import BaseDrawingStudioDialog
 from ui_desktop.feature_tree import FeatureTreeWidget
 from ui_desktop.inspector import PropertyInspectorWidget
 from ui_desktop.local_ai_settings_dialog import LocalAiSettingsDialog
+from ui_desktop import mouse
+from ui_desktop.commands import COMMANDS, PART, SKETCH, Keymap
+from ui_desktop.settings_dialog import SettingsDialog
 from ui_desktop.sketch_import_dialog import SketchImportDialog
-from ui_desktop.sketch_mode import HudWidget, InlineValueEditor, ShortcutsDialog, SketchOverlay, SketchPanel, free_text
+from ui_desktop.sketch_mode import HudWidget, InlineValueEditor, SketchOverlay, SketchPanel, free_text
 from ui_desktop.sketch_ui import CommandLine, HoverTip, QuickTipsPanel, SketchRibbon, command_icon
+from ui_desktop.pick_mode import PickModeMixin, area_words, flat_triangles
+from ui_desktop.pick_rules import FlatArea
 from ui_desktop.print_check_panel import PrintCheckPanel, load_limits
 from ui_desktop.sizes_panel import SizesPanel, panel_rows
 from ui_desktop.solid_panel import SolidFeaturePanel
 from ui_desktop.stand_mode import StandModeMixin
+from ui_desktop.tips import ShortcutsDialog, TipsMixin
 from ui_desktop.tool_mode import ToolModeMixin
 from ui_desktop.window_layout import NoTitle, ShortLabel, WindowLayoutMixin
 from ui_desktop.viewport import CadViewportWidget, SelectionInfo
@@ -134,7 +142,7 @@ from ui_desktop.viewport import CadViewportWidget, SelectionInfo
 SKETCH_PICK_TOLERANCE_PX = 14.0
 # On-screen size of a constraint glyph (px); glyph positions are laid out in mm from this
 SKETCH_GLYPH_PX = 12.0
-# Single-key sketch shortcuts -> tool (A and X are special, see _on_sketch_shortcut)
+# Single-key sketch shortcuts -> tool, as they are at first (ui_desktop/commands.py has all keys; A is special, see _sketch_command)
 SKETCH_TOOL_KEYS: dict[str, str] = {
     "L": "line", "R": "rectangle", "C": "circle", "A": "arc", "P": "polyline", "T": "trim", "O": "offset",
     "D": "dimension",
@@ -184,7 +192,7 @@ class DocumentSnapshot:
 PLANE_WORDS = {"XY": "Top (XY)", "XZ": "Front (XZ)", "YZ": "Side (YZ)"}
 
 
-class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindow):
+class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMixin, TipsMixin, QMainWindow):
     """Standalone parametric CAD main window."""
 
     def __init__(self, *, init_vtk: bool = True) -> None:
@@ -337,11 +345,15 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         self.inline_editor.accepted.connect(self._on_inline_accepted)
         self.inline_editor.cancelled.connect(self._cancel_inline_editor)
         self.hover_tip = HoverTip(self.viewport)
+        self._init_pick_mode()  # what each tool can pick, labels at the mouse (ui_desktop/pick_mode.py)
         self.hover_tip_text = ""
         self.constraint_pick: ConstraintPick | None = None  # "tool first, then pick" constraint command
         self.last_context_menu: QMenu | None = None
         # Persistent UI preferences (Quick tips dismissal)
         self.settings = QSettings()
+        self.keymap = Keymap(self.settings)
+        self.settings_dialog: SettingsDialog | None = None
+        self.apply_mouse_settings()
         self.quick_tips = QuickTipsPanel(self.viewport)
         self.quick_tips.dismissed.connect(self._on_quick_tips_dismissed)
         self._quick_tips_closed = False
@@ -408,30 +420,28 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         # File Menu
         file_menu = menubar.addMenu("&File")
         act_new = QAction(command_icon("new"), "New Empty Part", self)
-        act_new.triggered.connect(self._new_empty_document)
+        act_new.triggered.connect(lambda: self._may_replace_part() and self._new_empty_document())
         file_menu.addAction(act_new)
 
         act_sample_bracket = QAction("Load Sample: Mounting Bracket", self)
-        act_sample_bracket.triggered.connect(lambda: self.load_document(create_mounting_bracket_document()))
+        act_sample_bracket.triggered.connect(lambda: self._may_replace_part() and self.load_document(create_mounting_bracket_document()))
         file_menu.addAction(act_sample_bracket)
 
         act_sample_pulley = QAction("Load Sample: Flanged Pulley", self)
-        act_sample_pulley.triggered.connect(lambda: self.load_document(create_flanged_pulley_document()))
+        act_sample_pulley.triggered.connect(lambda: self._may_replace_part() and self.load_document(create_flanged_pulley_document()))
         file_menu.addAction(act_sample_pulley)
 
         self.act_drawing_studio = QAction(command_icon("studio"), "Base Drawing Studio (AI)...", self)
-        self.act_drawing_studio.setShortcut("Ctrl+Shift+I")
         self.act_drawing_studio.triggered.connect(self._open_drawing_studio_dialog)
         file_menu.addAction(self.act_drawing_studio)
 
         act_import_sketch = QAction(command_icon("photo"), "Import Paper Sketch (no AI)...", self)
-        act_import_sketch.setShortcut("Ctrl+I")
         act_import_sketch.triggered.connect(self._open_sketch_import_dialog)
         file_menu.addAction(act_import_sketch)
 
         file_menu.addSeparator()
         act_open = QAction(command_icon("open"), "Open Project (.cadproj.json)...", self)
-        act_open.triggered.connect(self._open_project)
+        act_open.triggered.connect(lambda: self._may_replace_part() and self._open_project())
         file_menu.addAction(act_open)
 
         act_save = QAction(command_icon("save"), "Save Project (.cadproj.json)...", self)
@@ -454,31 +464,28 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         self._sketch_locked.extend(a for a in file_menu.actions() if not a.isSeparator())
         file_menu.addSeparator()
         act_exit = QAction("Exit", self)
-        act_exit.triggered.connect(self.close)
+        act_exit.triggered.connect(lambda: self.close())
         file_menu.addAction(act_exit)
 
         # Edit Menu: Undo / Redo go to the sketch while sketching, otherwise to the document
         edit_menu = menubar.addMenu("&Edit")
         self.act_undo = QAction("Undo", self)
-        self.act_undo.setShortcut(QKeySequence("Ctrl+Z"))
         self.act_undo.triggered.connect(self.undo)
         edit_menu.addAction(self.act_undo)
         self.act_redo = QAction("Redo", self)
-        self.act_redo.setShortcuts([QKeySequence("Ctrl+Y"), QKeySequence("Ctrl+Shift+Z")])
         self.act_redo.triggered.connect(self.redo)
         edit_menu.addAction(self.act_redo)
-        for act in (self.act_undo, self.act_redo):
-            act.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
-            self.addAction(act)
         edit_menu.addSeparator()
+        self.act_settings = QAction("Settings...", self)
+        self.act_settings.triggered.connect(self.show_settings)
+        edit_menu.addAction(self.act_settings)
         self.act_local_ai_settings = QAction("Drawing Ingest && Local AI Settings...", self)
         self.act_local_ai_settings.triggered.connect(self._open_local_ai_settings_dialog)
         edit_menu.addAction(self.act_local_ai_settings)
 
         # Model Menu
         model_menu = menubar.addMenu("&Model")
-        act_rebuild = QAction("Rebuild All (F5)", self)
-        act_rebuild.setShortcut("F5")
+        act_rebuild = QAction("Rebuild All", self)
         act_rebuild.triggered.connect(self.rebuild_document)
         model_menu.addAction(act_rebuild)
         self._sketch_locked.append(act_rebuild)
@@ -512,6 +519,18 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         sketch_menu.addAction(self.act_cancel_sketch)
 
         sketch_menu.addSeparator()
+        # The sketch tools once more, with their keys beside them (the panel's own buttons stay pressed while a tool is on)
+        self.sketch_menu_actions: dict[str, QAction] = {}
+        for title in ("Draw", "Modify", None):
+            place = sketch_menu.addMenu(title) if title else sketch_menu
+            for tool in SKETCH_TOOLS:
+                group = SKETCH_COMMANDS[tool].group
+                if group != title and (title is not None or group in ("Draw", "Modify")):
+                    continue
+                act = QAction(command_icon(tool), COMMANDS[f"sketch.{tool}"].name, self)
+                act.triggered.connect(lambda _=False, t=tool: self._sketch_command(t))
+                place.addAction(act)
+                self.sketch_menu_actions[tool] = act
         constraints_menu = sketch_menu.addMenu("Constraints")
         self.sketch_constraint_actions: dict[str, QAction] = {}
         for kind in CONSTRAINT_KINDS:
@@ -541,8 +560,6 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         # Solid Menu (Phase 3B): act on the sketch selected in Feature History, else the most recent sketch
         solid_menu = menubar.addMenu("S&olid")
         self.act_extrude = QAction(command_icon("extrude"), "Extrude...", self)
-        self.act_extrude.setShortcut(QKeySequence(EXTRUDE_KEY))
-        self.act_extrude.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
         self.act_extrude.setToolTip(
             f"<b>Extrude</b> ({EXTRUDE_KEY})<br>Pull the selected sketch (else the latest one) into a solid: "
             "type the distance or drag the arrow."
@@ -556,13 +573,10 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         )
         self.act_revolve.triggered.connect(lambda: self.start_solid_feature("revolve"))
         solid_menu.addAction(self.act_revolve)
-        self.addAction(self.act_extrude)
         self._sketch_locked.extend([self.act_extrude, self.act_revolve])
         # Phase 3B run 2: hole wizard, fillet / chamfer on picked edges
         solid_menu.addSeparator()
         self.act_hole = QAction(command_icon("hole"), "Hole...", self)
-        self.act_hole.setShortcut(QKeySequence(HOLE_KEY))
-        self.act_hole.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
         self.act_hole.setToolTip(
             f"<b>Hole</b> ({HOLE_KEY})<br>Screw holes (M2-M8: clearance, tap drill, heat-set insert; counterbore / "
             "countersink) at the circle centres of the selected sketch, or click on a face to place them."
@@ -570,8 +584,6 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         self.act_hole.triggered.connect(lambda: self.start_solid_feature("hole"))
         solid_menu.addAction(self.act_hole)
         self.act_fillet = QAction(command_icon("solid_fillet"), "Fillet...", self)
-        self.act_fillet.setShortcut(QKeySequence(FILLET_KEY))
-        self.act_fillet.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
         self.act_fillet.setToolTip(
             f"<b>Fillet</b> ({FILLET_KEY})<br>Round edges of the solid: click edges (or a face for all its edges) "
             "and type the radius."
@@ -584,25 +596,18 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         )
         self.act_chamfer.triggered.connect(lambda: self.start_solid_feature("chamfer"))
         solid_menu.addAction(self.act_chamfer)
-        self.addAction(self.act_hole)
-        self.addAction(self.act_fillet)
         self._sketch_locked.extend([self.act_hole, self.act_fillet, self.act_chamfer])
         self._add_tool_actions(solid_menu)
 
-        # Single-key sketch shortcuts (enabled only while sketching; typing into editors is unaffected)
-        self.sketch_shortcut_actions: dict[str, QAction] = {}
-        for key in [*SKETCH_TOOL_KEYS, *SKETCH_COMMAND_KEYS]:
-            act = QAction(f"Sketch shortcut {key}", self)
-            act.setShortcut(QKeySequence(key))
-            act.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
-            act.triggered.connect(lambda _=False, k=key: self._on_sketch_shortcut(k))
-            self.addAction(act)
-            self.sketch_shortcut_actions[key] = act
+        # Single-key sketch shortcuts (enabled only while sketching; typing into editors is unaffected): the key each had at first
+        self.sketch_shortcut_actions: dict[str, QAction] = {key: self.sketch_menu_actions[tool] for key, tool in SKETCH_TOOL_KEYS.items()}
+        self.sketch_shortcut_actions |= dict(zip(SKETCH_COMMAND_KEYS, (self.act_toggle_construction, self.act_look_at), strict=True))
 
         help_menu = menubar.addMenu("&Help")
+        self.act_find = QAction(command_icon("find"), "Find a Tool", self)
+        self.act_find.triggered.connect(lambda: self.focus_search())
+        help_menu.addAction(self.act_find)
         self.act_shortcuts = QAction("Keyboard Shortcuts...", self)
-        self.act_shortcuts.setShortcut(QKeySequence("F1"))
-        self.act_shortcuts.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
         self.act_shortcuts.triggered.connect(self.show_shortcuts)
         help_menu.addAction(self.act_shortcuts)
         self.act_quick_tips = QAction("Quick Tips", self)
@@ -614,11 +619,10 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         self.act_sketch_escape.setShortcut(QKeySequence(Qt.Key.Key_Escape))
         self.act_sketch_escape.triggered.connect(self.sketch_escape)
         self.act_sketch_delete = QAction("Delete Selected", self)
-        self.act_sketch_delete.setShortcut(QKeySequence(Qt.Key.Key_Delete))
         self.act_sketch_delete.triggered.connect(self.delete_sketch_selection)
-        for act in (self.act_sketch_escape, self.act_sketch_delete):
-            act.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
-            self.addAction(act)
+        self.act_sketch_escape.setShortcutContext(Qt.ShortcutContext.WindowShortcut)
+        self.addAction(self.act_sketch_escape)
+        sketch_menu.addAction(self.act_sketch_delete)
 
         # Sketch toolbar (start a sketch) and Sketch Tools toolbar (visible while sketching)
         sk_tb = QToolBar("Sketch", self)
@@ -668,6 +672,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         self.act_grid_snap.setCheckable(True)
         self.act_grid_snap.setChecked(True)
         self.act_grid_snap.toggled.connect(self._on_grid_snap_toggled)
+        sketch_menu.addAction(self.act_grid_snap)
         tb_undo = QAction(command_icon("undo"), "Undo", self)
         tb_undo.setToolTip(rich_tooltip("undo"))
         tb_undo.triggered.connect(self.undo)
@@ -713,6 +718,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
 
         # View Menu
         view_menu = menubar.addMenu("&View")
+        views: dict[str, list[QAction]] = {}
         for label, preset in [
             ("Isometric", "iso"),
             ("Front", "front"),
@@ -726,7 +732,11 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
             else:
                 act.triggered.connect(lambda _=False, p=preset: self.viewport.set_view_preset(p))
             view_menu.addAction(act)
+            views[preset] = [act]
         view_menu.addSeparator()
+        self.act_next_thing = QAction("Next Thing Under the Mouse", self)
+        self.act_next_thing.triggered.connect(lambda: self.next_under_mouse() or self._status_label.setText("There is only one thing under the mouse."))
+        view_menu.addAction(self.act_next_thing)
         self.act_show_bodies_sketching = QAction("Show Bodies While Sketching", self)
         self.act_show_bodies_sketching.setCheckable(True)
         self.act_show_bodies_sketching.setChecked(True)
@@ -758,6 +768,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         act_validate = QAction(command_icon("mesh_check"), "Check the Export File...", self)
         act_validate.triggered.connect(self._show_validation_dialog)
         tools_menu.addAction(act_validate)
+        self._sketch_locked.append(act_validate)
 
         # View and file toolbars
         tb = QToolBar("View", self)
@@ -770,11 +781,13 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
             act = QAction(label, self)
             act.triggered.connect(lambda _=False, p=preset: self.viewport.set_view_preset(p))
             tb.addAction(act)
+            views[preset].append(act)
 
         act_fit = QAction("Fit", self)
         act_fit.setToolTip("Show the whole part")
         act_fit.triggered.connect(self.viewport.fit_all)
         tb.addAction(act_fit)
+        views["fit"].append(act_fit)
         tb.addSeparator()
 
         tb.addWidget(QLabel(" Show: ", self))
@@ -841,6 +854,36 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         act_tb_step.setToolTip("Export for another CAD program (STEP)")
         tb.addAction(act_tb_step)
         self._sketch_locked.extend([self.act_tb_drawing_studio, act_tb_import, act_tb_val, act_tb_3mf, act_tb_stl, act_tb_step])
+
+        # What each command is called by (ui_desktop/commands.py): the one action that has its key, then other buttons for it
+        first: dict[str, QAction] = {
+            "new": act_new, "open": act_open, "save": act_save, "sample_bracket": act_sample_bracket, "sample_pulley": act_sample_pulley,
+            "drawing_studio": self.act_drawing_studio, "import_sketch": act_import_sketch, "export_3mf": act_exp_3mf, "export_stl": act_exp_stl,
+            "export_step": act_exp_step, "exit": act_exit, "undo": self.act_undo, "redo": self.act_redo, "settings": self.act_settings,
+            "ai_settings": self.act_local_ai_settings, "rebuild": act_rebuild, "sketch_face": self.act_sketch_on_face,
+            "sketch_offset_plane": self.act_sketch_on_offset_plane, "extrude": self.act_extrude, "revolve": self.act_revolve, "hole": self.act_hole,
+            "fillet": self.act_fillet, "chamfer": self.act_chamfer, "lay_flat": self.act_lay_flat, "as_drawn": self.act_as_drawn,
+            "on_bed": self.act_on_bed, "print_check": self.act_print_check, "check_export": act_validate, "show_bodies": self.act_show_bodies_sketching,
+            "reset_layout": self.act_reset_layout, "next_thing": self.act_next_thing, "find": self.act_find, "shortcuts": self.act_shortcuts,
+            "quick_tips": self.act_quick_tips, "fit": views["fit"][0], "sketch.construction": self.act_toggle_construction,
+            "sketch.linear_pattern": self.act_linear_pattern, "sketch.circular_pattern": self.act_circular_pattern, "sketch.look_at": self.act_look_at,
+            "sketch.grid_snap": self.act_grid_snap, "sketch.delete": self.act_sketch_delete, "sketch.finish": self.act_finish_sketch,
+            "sketch.cancel": self.act_cancel_sketch,
+            **{f"sketch_{p.lower()}": act for p, act in self._act_new_sketch.items()}, **self.tool_actions,
+            **{f"view_{p}": acts[0] for p, acts in views.items() if p != "fit"},
+            **{f"panel_{name.split()[-1].lower()}": act for name, act in self.panel_actions.items()},
+            **{f"sketch.{tool}": act for tool, act in self.sketch_menu_actions.items()},
+            **{f"sketch.{kind}": act for kind, act in self.sketch_constraint_actions.items()},
+        }
+        also: dict[str, list[QAction]] = {
+            "sketch_face": [tb_face], "undo": [tb_undo], "redo": [tb_redo], "sketch.delete": [tb_del], "drawing_studio": [self.act_tb_drawing_studio],
+            "import_sketch": [act_tb_import], "check_export": [act_tb_val], "export_3mf": [act_tb_3mf], "export_stl": [act_tb_stl],
+            "export_step": [act_tb_step], "fit": views["fit"][1:], **{f"view_{p}": acts[1:] for p, acts in views.items() if p != "fit"},
+            **{f"sketch_{p.lower()}": [act] for p, act in zip(self._act_new_sketch, sk_tb.actions(), strict=False)},
+            **{f"sketch.{tool}": [act] for tool, act in self.sketch_tool_actions.items()},
+        }
+        self._sketch_locked.extend(act for name, act in first.items() if COMMANDS[name].where == PART and act not in self._sketch_locked)
+        self._init_tips(first, also)
         self._update_sketch_ui()
 
     def reset_layout(self) -> None:
@@ -918,6 +961,15 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
             self.sizes_panel.show_message("\n".join(notes))
             self._status_label.setText(f"Look at the Sizes panel: {notes[0]} | {self._status_label.text()}")
 
+    def _may_replace_part(self, what: str = "Replace it") -> bool:
+        """Ask before work that is in no file gets lost (from the menus and their keys)."""
+        drawing = self.sketch_session is not None and self.sketch_session.dirty
+        if self._doc_state("").data == self._kept_state and not drawing:
+            return True
+        yes = QMessageBox.StandardButton.Yes
+        text = f"This part has changes that are not saved. {what} without saving?"
+        return QMessageBox.question(self, "Not Saved", text, yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) == yes
+
     def _new_empty_document(self) -> None:
         self.load_document(PartDocument(name="New Part", units=DocumentUnits()))
 
@@ -951,6 +1003,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
 
         It takes the place of the open part, which may not be saved: Undo brings that one back."""
         self.load_document(doc, undo_label="New Part from Sketch" if self.document.features else "")
+        self._kept_state = ""  # it is in no file yet
         if edit_sketch:
             sketch_id = next((f.id for f in doc.features if isinstance(f, SketchFeature)), None)
             if sketch_id is not None:
@@ -1103,6 +1156,9 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
                 self.viewport.clear_selection()
             return
         self._selected_edge = sel.entity_id if sel.kind == "edge" else None
+        if sel.kind == "sketch":
+            self._sketch_picked(sel.entity_id)
+            return
         if self._last_build is None or self._last_build.shape is None or sel.kind == "none":
             self.inspector.clear_geometry_selection()
             return
@@ -1207,6 +1263,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
             return
         try:
             saved = self.document.save_json(path)
+            self._kept_state = self._doc_state("").data
             self._status_label.setText(f"Saved project to {saved}")
         except Exception as exc:
             log_handled_exception(f"Save project failed: {path}")
@@ -1279,6 +1336,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
 
     def _reset_doc_history(self) -> None:
         self.doc_history.reset(self._doc_state("Open"))
+        self._kept_state = self._doc_state("").data  # nothing to lose yet; Save sets it again
         self._update_undo_actions()
 
     def _commit_document(self, label: str) -> bool:
@@ -1616,24 +1674,26 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
     def current_prompt(self) -> str:
         """What the command line says right now (constraint picking, else the active tool's step)."""
         if self.sketch_state == "pick_face":
-            return "Sketch on Face: click a planar face of the model (Esc cancels)."
+            return "Sketch on Face: click a planar face of the model."
         if self.sketch_state == "feature":
             return self._feature_prompt()
         if self.sketch_state == "tool":
             return self.tool_prompt()
         if self.sketch_state == "lay_flat":
-            return "Lay Flat: click the flat face the part stands on when it is printed (Esc cancels)."
+            return "Lay Flat: click the flat face the part stands on when it is printed."
         if self.sketch_state != "editing":
             if self._stand_problem:
                 return self._stand_problem_text()
             if self.on_bed:
                 return "The part as it stands on the printer. View > Show on the Printer Bed goes back to the design."
             if self._last_build is not None and self._last_build.shape is not None:
-                return "Click a face or an edge to see its sizes, or choose a tool. Drag turns the view, Shift + drag moves it, the wheel zooms."
-            return "Start a sketch: Sketch > New Sketch on XY / XZ / YZ, or double-click a plane in Feature History."
+                return "Click a face or an edge to see its sizes, or choose a tool."
+            return "Start a sketch: click Sketch Top, Front or Side above. Then draw a shape and give it thickness with Extrude."
         if self.constraint_pick is not None:
-            return self.constraint_pick.prompt()
+            return re.sub(r"\.\.\. (Enter to apply, )?Esc to cancel\.$", ".", self.constraint_pick.prompt())  # the keys stand beside it
         text = self.sketch_tools.prompt()
+        if self.sketch_tools.tool == SELECT and self.sketch_session is not None and not self.sketch_session.sketch.entities:
+            return "Select: nothing is drawn yet. Choose Line, Circle or another tool above."
         n = len(self.sketch_selection)
         if self.sketch_tools.tool == SELECT and n:
             text += f" {n} selected: right-click for what fits."
@@ -1641,6 +1701,8 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
 
     def _refresh_prompt(self) -> None:
         self._set_prompt(self.current_prompt())
+        if self.command_actions:
+            self.command_line.set_keys(self.keys_now())
 
     def _update_sketch_ui(self) -> None:
         editing = self.sketch_state == "editing"
@@ -1660,7 +1722,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         self.ribbon_dock.setVisible(editing)
         self.sketch_ribbon.setVisible(editing)
         for act in [
-            *self.sketch_shortcut_actions.values(), *self.sketch_constraint_actions.values(),
+            *self.sketch_menu_actions.values(), *self.sketch_constraint_actions.values(),
             self.act_toggle_construction, self.act_linear_pattern, self.act_circular_pattern, self.act_look_at,
         ]:
             act.setEnabled(editing)
@@ -1682,6 +1744,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
 
     def _update_reference_sketches(self) -> None:
         """Draw finished sketches that no Extrude / Revolve consumes yet (so a new sketch stays visible)."""
+        self.viewport.set_flat_areas([])
         if self.on_bed:  # they belong to the design, which is somewhere else
             self.viewport.set_reference_sketches([])
             self.viewport.set_guide_lines([])
@@ -1691,11 +1754,13 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         }
         editing_id = self.sketch_session.feature_id if self.sketch_session is not None else None
         polys: list[np.ndarray] = []
+        areas: list[FlatArea] = []
         for f in self.document.features:
             if not isinstance(f, SketchFeature) or f.suppressed or f.id in consumed or f.id == editing_id:
                 continue
             if f.id in self.hidden_sketches:
                 continue
+            areas += self._areas_of(f)
             for eid, ent in f.sketch.entities.items():
                 if ent.construction:
                     continue
@@ -1703,6 +1768,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         polys.extend(self.plane_lines())
         polys.extend(self._tool_plane_lines())
         self.viewport.set_reference_sketches(polys)
+        self.viewport.set_flat_areas(areas)
         self.viewport.set_guide_lines(self.tool_lines_on_top())
 
     # ------------------------------------------------------------------
@@ -1794,6 +1860,14 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
             if cid is not None:
                 self._apply_sketch_action(SelectAction(cid, additive=ctrl))
                 return
+            target = self.sketch_target(uv, tol, x, y)
+            self._sketch_turn = None
+            if isinstance(target, Area):
+                self._apply_sketch_action(SelectAction(None, additive=ctrl, ids=target.ids))
+            else:
+                self._apply_sketch_action(SelectAction(target, additive=ctrl))
+            self._refresh_prompt()
+            return
         action = self.sketch_tools.click(self.sketch_session, uv, tol_mm=tol, shift=shift, ctrl=ctrl)
         if action is not None:
             self._apply_sketch_action(action)
@@ -1801,9 +1875,14 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
             self.sketch_hover_display(x, y, shift, ctrl)
         self._refresh_prompt()
 
+    def sketch_uv(self, x: float, y: float) -> tuple[float, float] | None:
+        """The place on the open sketch under display pixel (x, y)."""
+        return pick_on_plane(self.viewport.camera_state(), self.sketch_session.plane, x, y)
+
     def sketch_hover_display(self, x: float, y: float, shift: bool = False, ctrl: bool | None = None) -> None:
         if self.sketch_state != "editing" or self.sketch_session is None:
             return
+        self._sketch_mouse = (float(x), float(y))
         uv = pick_on_plane(self.viewport.camera_state(), self.sketch_session.plane, x, y)
         if uv is None:
             return
@@ -1811,10 +1890,23 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
             ctrl = bool(QGuiApplication.queryKeyboardModifiers() & Qt.KeyboardModifier.ControlModifier)
         tol = self._tolerance_mm(x, y)
         preview = self.sketch_tools.hover(self.sketch_session, uv, tol_mm=tol, shift=shift, ctrl=ctrl)
+        if self.sketch_tools.tool == SELECT and self.constraint_pick is None:
+            preview = self._select_preview(self.sketch_target(uv, tol, x, y))
+        elif self.sketch_tools.tool in MODIFY_TOOLS and preview.hover_entity_id and not self.can_use_in_sketch(preview.hover_entity_id):
+            preview = dataclasses.replace(preview, hover_entity_id=None)
         self.sketch_overlay.set_preview(self.sketch_session, preview, marker_half_mm=tol * 0.4)
         self._show_hud(preview.hud)
         self._update_hover_tip(uv, tol, x, y)
         self.viewport.render()
+
+    def _select_preview(self, target: str | Area | None) -> PreviewState:
+        """What a click with Select would take, lit up."""
+        area = target if isinstance(target, Area) else None
+        self.sketch_overlay.hover_area.fill(flat_triangles(self.sketch_session.plane, area) if area is not None else None)
+        if area is not None or target is None:
+            return PreviewState()
+        point = self.sketch_session.sketch.points.get(target)
+        return PreviewState(snap_marker=(point.x, point.y), snap_kind="point") if point is not None else PreviewState(hover_entity_id=target)
 
     def _update_hover_tip(self, uv: tuple[float, float], tol: float, x: float, y: float) -> None:
         """Highlight the constraint glyph under the cursor and name it / the geometry in a small tip."""
@@ -1830,9 +1922,18 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
                 c = next((k for k in sk.constraints if k.id == glyph), None)
                 text = describe_constraint(sk, c) if c is not None else ""
             else:
-                target = SketchToolState.select_target(self.sketch_session, uv, tol)
-                if target is not None:
+                if tool == SELECT and self.constraint_pick is None:
+                    target = self.sketch_target(uv, tol, x, y)
+                else:
+                    target = SketchToolState.select_target(self.sketch_session, uv, tol)
+                    if tool in MODIFY_TOOLS and not self.can_use_in_sketch(target):
+                        target = None
+                if isinstance(target, Area):
+                    text = area_words(sk, target, self.document.units)
+                elif target is not None:
                     text = describe_ref(sk, target, self.sketch_overlay.constrained_ids)
+                if text:
+                    text += self.sketch_turn_words()
         self.sketch_overlay.set_hover_glyph(glyph)
         self.hover_tip_text = text
         self.hover_tip.show_at(text, self.viewport.widget_point(x, y))
@@ -1861,10 +1962,13 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         self._refresh_prompt()
         self.viewport.render()
 
-    def _sketch_letter(self, text: str) -> str | None:
-        """The single-key sketch command for typed ``text`` (L, R, C, ... X, N), if any."""
+    def _sketch_letter(self, text: str, modifiers=Qt.KeyboardModifier.NoModifier) -> str | None:
+        """The command for a letter typed in a sketch (L, R, C, ...), alone or with Shift, if any."""
         k = (text or "").strip().upper()
-        return k if len(k) == 1 and (k in SKETCH_TOOL_KEYS or k in SKETCH_COMMAND_KEYS) else None
+        if len(k) != 1 or not k.isprintable() or k in _HUD_CHARS:
+            return None
+        with_shift = self.keymap.command_for(f"Shift+{k}", SKETCH) if modifiers & Qt.KeyboardModifier.ShiftModifier else None
+        return with_shift or self.keymap.command_for(k, SKETCH)
 
     def sketch_key_wanted(self, key: int, text: str = "", modifiers=Qt.KeyboardModifier.NoModifier) -> bool:
         """Would ``handle_sketch_key`` use this key? (Answers Qt's ShortcutOverride, without side effects.)"""
@@ -1876,7 +1980,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         live = bool(t.pending) or t.tool in ("fillet", "chamfer", "offset")
         if self.constraint_pick is not None and key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
             return True
-        if self._sketch_letter(text):
+        if self._sketch_letter(text, modifiers):
             return True
         if t.tool == "polygon" and text in ("+", "=", "-"):
             return True
@@ -1900,9 +2004,9 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
             else:
                 self._status_label.setText(self.constraint_pick.prompt())
             return True
-        letter = self._sketch_letter(text)
-        if letter is not None:
-            self._on_sketch_shortcut(letter)
+        command = self._sketch_letter(text, modifiers)
+        if command is not None:
+            self.run_command(command)
             return True
         if t.tool == "polygon" and text in ("+", "=", "-"):
             t.adjust_polygon_sides(-1 if text == "-" else 1)
@@ -1936,6 +2040,18 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         """Window-wide sketch keys (installed on the QApplication): any widget of this window that has focus
         passes them to the sketch, except text fields (line edits, spin boxes, a table cell being edited)."""
         et = event.type()
+        if et == QEvent.Type.EnabledChange and obj in (self.feature_panel.btn_ok, self.tool_panel.btn_ok) and self.command_actions:
+            self.command_line.set_keys(self.keys_now())
+        if (et == QEvent.Type.ToolTip or self._tip_of is not None) and isinstance(obj, QWidget) and self._tip_event(obj, event):
+            return True
+        if (
+            et in (QEvent.Type.KeyPress, QEvent.Type.ShortcutOverride)
+            and isinstance(event, QKeyEvent)
+            and isinstance(obj, QWidget)
+            and obj.window() is self
+            and self._pick_key(event)
+        ):
+            return True
         if (
             et == QEvent.Type.KeyPress
             and self.sketch_state in ("feature", "tool")
@@ -1967,6 +2083,16 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
                 return False
             if self.handle_sketch_key(event.key(), event.text(), event.modifiers()):
                 return True
+        if (
+            et == QEvent.Type.KeyPress
+            and self.sketch_state != "idle"
+            and isinstance(event, QKeyEvent)
+            and isinstance(obj, QWidget)
+            and obj is QApplication.focusWidget()
+            and obj.window() is self
+            and (event.modifiers() & Qt.KeyboardModifier.ControlModifier or not is_text_input(obj))
+        ):
+            self.explain_key(event)
         return super().eventFilter(obj, event)
 
     def _on_sketch_wheel(self, step: int) -> bool:
@@ -1988,30 +2114,31 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
             self.viewport.render()
         return ok
 
-    def _on_sketch_shortcut(self, key: str) -> None:
-        """Single-key shortcuts: tools; A toggles a polyline's tangent-arc mode; X toggles construction."""
+    def _sketch_command(self, tool: str) -> None:
+        """A sketch tool from the menu or by its key; Arc toggles a polyline's tangent-arc mode."""
         if self.sketch_state != "editing":
             return
-        if key == "X":
-            self.toggle_sketch_construction()
-            return
-        if key == "N":
-            self.look_at_sketch()
-            return
-        if key == "A" and self.sketch_tools.tool == "polyline" and self.sketch_tools.pending:
+        if tool == "arc" and self.sketch_tools.tool == "polyline" and self.sketch_tools.pending:
             on = self.sketch_tools.toggle_arc()
             self._status_label.setText("Polyline: tangent arc" if on else "Polyline: line")
             self._refresh_hud()
             return
-        self.set_sketch_tool(SKETCH_TOOL_KEYS[key])
+        self.set_sketch_tool(tool)
 
-    def show_shortcuts(self) -> ShortcutsDialog:
-        """Help > Keyboard Shortcuts (non-modal)."""
-        if self.shortcuts_dialog is None:
-            self.shortcuts_dialog = ShortcutsDialog(self)
-        self.shortcuts_dialog.show()
-        self.shortcuts_dialog.raise_()
-        return self.shortcuts_dialog
+    def show_settings(self) -> SettingsDialog:
+        """Edit > Settings (non-modal: what is changed can be tried at once)."""
+        if self.settings_dialog is None:
+            self.settings_dialog = SettingsDialog(self.settings, self)
+            self.settings_dialog.changed.connect(self.apply_mouse_settings)
+            self.settings_dialog.changed.connect(self._refresh_prompt)
+        self.settings_dialog.show()
+        self.settings_dialog.raise_()
+        return self.settings_dialog
+
+    def apply_mouse_settings(self) -> None:
+        """How the mouse moves the view, as the user chose it."""
+        self.viewport.mouse_preset = mouse.preset(self.settings.value(mouse.PRESET_KEY))
+        self.viewport.wheel_reversed = self.settings.value(mouse.REVERSE_KEY, False, type=bool)
 
     # -- Select: drag-solve and window selection ------------------------------------------
 
@@ -2148,6 +2275,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         pos = self._qt_point_for_uv(self.sketch_session.dimension_anchor(c))
         unit = "degrees" if angle else self.document.units.display_unit.value
         self.inline_editor.open_at(pos, text, ("set", constraint_id, angle, text), f"{getattr(c, 'name', '') or plain_dimension_name(c, self.sketch_session.plane if self.sketch_session else None)} ({unit})")
+        self._refresh_prompt()
         return True
 
     def _open_new_dimension_editor(self, request: DimensionRequest, current: float) -> None:
@@ -2165,7 +2293,8 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         anchor = (sum(q[0] for q in pts) / len(pts), sum(q[1] for q in pts) / len(pts)) if pts else (0.0, 0.0)
         unit = "degrees" if angle else self.document.units.display_unit.value
         self.inline_editor.open_at(self._qt_point_for_uv(anchor), text, ("add", request), f"New dimension ({unit})")
-        self._status_label.setText("Type the dimension value: Enter applies it, Esc cancels.")
+        self._status_label.setText("Type the dimension value.")
+        self._refresh_prompt()
 
     def _parse_inline(self, text: str, angle: bool) -> float | None:
         try:
@@ -2208,6 +2337,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         if self.inline_editor.is_open:
             self.inline_editor.close_editor()
             self.viewport.vtk_widget.setFocus(Qt.FocusReason.OtherFocusReason)
+            self._refresh_prompt()
 
     # -- constraints, construction, patterns -----------------------------------------------
 
@@ -2245,7 +2375,8 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         self.sketch_tool_actions[SELECT].setChecked(True)
         self.constraint_pick = ConstraintPick.start(self.sketch_session.sketch, kind, preselected)
         self._sync_pick_selection()
-        self._refresh_sketch_view(self.constraint_pick.prompt())
+        info = SKETCH_COMMANDS[kind]
+        self._refresh_sketch_view(f"{info.name}: {info.howto}")
         self._refresh_prompt()
 
     def _sync_pick_selection(self) -> None:
@@ -2263,7 +2394,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         if pick.ready:
             self._finish_constraint_pick()
             return
-        self._refresh_sketch_view(pick.message or pick.prompt())
+        self._refresh_sketch_view(pick.message or None)
         self._refresh_prompt()
 
     def _finish_constraint_pick(self) -> EditOutcome | None:
@@ -2281,6 +2412,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         menu = self.build_sketch_context_menu(x, y)
         if menu is None:
             return
+        self._add_others_below(menu, x, y)
         menu.exec(self.viewport.vtk_widget.mapToGlobal(self.viewport.widget_point(x, y)))
 
     def build_sketch_context_menu(self, x: float | None = None, y: float | None = None) -> QMenu | None:
@@ -2291,10 +2423,11 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         if x is not None and y is not None and self.constraint_pick is None:
             uv = pick_on_plane(self.viewport.camera_state(), session.plane, x, y)
             if uv is not None:
-                target = SketchToolState.select_target(session, uv, self._tolerance_mm(x, y))
-                if target is not None and target not in self.sketch_selection:
-                    self.sketch_selection = {target}
-                    self._sketch_sel_order = [target]
+                target = self.sketch_target(uv, self._tolerance_mm(x, y), x, y)
+                ids = target.ids if isinstance(target, Area) else () if target is None else (target,)
+                if not self.sketch_selection.issuperset(ids):
+                    self.sketch_selection = set(ids)
+                    self._sketch_sel_order = list(ids)
                     self._refresh_sketch_view()
         sk = session.sketch
         refs = [i for i in self.ordered_sketch_selection() if i in sk.entities or i in sk.points]
@@ -2308,6 +2441,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
             for kind in kinds:
                 act = menu.addAction(command_icon(kind), SKETCH_COMMANDS[kind].name)
                 act.setToolTip(rich_tooltip(kind))
+                self.show_key(act, f"sketch.{kind}")
                 act.triggered.connect(lambda _=False, k=kind, r=list(refs): self._apply_constraint_refs(k, r))
         if dims:
             menu.addSeparator()
@@ -2320,7 +2454,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         if ents:
             menu.addAction(self.act_toggle_construction)
         if refs:
-            menu.addAction(command_icon("delete"), "Delete", self.delete_sketch_selection)
+            self.show_key(menu.addAction(command_icon("delete"), "Delete", self.delete_sketch_selection), "sketch.delete")
         menu.addSeparator()
         menu.addAction(self.act_look_at)
         menu.addAction(self.sketch_tool_actions[SELECT])
@@ -2329,6 +2463,20 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         menu.addAction(self.act_cancel_sketch)
         self.last_context_menu = menu
         return menu
+
+    def _add_others_below(self, menu: QMenu, x: float, y: float) -> None:
+        """"Pick another" on top of the right-click menu, when several things of the sketch are under the mouse."""
+        uv = pick_on_plane(self.viewport.camera_state(), self.sketch_session.plane, x, y)
+        others = [] if uv is None or self.constraint_pick is not None else self.sketch_targets(uv, self._tolerance_mm(x, y))
+        if len(others) < 2:
+            return
+        sk, pick = self.sketch_session.sketch, QMenu("Pick another", menu)
+        for thing in others[:9]:
+            words = area_words(sk, thing, self.document.units) if isinstance(thing, Area) else describe_ref(sk, thing, self.sketch_overlay.constrained_ids)
+            ids = thing.ids if isinstance(thing, Area) else ()
+            action = SelectAction(None if ids else thing, ids=ids)
+            pick.addAction(words).triggered.connect(lambda _=False, a=action: self._apply_sketch_action(a))
+        menu.insertMenu(menu.actions()[1], pick)
 
     def show_quick_tips(self) -> None:
         """Help > Quick Tips (also shown on the first sketch until dismissed for good)."""
@@ -2394,6 +2542,18 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         assert self.sketch_session is not None
         session = self.sketch_session
         if isinstance(action, SelectAction):
+            if action.ids:  # a closed area: all of its outline
+                whole = set(action.ids)
+                if not action.additive:
+                    self.sketch_selection = whole
+                elif whole <= self.sketch_selection:
+                    self.sketch_selection -= whole
+                else:
+                    self.sketch_selection |= whole
+                self._sketch_sel_order = [i for i in self._sketch_sel_order if i in self.sketch_selection]
+                self._sketch_sel_order += [i for i in action.ids if i in self.sketch_selection and i not in self._sketch_sel_order]
+                self._refresh_sketch_view()
+                return
             if action.entity_id is None:
                 if not action.additive:
                     self.sketch_selection.clear()
@@ -2534,6 +2694,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
 
     def _redraw_sketch_geometry(self) -> None:
         assert self.sketch_session is not None
+        self._sketch_areas, self._sketch_turn = None, None
         self.sketch_overlay.update(
             self.sketch_session,
             self.document.units,
@@ -2541,6 +2702,9 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
             conflict_ids=self._sketch_conflict_ids,
             glyph_size_mm=self._glyph_size_mm(),
         )
+        plane = self.sketch_session.plane
+        chosen = [flat_triangles(plane, a) for a in self.sketch_areas() if self.sketch_selection.issuperset(a.ids)] if self.sketch_selection else []
+        self.sketch_overlay.area.fill(np.concatenate(chosen) if chosen else None)
 
     def _refresh_sketch_view(self, status: str = "") -> None:
         """Redraw the sketch overlay and the sketch panel (DOF readout, dimensions) after any change."""
@@ -2783,12 +2947,12 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         if session is None:
             return ""
         if self.feature_picking_face:
-            return "Up to Face: click a planar face of the model (Esc stops picking)."
+            return "Up to Face: click a planar face of the model."
         if session.kind in RUN2_KINDS:
             return self._run2_prompt(session)
         if session.kind == "extrude":
-            return "Extrude: type the distance or drag the arrow in the view. Enter = OK, Esc = Cancel."
-        return "Revolve: choose the axis and type the angle. Enter = OK, Esc = Cancel."
+            return "Extrude: type the distance or drag the arrow in the view."
+        return "Revolve: choose the axis and type the angle."
 
     def update_feature_preview(self) -> PreviewResult | None:
         """Rebuild the candidate from the panel's values and show it (the debounce timer ends here)."""
@@ -3158,7 +3322,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
     def _hole_positions_text(self, session: SolidFeatureSession) -> str:
         """"Sketch 2: 4 positions" / "On Face #3: 2 positions - click to add" / what to do when none are placed."""
         if self.hole_picking_face:
-            return "Click a planar face of the model to put the holes on (Esc stops picking)."
+            return "Click a planar face of the model to put the holes on."
         pl = session.placement
         if pl is not None:
             return f"On the face you picked: {self._holes_text(len(pl.centers_uv))} - click to add"
@@ -3183,7 +3347,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         """The next step while there is nothing to build yet, else ""."""
         if session.kind == "hole":
             if self.hole_picking_face:
-                return "Click a planar face of the model to put the holes on (Esc stops picking)."
+                return "Click a planar face of the model to put the holes on."
             if session.sketch_id is None:
                 return "Pick Face, then click on it where each hole goes."
             pl = session.placement
@@ -3208,24 +3372,21 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
     def _run2_prompt(self, session: SolidFeatureSession) -> str:
         if session.kind == "hole":
             if self.hole_picking_face:
-                return "Hole: click a planar face of the model to put the holes on (Esc stops picking)."
+                return "Hole: click a planar face of the model to put the holes on."
             pl = session.placement
             if pl is not None:
                 return (
-                    "Hole: click on the face where each hole goes (Pick Face for another face). "
-                    "Enter = OK, Esc = Cancel."
+                    "Hole: click on the face where each hole goes (Pick Face for another face)."
                 )
             if session.sketch_id is None:
-                return "Hole: Pick Face, then click where each hole goes. Esc = Cancel."
+                return "Hole: Pick Face, then click where each hole goes."
             return (
-                "Hole: holes at the sketch's circle centres and points; choose type, size and fit. "
-                "Enter = OK, Esc = Cancel."
+                "Hole: holes at the sketch's circle centres and points; choose type, size and fit."
             )
         word = "Fillet" if session.kind == "fillet" else "Chamfer"
         what = "radius" if session.kind == "fillet" else "distance"
         return (
-            f"{word}: click edges to add / remove them, click a face to add all its edges; type the {what}. "
-            "Enter = OK, Esc = Cancel."
+            f"{word}: click edges to add / remove them, or a face for all its edges, and type the {what}."
         )
 
     def _after_run2_update(self, session: SolidFeatureSession) -> None:
@@ -3521,6 +3682,9 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         self._status_label.setText(f"Edge: click to {'remove it' if picked else 'add it'}")
 
     def closeEvent(self, event) -> None:
+        if self._remembers and not self._may_replace_part("Close the program"):  # (in the program itself, not in a test)
+            event.ignore()
+            return
         self._save_layout()
         if self.sketch_state == "feature":
             self.cancel_solid_feature()  # (also stops the panel's pending preview)
@@ -3529,7 +3693,10 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, QMainWindo
         app = QApplication.instance()
         if app is not None:
             app.removeEventFilter(self)
+        if self.settings_dialog is not None:
+            self.settings_dialog.close()
         if self.shortcuts_dialog is not None:  # non-modal cheat sheet: close it with the window
             self.shortcuts_dialog.close()
+        self.hide_tip()
         self.viewport.shutdown()
         super().closeEvent(event)

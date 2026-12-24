@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import html
 import math
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
@@ -442,9 +443,13 @@ class SketchRibbon(QWidget):
         return out
 
 
+#: Below this width (pixels) the bar has three lines, and no link to the shortcuts (the Help menu has it too)
+NARROW_BAR = 480
+
+
 class CommandLine(QFrame):
-    """AutoCAD-style prompt line under the viewport: what to do next, plus a Shortcuts (F1) link. A long prompt takes a second line
-    in a narrow window; the line stays that high until the window changes, so that the view above it does not jump."""
+    """AutoCAD-style prompt line under the viewport: what to do next, plus a Shortcuts (F1) link. The keys that
+    help right now stand beside it. It is always equally high, so that the view above it does not jump."""
 
     shortcuts_requested = Signal()
 
@@ -458,8 +463,14 @@ class CommandLine(QFrame):
         self.prompt_label.setTextFormat(Qt.TextFormat.PlainText)
         # a long prompt must never widen the window: it wraps (full text in the tooltip too)
         self.prompt_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        row.addWidget(QLabel("<span style='color:#59C7FF;font-weight:600'>Next:</span>", self))
+        self.next_label = QLabel("<span style='color:#59C7FF;font-weight:600'>Next:</span>", self)
+        row.addWidget(self.next_label)
         row.addWidget(self.prompt_label, 1)
+        self.keys: list[tuple[str, str]] = []  # the keys that help right now, the most useful first
+        self.keys_label = QLabel("", self)
+        self.keys_label.setTextFormat(Qt.TextFormat.RichText)
+        self.keys_label.setMinimumWidth(1)  # it must never keep the window from getting narrower
+        row.addWidget(self.keys_label)
         self.link = QLabel("<a href='#shortcuts'>Shortcuts (F1)</a>", self)
         self.link.setToolTip("All keyboard shortcuts (Help > Keyboard Shortcuts)")
         self.link.linkActivated.connect(lambda _href: self.shortcuts_requested.emit())
@@ -468,16 +479,49 @@ class CommandLine(QFrame):
     def set_prompt(self, text: str) -> None:
         self.prompt_label.setText(text)
         self.prompt_label.setToolTip(text)  # the whole step, should the window be too narrow for it
+        self._fit_keys()
         self._grow()
 
+    def set_keys(self, keys: list[tuple[str, str]]) -> None:
+        """(key, what it does); in a narrow window only the first ones are shown."""
+        if keys != self.keys:
+            self.keys = list(keys)
+            self._fit_keys()
+            self._grow()
+
+    def _fit_keys(self) -> None:
+        """As many keys as there is room for beside the prompt."""
+        metrics = self.keys_label.fontMetrics()
+        words = self.prompt_label.fontMetrics().horizontalAdvance(self.prompt_label.text())
+        self.link.setVisible(self.width() >= NARROW_BAR)
+        link = self.link.sizeHint().width() if self.width() >= NARROW_BAR else 0
+        free = self.width() - self.next_label.sizeHint().width() - link - 5 * self.layout().spacing() - 16
+        needs = [metrics.horizontalAdvance(f"{key}: {what}   ") + 4 for key, what in self.keys]
+        room, shown = max(free - 1.24 * words / self._lines(), 0.3 * free, min(needs[0] if needs else 0.0, 0.6 * free)), []
+        for (key, what), need in zip(self.keys, needs, strict=True):
+            if need > room:
+                continue
+            room -= need
+            shown.append(f"<span style='color:#E8D58A'>{html.escape(key)}</span>: {html.escape(what)}")
+        text = "&nbsp;&nbsp;&nbsp;".join(shown)
+        if text != self.keys_label.text():
+            self.keys_label.setText(text)
+            self.keys_label.setVisible(bool(shown))
+            self.layout().activate()
+
+    def _lines(self) -> int:
+        return 2 if self.width() >= NARROW_BAR else 3
+
     def _grow(self) -> None:
+        """Always the same number of lines, so that the view above does not jump."""
         need = self.prompt_label.heightForWidth(max(self.prompt_label.width(), 100))
-        line = self.prompt_label.fontMetrics().height()
-        self.prompt_label.setMinimumHeight(max(self.prompt_label.minimumHeight(), min(need, 3 * line)))
+        line = self.prompt_label.fontMetrics().lineSpacing()
+        self.prompt_label.setMinimumHeight(max(self.prompt_label.minimumHeight(), self._lines() * line, min(need, 3 * line)))
 
     def resizeEvent(self, ev) -> None:  # noqa: N802 (Qt API)
         super().resizeEvent(ev)
         if ev.size().width() != ev.oldSize().width():
+            self._fit_keys()
             self.prompt_label.setMinimumHeight(0)
             self._grow()
 
@@ -515,13 +559,13 @@ class HoverTip(QLabel):
 
 
 QUICK_TIPS: tuple[str, ...] = (
-    "Pick a tool in the <b>Draw</b> group (or press its key: <b>L</b> line, <b>R</b> rectangle, <b>C</b> circle). "
-    "The <b>Next</b> line under the view always says what to click next.",
+    "Pick a tool in the <b>Draw</b> group. Rest the mouse on a tool to see what it does and its key. "
+    "The <b>Next</b> line under the view always says what to click next, and which keys help right now.",
     "While drawing, <b>type numbers</b> for exact sizes: <b>Tab</b> moves to the next box, <b>Enter</b> places the point.",
     "Select geometry and <b>right-click</b>: the menu lists only the constraints and dimensions that fit it.",
     "Constraint buttons work both ways: select first and click the button, or click the button and then pick.",
     "<b>Green</b> lines are fixed, <b>blue</b> ones can still move: drag them with the Select tool.",
-    "<b>Esc</b> cancels, <b>Ctrl+Z</b> undoes, <b>N</b> looks straight at the sketch, <b>F1</b> lists every shortcut.",
+    "<b>Esc</b> cancels, and <b>Help &gt; Keyboard Shortcuts</b> lists every key.",
 )
 
 
@@ -529,7 +573,7 @@ QUICK_TIPS: tuple[str, ...] = (
 SHORT_TIPS: tuple[str, ...] = (
     "Pick a tool above. The <b>Next</b> line below says what to click.",
     "While drawing, <b>type numbers</b> for exact sizes.",
-    "<b>Esc</b> cancels, <b>Ctrl+Z</b> undoes, <b>F1</b> lists every key.",
+    "<b>Esc</b> cancels. Rest the mouse on a tool to see its key.",
 )
 
 

@@ -36,7 +36,8 @@ from cad_core.sketch.entities import SketchArc, SketchCircle, SketchLine
 from cad_core.units import DocumentUnits
 from ui_desktop.app import create_application
 from ui_desktop.main_window import CadMainWindow
-from ui_desktop.sketch_mode import COLOR_CONFLICT, SKETCH_SHORTCUTS
+from ui_desktop.commands import SHORTCUT_ROWS as SKETCH_SHORTCUTS
+from ui_desktop.sketch_mode import COLOR_CONFLICT
 
 
 def _window() -> CadMainWindow:

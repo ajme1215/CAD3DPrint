@@ -81,6 +81,7 @@ class DimensionAction:
 class SelectAction:
     entity_id: str | None  # an entity id, or a point id when the click was on a sketch point
     additive: bool = False
+    ids: tuple[str, ...] = ()  # everything around a closed area, when the click was inside one
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,18 +206,18 @@ class SketchToolState:
 
     def prompt(self) -> str:
         if self.tool == SELECT:
-            return "Select: click a line, circle or point (Ctrl = add to selection), Delete removes it."
+            return "Select: click a line, circle or point."
         if self.tool == DIMENSION:
             if self.pending_dim_line:
-                return "Dimension: click a second line for the angle between them (Esc cancels)."
+                return "Dimension: click a second line for the angle between them."
             if self.pending_dim_point:
                 return (
                     "Dimension: click a second point (distance), a line (point-to-line distance) or a circle / arc "
-                    "(distance to its center); Esc cancels."
+                    "(distance to its center)."
                 )
             if self.dim_followup:
                 return (
-                    "Dimension: type the value (Enter), or click another line / circle / arc for the distance "
+                    "Dimension: type the value, or click another line / circle / arc for the distance "
                     "between them (circles and arcs count from their center)."
                 )
             return (
@@ -224,11 +225,11 @@ class SketchToolState:
                 "(distance), or Shift+click a line then another line (angle)."
             )
         modify_prompts = {
-            "trim": "Trim: click the piece of a line / arc / circle to remove (Esc = Select).",
+            "trim": "Trim: click the piece of a line / arc / circle to remove.",
             "extend": "Extend: click near the end of a line / arc to extend it to the next curve.",
-            "fillet": "Fillet: click a corner where two lines meet (type R for the radius).",
-            "chamfer": "Chamfer: click a corner where two lines meet (type D for the distance).",
-            "offset": "Offset: click the selection or a chain on the side to offset to (type D for the distance).",
+            "fillet": "Fillet: click a corner where two lines meet (and type the radius).",
+            "chamfer": "Chamfer: click a corner where two lines meet (and type the distance).",
+            "offset": "Offset: click the selection or a chain on the side to offset to (and type the distance).",
             "mirror": "Mirror: click the line to mirror the selection about.",
         }
         if self.tool in modify_prompts:
@@ -236,26 +237,26 @@ class SketchToolState:
         if self.tool == "polyline" and self.pending:
             mode = "tangent arc" if self._kind() == "tangent_arc" else "line"
             return (
-                f"Polyline ({mode}): click the next point; A toggles line / tangent arc, Enter or Esc ends the chain."
-                + (" Type a value (Tab = next field)." if self.hud.visible else "")
+                f"Polyline ({mode}): click the next point."
+                + (" Or type its size." if self.hud.visible else "")
             )
         if self.tool == "spline":
-            return "Spline: click through points; Enter finishes, clicking the first point closes it (Esc cancels)."
+            return "Spline: click through points; clicking the first point closes it."
         names = {
-            ("line", 0): "start point", ("line", 1): "end point (Shift = H/V)",
+            ("line", 0): "start point", ("line", 1): "end point",
             ("polyline", 0): "start point",
             ("center_rectangle", 0): "center", ("center_rectangle", 1): "corner",
-            ("polygon", 0): "center", ("polygon", 1): f"first vertex ({self.polygon_sides} sides; type N to change)",
+            ("polygon", 0): "center", ("polygon", 1): f"first vertex ({self.polygon_sides} sides)",
             ("ellipse", 0): "center", ("ellipse", 1): "end of the first axis", ("ellipse", 2): "a point setting the other axis",
             ("rectangle", 0): "first corner", ("rectangle", 1): "opposite corner",
             ("circle", 0): "center", ("circle", 1): "rim point",
-            ("arc", 0): "start point", ("arc", 1): "end point (Shift = H/V)", ("arc", 2): "a point on the arc",
-            ("slot", 0): "first cap center", ("slot", 1): "second cap center (Shift = H/V)", ("slot", 2): "side point (width)",
+            ("arc", 0): "start point", ("arc", 1): "end point", ("arc", 2): "a point on the arc",
+            ("slot", 0): "first cap center", ("slot", 1): "second cap center", ("slot", 2): "side point (width)",
         }
         step = len(self.pending)
-        tail = " Type a value (Tab = next field, Enter = place)." if self.hud.visible else ""
+        tail = " Or type its size." if self.hud.visible else ""
         title = self.tool.replace("_", " ").title()
-        return f"{title}: click the {names.get((self.tool, step), 'next point')} (Ctrl = no snap, Esc cancels).{tail}"
+        return f"{title}: click the {names.get((self.tool, step), 'next point')}.{tail}"
 
     # -- snapping -----------------------------------------------------------------
 
