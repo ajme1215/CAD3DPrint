@@ -37,6 +37,7 @@ from sketch_ingest import (
 )
 from sketch_ingest.local_ai import HardwareProfile, JsonFileSettingsStore, LocalAiSettingsManager
 from sketch_ingest.preprocess import _normalize_illumination_and_binarize
+from sketch_ingest.solid_reader import WHAT_IS_IT_PROMPT
 
 ROOT = Path(__file__).resolve().parents[1]
 IMG_5988 = ROOT / "IMG_5988.jpeg"
@@ -62,6 +63,8 @@ class _MockVlmClient:
         max_tokens: int = 2048,
         max_side_px: int = 1600,
     ) -> dict[str, object]:
+        if user_prompt == WHAT_IS_IT_PROMPT:
+            return {}  # these tests are about flat parts: no answer to what the object is
         self.calls.append(
             {
                 "system_prompt": system_prompt,

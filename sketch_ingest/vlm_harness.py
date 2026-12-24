@@ -77,6 +77,7 @@ from sketch_ingest.sketch_reader import (
     shape_problem,
     trace_steps,
 )
+from sketch_ingest.solid_reader import read_solid
 from sketch_ingest.preprocess import (
     _separate_structural_and_text,
     detect_ruled_orientation_deg,
@@ -90,6 +91,8 @@ from sketch_ingest.preprocess import (
 # (measured with Qwen3-VL 4B), so the CPU limit is generous; the user can cancel at any time.
 REPLY_TIMEOUT_GPU_S = 600.0
 REPLY_TIMEOUT_CPU_S = 3600.0
+# Photos of one part that are shown together for the question what it is
+MAX_NAMING_PHOTOS = 4
 
 
 class LocalAiSetupRequiredError(RuntimeError):
@@ -1519,7 +1522,11 @@ class DrawingIngestHarness:
             self._check_cancelled()
             raw = verify_low_confidence_crops(raw, prepared, client)
             raw_payloads.append((raw, prepared))
-        return assemble_blueprint_from_vlm(raw_payloads, name=name, default_unit=default_unit)
+        blueprint = assemble_blueprint_from_vlm(raw_payloads, name=name, default_unit=default_unit)
+        self._check_cancelled()
+        # The reading above takes everything for a flat part. This says if it is one, for the form that asks the owner
+        blueprint.solid = read_solid([prepared.oriented_bgr for _, prepared in raw_payloads[:MAX_NAMING_PHOTOS]], client)
+        return blueprint
 
     def ingest(
         self,

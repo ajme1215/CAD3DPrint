@@ -1,6 +1,6 @@
 # Sketch to solid part: say what it is, confirm, then build
 
-**State (2026-12-23): planned, nothing built yet. Start when the owner says so.** What came before it is done (`138bc96`): the program no
+**State (2026-12-23): being built, see "Progress" at the end.** What came before it is done (`138bc96`): the program no
 longer builds a part from guessed sizes, and it refuses a sketch it does not understand.
 
 **Why:** the Drawing Studio can only build flat outlines. A bent bracket became a flat plate and a pyramid became a slab.
@@ -38,3 +38,15 @@ longer builds a part from guessed sizes, and it refuses a sketch it does not und
 - Each part is compared with its exact size and volume, and its STL must be closed.
 - Flat parts must keep working as they do now.
 - Risk: the 8B model may name a shape wrongly. That is why the owner confirms before anything is built.
+
+## Progress
+The sizes read from the owner's sketches are not written here, because this repository is public. They are in
+`Sketch Pics/solid_reading_results.md` in the main project folder, which git ignores.
+
+**Step 1, the form and the question to the AI (built 2026-12-23).** Files: `sketch_ingest/solid_reader.py` (two questions: what is it, which
+sizes), `solid_parts.py` (kinds, sizes, checks), `size_text.py`, `ui_desktop/solid_form.py`; made-up sheets in `tests/solid_sheets.py`.
+- Real model on the owner's sketches: `Bracket`, `pyramid`, `bushing`, `hexHeadPin`, `allenWrench` and `boxWithThreadedHole` are named right.
+  `BushingWithRim` is called a bent bracket, which the owner has to correct in the form.
+- Choices: the form opens by itself only if the AI names a part that is not flat, or if it says "flat" and the sketch cannot be read as flat.
+  Otherwise there is the "Choose Shape..." button. "Thread" or "tapped" on the page means "something else": no plain hole is made of it.
+- The AI's number is used only if it stands in the text the AI copied. A page without a unit is said to have none.

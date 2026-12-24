@@ -20,6 +20,7 @@ from PySide6.QtTest import QTest
 from sketch_ingest import DrawingIngestHarness, ingest_to_blueprint_non_ai, prepare_harness_image
 from sketch_ingest.local_ai import JsonFileSettingsStore, LocalAiSettingsManager
 from sketch_ingest.sketch_reader import find_loops, find_outlines
+from sketch_ingest.solid_reader import WHAT_IS_IT_PROMPT
 from ui_desktop.app import create_application
 from ui_desktop.drawing_studio_dialog import BaseDrawingStudioDialog
 
@@ -64,7 +65,9 @@ class _Replay:
     def __init__(self, answers) -> None:
         self.answers = list(answers)
 
-    def chat_json(self, _system, _prompt, **_kw):
+    def chat_json(self, _system, prompt, **_kw):
+        if prompt == WHAT_IS_IT_PROMPT:
+            return {}  # these tests are about flat parts: no answer to what the object is
         return self.answers.pop(0)
 
 

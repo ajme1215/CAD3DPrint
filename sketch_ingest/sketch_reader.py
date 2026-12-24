@@ -437,7 +437,7 @@ def _most_common(labels: Sequence[_Label]) -> _Label | None:
 # ---------------------------------------------------------------------------
 
 
-def _model_image(bgr: np.ndarray) -> np.ndarray:
+def model_image(bgr: np.ndarray) -> np.ndarray:
     scale = MODEL_IMAGE_SIDE_PX / float(max(bgr.shape[:2]))
     size = (max(1, round(bgr.shape[1] * scale)), max(1, round(bgr.shape[0] * scale)))
     return cv2.resize(bgr, size, interpolation=cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC)
@@ -619,7 +619,7 @@ def read_view(
 ) -> tuple[dict[str, object], dict[str, object], list[str]]:
     """Read one view. Returns ``(view, thickness measurement, notes)`` with the view normalized to 0..1000."""
     h_px, w_px = bgr.shape[:2]
-    image = _model_image(bgr)
+    image = model_image(bgr)
     notes: list[str] = []
 
     said = client.chat_json(

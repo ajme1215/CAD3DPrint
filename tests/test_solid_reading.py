@@ -1,0 +1,168 @@
+"""What the local AI says about a sheet: it is only a proposal, and a number it did not copy is not used.
+
+The sheets are made up and the model is a double that gives answers like those of the real one.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+from sketch_ingest import DrawingBlueprint, DrawingIngestHarness
+from sketch_ingest.size_text import numbers_in, size_text, typed_size_mm
+from sketch_ingest.solid_parts import CYLINDER, FLAT_PART, KIND_NAMES, OTHER, SolidReading, cannot_build_reason
+from sketch_ingest.solid_reader import WHAT_IS_IT_PROMPT, WHAT_IS_IT_SCHEMA, read_label, read_solid, sizes_schema
+from solid_sheets import SHEETS, draw_sheet
+
+
+def said(text, value, measures, unit="mm") -> dict:
+    return {"handwriting": text, "value": value, "unit": unit, "measures": measures}
+
+
+class Model:
+    """Names the object, lists the sizes, and has nothing to say to the questions about a flat part."""
+
+    def __init__(self, kind, sizes=(), words="", unit="mm") -> None:
+        self.name = {"words": words, "kind": kind, "unit": unit}
+        self.sizes = list(sizes)
+        self.pictures = 0
+        self.asked_for_sizes = 0
+
+    def chat_json(self, _system, prompt, *, images=(), **_kw):
+        if prompt == WHAT_IS_IT_PROMPT:
+            self.pictures = len(images)
+            return dict(self.name)
+        if "This sketch shows" in prompt:
+            self.asked_for_sizes += 1
+            return {"sizes": list(self.sizes)}
+        return {"labels": [], "objects": []}
+
+
+BUSHING = [
+    said("OD 28 mm", 28, "outer_diameter"),
+    said("20 mm", 20, "length"),
+    said("ID 12 mm", 12, "hole_diameter"),
+]
+
+
+# ---- Numbers in a label -------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("OD 28 mm", [(28.0, "mm")]),
+        ("ID 12", [(12.0, "")]),
+        ('7 3/4"', [(7.75, "in")]),
+        ("7¾ in", [(7.75, "in")]),
+        ("3/8 inch", [(0.375, "in")]),
+        ("h = 2,5 cm", [(2.5, "cm")]),
+        ("12 mm hole, 10 mm deep", [(12.0, "mm"), (10.0, "mm")]),
+        ("Diameter", []),
+    ],
+)
+def test_the_numbers_and_units_of_a_label(text, expected):
+    assert numbers_in(text) == expected
+
+
+@pytest.mark.parametrize(
+    "text, unit, mm",
+    [("30", "mm", 30.0), ("30", "in", 762.0), ("1 1/2", "in", 38.1), ("1/2 in", "mm", 12.7), ("3,5", "mm", 3.5), ("2 cm", "in", 20.0), ("0", "mm", 0.0)],
+)
+def test_a_typed_size(text, unit, mm):
+    assert typed_size_mm(text, unit) == pytest.approx(mm)
+
+
+@pytest.mark.parametrize("text", ["", " ", "-5", "abc", "5 6", "2x4", "1,000", "12 mm hole", "nan", "1e3", "5 mm mm"])
+def test_text_that_is_not_one_size_is_no_size(text):
+    assert typed_size_mm(text, "mm") is None
+
+
+@pytest.mark.parametrize("mm, unit, text", [(30.0, "mm", "30 mm"), (21.21320344, "mm", "21.2132 mm"), (196.85, "in", '7 3/4"'), (25.4, "in", '1"'), (10.0, "in", '0.3937"'), (0.0, "mm", "0 mm")])
+def test_a_size_is_shown_the_way_it_is_typed(mm, unit, text):
+    assert size_text(mm, unit) == text
+    assert typed_size_mm(text, unit) == pytest.approx(mm, abs=0.002)
+
+
+# ---- One label ----------------------------------------------------------------------------------------
+
+
+def test_a_number_that_is_not_in_the_copied_text_is_not_used():
+    assert read_label(said("Diameter", 7.75, "hole_diameter", "in")) is None
+    assert read_label(said("40 x 30", 7.75, "width")) is None  # which of the two is meant is not known
+    assert read_label("30 mm") is None and read_label(said("30", None, "width")) is None
+
+
+def test_the_text_wins_over_the_number_and_the_difference_is_said():
+    size = read_label(said("35 mm", 85, "length"))
+    assert size is not None and size.value == 35.0 and "85" in size.doubtful
+
+
+def test_a_radius_becomes_a_diameter_and_says_so():
+    size = read_label(said("R 10", 10, "outer_diameter"))
+    assert size is not None and size.value == 20.0 and "radius" in size.doubtful
+    assert read_label(said("dia 10", 10, "outer_diameter")).value == 10.0
+
+
+# ---- The whole sheet ----------------------------------------------------------------------------------
+
+
+def test_a_flat_part_needs_no_second_question():
+    model = Model("plate")
+    reading = read_solid([draw_sheet("plate")], model)
+    assert reading is not None and reading.kind == FLAT_PART and not reading.sizes
+    assert model.asked_for_sizes == 0
+
+
+def test_a_bushing_with_its_sizes():
+    reading = read_solid([draw_sheet("bushing")], Model("tube", BUSHING, "Bushing"))
+    assert reading is not None and (reading.kind, reading.words, reading.unit) == (CYLINDER, "Bushing", "mm")
+    assert [(s.measures, s.mm(reading.unit)) for s in reading.sizes] == [
+        ("outer_diameter", 28.0), ("length", 20.0), ("hole_diameter", 12.0),
+    ]
+
+
+def test_the_unit_comes_from_the_page_and_not_from_what_the_model_claims():
+    bare = [said("6", 6, "base_side"), said("5", 5, "height")]
+    written = read_solid([draw_sheet("pyramid")], Model("pyramid", bare, "in inches", unit="mm"))
+    assert written is not None and (written.unit, written.unit_written) == ("in", True)
+    assert written.sizes[0].mm(written.unit) == pytest.approx(152.4)
+    claimed = read_solid([draw_sheet("pyramid")], Model("pyramid", bare, "", unit="in"))
+    assert claimed is not None and (claimed.unit, claimed.unit_written) == ("in", False)
+
+
+def test_a_threaded_hole_is_not_taken_for_a_plain_one():
+    reading = read_solid([draw_sheet("box with hole")], Model("block", BUSHING, "Box, 5/8 threaded hole"))
+    assert reading is not None and reading.kind == OTHER and cannot_build_reason(reading.kind)
+
+
+def test_an_answer_that_is_no_shape_is_no_answer():
+    assert read_solid([draw_sheet("box")], Model("spaceship")) is None
+
+
+def test_every_answer_leads_to_a_kind_of_the_form():
+    for code in WHAT_IS_IT_SCHEMA["properties"]["kind"]["enum"]:  # type: ignore[index]
+        reading = read_solid([draw_sheet("box")], Model(code))
+        assert reading is not None and reading.kind in KIND_NAMES
+    assert {kind for kind, _ in SHEETS.values()} <= set(KIND_NAMES)
+    assert "other" in str(sizes_schema(CYLINDER))
+
+
+def test_the_harness_asks_once_for_all_photos_and_keeps_the_answer(tmp_path):
+    import cv2
+
+    paths = []
+    for name in ("bushing", "bushing front and side"):
+        paths.append(tmp_path / f"{name}.png")
+        cv2.imwrite(str(paths[-1]), draw_sheet(name))
+    model = Model("tube", BUSHING, "Bushing")
+    bp = DrawingIngestHarness(vlm_client=model).ingest(paths)
+    assert model.pictures == 2 and bp.solid is not None and bp.solid.kind == CYLINDER
+    again = DrawingBlueprint.from_json(bp.to_json())
+    assert again.solid == bp.solid
+    old = bp.to_dict()
+    del old["solid"]  # a blueprint saved by an earlier version
+    assert DrawingBlueprint.from_dict(old).solid is None
+
+
+def test_a_saved_kind_that_is_not_known_is_something_else():
+    assert SolidReading.from_dict({"kind": "teapot"}).kind == OTHER

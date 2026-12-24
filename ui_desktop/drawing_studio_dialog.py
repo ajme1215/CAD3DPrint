@@ -83,8 +83,10 @@ from sketch_ingest.blueprint import SHORT_EDGE, set_section_size
 from sketch_ingest.local_ai import LocalAiSettingsManager, QtSettingsAdapter
 from sketch_ingest.ocr_dimensions import parse_dimension_text
 from sketch_ingest.pipeline import add_notches
+from sketch_ingest.solid_parts import FLAT_PART, SolidPart
 from sketch_ingest.studio_render import _fmt_len as _fmt_len_short
 from ui_desktop.local_ai_settings_dialog import LocalAiSettingsDialog
+from ui_desktop.solid_form import CANCEL, SolidFormFn, SolidPartDialog
 from ui_desktop.worker_utils import release_worker
 
 _LOG = logging.getLogger("cad3dprint.drawing_studio")
@@ -643,6 +645,7 @@ class BaseDrawingStudioDialog(QDialog):
         harness: DrawingIngestHarness | None = None,
         setup_prompt_fn: Callable[[str], str] | None = None,
         photos_prompt_fn: Callable[[int, str], str] | None = None,
+        solid_form_fn: SolidFormFn | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Base Drawing Studio — 2.5D & Multi-View Workbench")
@@ -654,6 +657,8 @@ class BaseDrawingStudioDialog(QDialog):
         self._harness = harness if harness is not None else DrawingIngestHarness(settings_manager=self.settings_manager)
         self._setup_prompt_fn = setup_prompt_fn
         self._photos_prompt_fn = photos_prompt_fn
+        self._solid_form_fn = solid_form_fn
+        self._solid_part: SolidPart | None = None  # what was filled in last, for opening the form again
 
         self.source_blueprint: DrawingBlueprint | None = None
         self.variant_bundle: VariantStudioBundle | None = None
@@ -901,7 +906,11 @@ class BaseDrawingStudioDialog(QDialog):
         bottom.addWidget(self.btn_save_bp)
         bottom.addWidget(self.btn_load_bp)
         bottom.addWidget(self.btn_export_svg)
+        self.btn_solid = QPushButton("Choose Shape...", self)
+        self.btn_solid.setToolTip("For a part that is not flat: say what it is and type its sizes")
+        self.btn_solid.clicked.connect(lambda: self.open_solid_form())
         bottom.addStretch(1)
+        bottom.addWidget(self.btn_solid)
         bottom.addWidget(self.btn_build_3d)
         bottom.addWidget(self.btn_build_edit)
         bottom.addWidget(self.btn_close)
@@ -1146,6 +1155,49 @@ class BaseDrawingStudioDialog(QDialog):
         elif self.source_blueprint is not None and missing_sizes(self.source_blueprint):
             self._go_to_missing_size(self.source_blueprint)
         self.analysis_finished.emit(True)
+        if self._is_perhaps_solid():
+            self.open_solid_form()
+
+    # ------------------------------------------------------------------
+    # Parts that are not flat
+    # ------------------------------------------------------------------
+
+    def _is_perhaps_solid(self) -> bool:
+        """The local AI named a part that is not flat, or called a sketch flat that cannot be read as a flat part.
+
+        A sheet with several boards on it was read as such, so it is not asked about.
+        """
+        bp = self.source_blueprint
+        if bp is None or bp.solid is None or len(self._parts) > 1:
+            return False
+        return bp.solid.kind != FLAT_PART or bool(not_understood_reason(bp))
+
+    def open_solid_form(self) -> str:
+        """Ask what the part is and which sizes it has; returns how the form was left."""
+        if self.is_busy():
+            return CANCEL
+        bp = self.source_blueprint
+        reading = bp.solid if bp is not None else None
+        if self._solid_form_fn is not None:
+            outcome, part = self._solid_form_fn(reading, self._solid_part)
+        else:
+            dlg = SolidPartDialog(
+                self,
+                reading=reading,
+                part=self._solid_part,
+                photo=self._photo_for_the_form(),
+                refused_as_flat=bp is not None and bool(not_understood_reason(bp)),
+            )
+            dlg.exec()
+            outcome, part = dlg.outcome, dlg.part
+        self._solid_part = part if part.kind else None
+        return outcome
+
+    def _photo_for_the_form(self) -> QPixmap | None:
+        row = self.photo_list.currentRow()
+        prep = self._prepared_images[row] if 0 <= row < len(self._prepared_images) else None
+        bgr = getattr(prep, "oriented_bgr", None)
+        return _bgr_to_qpixmap(bgr) if bgr is not None else None
 
     def _on_analysis_setup_required(self, reason: str) -> None:
         self._finish_worker()
@@ -1188,6 +1240,7 @@ class BaseDrawingStudioDialog(QDialog):
         self.lbl_part.setVisible(len(self._parts) > 1)
         self.cmb_part.setVisible(len(self._parts) > 1)
         self.source_blueprint = first
+        self._solid_part = None  # that was about another sketch
         self._regenerate_bundle(keep_variant=False)
 
     def _on_part_selected(self, index: int) -> None:
@@ -1772,6 +1825,7 @@ class BaseDrawingStudioDialog(QDialog):
         self.btn_cancel_analysis.setEnabled(busy and self._analyzing)
         self.btn_save_bp.setEnabled(not busy and has_bp)
         self.btn_load_bp.setEnabled(not busy)
+        self.btn_solid.setEnabled(not busy)
         source = self.source_blueprint or self.active_blueprint
         understood = has_bp and source is not None and not not_understood_reason(source)
         self.btn_export_svg.setEnabled(not busy and understood)

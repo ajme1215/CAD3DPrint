@@ -23,6 +23,7 @@ from sketch_ingest.contracts import (
     VectorLine,
     VectorizationConfig,
 )
+from sketch_ingest.solid_parts import SolidReading
 
 BLUEPRINT_SCHEMA_VERSION = "1.0"
 DRAWING_MODES: tuple[str, ...] = ("single_2_5d", "multi_view")
@@ -423,6 +424,7 @@ class DrawingBlueprint:
     schema_version: str = BLUEPRINT_SCHEMA_VERSION
     quantity: int = 1  # how many of this part to make ("x4" on the sheet)
     other_parts: list[DrawingBlueprint] = field(default_factory=list)  # separate parts drawn on the same sheet
+    solid: SolidReading | None = None  # what the local AI took the object for; ``None`` if it was not asked
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -439,6 +441,7 @@ class DrawingBlueprint:
             "warnings": list(self.warnings),
             "quantity": int(self.quantity),
             "other_parts": [p.to_dict() for p in self.other_parts],
+            "solid": self.solid.to_dict() if self.solid is not None else None,
         }
 
     @classmethod
@@ -458,6 +461,7 @@ class DrawingBlueprint:
             schema_version=str(data.get("schema_version", BLUEPRINT_SCHEMA_VERSION)),
             quantity=max(1, int(data.get("quantity", 1))),  # type: ignore[call-overload]
             other_parts=[cls.from_dict(dict(p)) for p in list(data.get("other_parts", []))],  # type: ignore[arg-type]
+            solid=SolidReading.from_dict(dict(data["solid"])) if data.get("solid") else None,  # type: ignore[call-overload]
         )
 
     def to_json(self, indent: int = 2) -> str:

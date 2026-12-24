@@ -18,6 +18,7 @@ from sketch_ingest.pipeline import ingest_to_part_document
 from sketch_ingest.preprocess import extract_sheet_ink
 from sketch_ingest.sketch_reader import LABELS_PROMPT
 from sketch_ingest.studio_render import render_blueprint_sheet_svg
+from sketch_ingest.solid_reader import WHAT_IS_IT_PROMPT
 
 IN = 25.4
 SCALE, LEFT, TOP = 12, 330, 230  # pixels an inch, and where the outer corner is
@@ -81,6 +82,8 @@ class _Recorded:
         self.pixels: list[int] = []
 
     def chat_json(self, _system, prompt, *, images, **_kwargs):
+        if prompt == WHAT_IS_IT_PROMPT:
+            return {}  # these tests are about flat parts: no answer to what the object is
         self.prompts.append(prompt)
         self.pixels.append(images[0].shape[0] * images[0].shape[1])
         return {"labels": self.answers.pop(0)}

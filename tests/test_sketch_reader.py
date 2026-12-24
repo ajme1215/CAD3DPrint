@@ -20,6 +20,7 @@ from sketch_ingest.sketch_reader import (
     parse_labels,
     read_view,
 )
+from sketch_ingest.solid_reader import WHAT_IS_IT_PROMPT
 
 ROOT = Path(__file__).resolve().parent.parent
 RECORDED = json.loads((ROOT / "tests" / "fixtures" / "qwen3vl_4b_answers.json").read_text(encoding="utf-8"))
@@ -33,6 +34,8 @@ class _Replay:
         self.asked: list[tuple[str, int]] = []
 
     def chat_json(self, _system, prompt, *, images=(), **_kw):
+        if prompt == WHAT_IS_IT_PROMPT:
+            return {}  # these tests are about flat parts: no answer to what the object is
         self.asked.append((prompt, max(images[0].shape[:2])))
         return self.answers.pop(0)
 

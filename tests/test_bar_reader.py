@@ -28,6 +28,7 @@ from sketch_ingest.blueprint import blueprint_view_to_ingest_result, set_section
 from sketch_ingest.pipeline import add_notches, ingest_to_part_document
 from sketch_ingest.preprocess import extract_sheet_ink
 from sketch_ingest.studio_render import render_blueprint_sheet_svg
+from sketch_ingest.solid_reader import WHAT_IS_IT_PROMPT
 
 IN = 25.4
 TOP_NOTCHES = [(0.0, 3.0), (25.875, 28.875), (53.25, 54.75)]
@@ -61,7 +62,9 @@ class _Recorded:
     def __init__(self, *answers) -> None:
         self.answers = list(answers)
 
-    def chat_json(self, *_args, **_kwargs):
+    def chat_json(self, _system, prompt, **_kwargs):
+        if prompt == WHAT_IS_IT_PROMPT:
+            return {}  # these tests are about flat parts: no answer to what the object is
         return {"labels": self.answers.pop(0)}
 
 
@@ -404,7 +407,8 @@ class _Watched(_Recorded):
         self.sizes: list[tuple[int, int]] = []
 
     def chat_json(self, *args, images, **kwargs):
-        self.sizes.append(images[0].shape[:2])
+        if WHAT_IS_IT_PROMPT not in args:
+            self.sizes.append(images[0].shape[:2])
         return super().chat_json(*args, **kwargs)
 
 
