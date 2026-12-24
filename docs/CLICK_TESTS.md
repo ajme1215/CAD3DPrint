@@ -45,3 +45,10 @@ Report what is wrong by its letter and step, for example "B3: ...". Older hand t
 1. Zoom in close on a part with fillets and click an edge. The right one should be picked.
 2. Give the edge of a 10 mm thick plate a fillet of 5 mm on both sides (a full round). It should work.
 3. Make a part with two bodies and export it. The program says which body is left out.
+
+## F. Text (new, about 3 minutes)
+1. File > Load Sample: Mounting Bracket, then **Solid > Text...**. Click the flat top of the lying leg and type `M3`. Raised letters show on the part.
+2. Click another place on the same face: the text moves there. Click **Middle of the Face**: it goes back.
+3. Choose **Cut into the part**, set "Turned by" to 90 and click OK. Press Ctrl+Z, then Ctrl+Y: the text goes and comes back.
+4. Save, open the file again, double-click **Text 1** in the history and change the text. It should be there as you left it.
+5. Export an STL and open it in your slicer. No repair message, and the letters are readable in the preview.

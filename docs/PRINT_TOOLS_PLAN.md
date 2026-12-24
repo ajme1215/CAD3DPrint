@@ -1,6 +1,6 @@
 # Print tools: print checks, text, threads (roadmap stage 4)
 
-**State (2026-12-24): part 1 (print checks) is built and reviewed on the branch `print-tools`. The owner tests it before text and threads are started.**
+**State (2026-12-24): parts 1 (print checks) and 2 (text) are built and reviewed on the branch `print-tools`. Part 3 (threads) is next.**
 
 ## 1. Print checks (built first)
 **What the owner gets:** Tools > **Check for Printing** opens a panel. Every problem is one row in plain words, and is marked in red on the part. Click a
@@ -46,13 +46,26 @@ owner, supports.
 - Left as it is: a long thin rod that only fits leaning is called too big; each arm of a star gets its own row; while the body is hidden the rows are listed, but
   nothing lights up; a round bottom edge of about 4 mm is listed (it sticks out 2.3 mm).
 
-## 2. Raised and cut text (after the owner's test)
-- A feature like the others: click a flat face, type the text, height of the letters, raised or cut, depth, position, angle. Preview, OK, undo, save.
-- The outlines come from a font file with the kernel's own text builder (tried: "M3 Test 80 Ø" builds in 0.04 s and is valid).
-- **The font travels with the program** (one bold font with a free licence), so a file gives the same part on Windows and Linux. System fonts later.
-- The text follows its face like a sketch does. Letters that hang over the edge are said, not cut off silently.
-- Checked with volumes: raised text adds and cut text removes the area of the letters times the depth. The print checks then say when strokes are too thin.
-- Steps: outlines and font; feature with rebuild, save, load; panel and preview; review.
+## 2. Raised and cut text (built and reviewed, 2026-12-24)
+**What the owner gets:** Solid > **Text...**: click a flat face, type the text. Raised or cut, letter height (of a capital letter), depth, position, turn. The first
+click puts the text in the middle of the face, further clicks move it, **Middle of the Face** brings it back. Double-click it in the history to change it.
+
+**Rules**
+1. The font (Open Sans Bold, SIL Open Font License) is in `cad_core/fonts`, so a file gives the same part on every computer. No system fonts.
+2. `font_outlines.py` reads the font file itself. The kernel's text builder only takes a path, which is not safe on Windows with letters like "ü" in a folder name; it is
+   used in the tests as the independent check.
+3. The text follows its face like a sketch does. If the face is gone, the step fails and says so; letters are never put in the air or inside the part.
+4. The change of volume is compared with the letters. A text that changes nothing, removes the whole part, or touches an edge in one line is refused.
+5. Said as a warning: letters that do not lie fully on the face, letters that go through, loose pieces such as the middle of an "O".
+6. Two letters always keep at least 3 % of the letter height between them ("AA" and "VV" touch in this font, and no slicer takes that).
+7. Finished texts are remembered (16), because every change rebuilds all steps. A new text of 50 letters takes about 1.5 s.
+8. Shell after a text is refused at once: the kernel tried for half a minute and failed every time.
+
+**Not built:** several lines, other fonts, text on round faces, writing from right to left, closer spacing of pairs such as "AV".
+
+**What the review changed** (fresh subagent, 2026-12-24): rules 4 (nothing changed, whole part), 6, 7 and 8, invisible characters in pasted text, and an older mistake: flat faces of
+chamfers, turned parts and mirrored copies looked into the part instead of out of it. Sketches and holes clicked on such faces were turned the wrong way too
+(`planes.outward_normal`). Files keep the planes they were saved with.
 
 ## 3. Printable threads (last, the most risk)
 - On a round face: outside thread on a rod, inside thread in a hole. M4 to M30 coarse from a table, with a gap for printing (0.2 mm on each side to start with).
