@@ -62,7 +62,7 @@ from cad_core.modeling.hole_standards import FITS, preset_matches
 from cad_core.modeling.operations import inspect_edge, inspect_face
 from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.references import FaceRef
-from cad_core.modeling.sizes import SizeRef, SizeTrial, change_sizes, list_sizes
+from cad_core.modeling.sizes import SizeRef, SizeTrial, change_sizes, check_opened, list_sizes, reconcile
 from cad_core.modeling.tool_edit import TOOL_KINDS
 from cad_core.sketch.annotations import dimension_at, entities_in_polygon, glyph_at
 from cad_core.sketch.commands import (
@@ -165,7 +165,7 @@ DATUM_PLANES: dict[str, Callable[[], SketchPlane]] = {
 
 @dataclass(frozen=True, slots=True)
 class DocumentSnapshot:
-    """Canonical JSON of the document's name + feature tree (display units are not part of undo)."""
+    """Canonical JSON of the document's name + feature tree + names of sizes (display units are not part of undo)."""
 
     data: str
     label: str = field(default="", compare=False)
@@ -857,6 +857,7 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         self.hidden_bodies.clear()
         self.hidden_sketches.clear()
         self.document = doc
+        notes = check_opened(doc)
         idx = self._cmb_units.findData(doc.units.display_unit.value)
         if idx >= 0:
             self._cmb_units.setCurrentIndex(idx)
@@ -867,6 +868,9 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
             self._commit_document(undo_label)
         else:
             self._reset_doc_history()
+        if notes:
+            self.sizes_panel.show_message("\n".join(notes))
+            self._status_label.setText(f"Look at the Sizes panel: {notes[0]} | {self._status_label.text()}")
 
     def _new_empty_document(self) -> None:
         self.load_document(PartDocument(name="New Part", units=DocumentUnits()))
@@ -1167,7 +1171,7 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
 
     def _doc_state(self, label: str = "") -> DocumentSnapshot:
         data = self.document.to_dict()
-        payload = {"name": data["name"], "features": data["features"]}
+        payload = {key: data[key] for key in ("name", "features", "sizes") if key in data}
         return DocumentSnapshot(json.dumps(payload, sort_keys=True), label)
 
     def _reset_doc_history(self) -> None:
@@ -1176,6 +1180,11 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
 
     def _commit_document(self, label: str) -> bool:
         """Record the document state after an edit as one undo step (no-op if nothing changed)."""
+        ended = reconcile(self.document)  # a number typed over a linked size wins, and that is part of the same step
+        if ended:
+            self._refresh_sizes()
+            self.sizes_panel.show_message("\n".join(ended))
+            self._status_label.setText(f"{' '.join(ended)} | {self._status_label.text()}")
         changed = self.doc_history.commit(self._doc_state(label))
         self._update_undo_actions()
         return changed
@@ -1183,10 +1192,11 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
     def _apply_doc_state(self, state: DocumentSnapshot) -> None:
         payload = json.loads(state.data)
         restored = PartDocument.from_dict(
-            {"name": payload["name"], "units": self.document.units.to_dict(), "features": payload["features"]}
+            {**payload, "units": self.document.units.to_dict()}
         )
         self.document.name = restored.name
         self.document.features = restored.features
+        self.document.size_links = restored.size_links
         self.inspector.set_feature(self.document, None)
         self.rebuild_document()
 
@@ -2008,7 +2018,7 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         text = f"{val[0]:.6g}" if angle else f"{self.document.units.to_display(val[0]):.6g}"
         pos = self._qt_point_for_uv(self.sketch_session.dimension_anchor(c))
         unit = "degrees" if angle else self.document.units.display_unit.value
-        self.inline_editor.open_at(pos, text, ("set", constraint_id, angle), f"{getattr(c, 'name', '') or c.id} ({unit})")
+        self.inline_editor.open_at(pos, text, ("set", constraint_id, angle, text), f"{getattr(c, 'name', '') or c.id} ({unit})")
         return True
 
     def _open_new_dimension_editor(self, request: DimensionRequest, current: float) -> None:
@@ -2042,7 +2052,9 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         if self.sketch_session is None or not isinstance(ctx, tuple):
             return
         if ctx[0] == "set":
-            _, cid, angle = ctx
+            _, cid, angle, shown = ctx
+            if text.strip() == shown:
+                return  # only looked at: the shown number is rounded, the size is not
             value = self._parse_inline(text, angle)
             if value is None:
                 self._status_label.setText(f"'{text}' is not {'an angle' if angle else 'a length'}.")

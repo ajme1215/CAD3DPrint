@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import pytest
+from PySide6.QtWidgets import QDoubleSpinBox
 
-from cad_core.modeling.sizes import get_size, list_sizes
+from cad_core.modeling.document import PartDocument
+from cad_core.modeling.operations import analyze_shape
+from cad_core.modeling.sizes import get_size, list_sizes, name_size, type_name_value
+from cad_core.modeling.sizes import type_size as type_size_text
 from cad_core.units import DocumentUnits, Unit
 from sketch_ingest.solid_builder import build_solid_part
 from sketch_ingest.solid_parts import THROUGH
@@ -102,3 +106,122 @@ def test_the_panel_has_a_place_in_the_view_menu_and_comes_back(win):
     win.sizes_dock.hide()
     win.reset_layout()
     assert not win.sizes_dock.isHidden() and win.sizes_dock in win.tabifiedDockWidgets(win.inspector_dock)
+
+
+# ---- Names and formulas ---------------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def named(win):
+    """The bushing with ``wall`` = its hole and a length of ``wall * 2 + 1``, as two undo steps."""
+    hole, length = ref_of(win.document, "hole_1", "Diameter"), ref_of(win.document, "ext_base", "Distance")
+    assert name_size(win.document, hole, "wall").ok
+    win._commit_document("Name Size")
+    assert type_size_text(win.document, length, "wall * 2 + 1", "mm").ok
+    win.rebuild_document()
+    win._commit_document("Change Size")
+    return win, hole, length
+
+
+def sizes_of(win, *refs):
+    return [get_size(win.document, r) for r in refs]
+
+
+def test_undo_takes_back_names_and_links_one_step_at_a_time(named):
+    win, hole, length = named
+    win.undo()
+    assert list(win.document.size_links.links) == [hole]
+    win.undo()
+    assert not win.document.size_links and get_size(win.document, length) != 25.0
+    win.redo()
+    win.redo()
+    assert win.document.size_links.links.keys() == {hole, length} and sizes_of(win, hole, length) == [12.0, 25.0]
+
+
+def test_a_number_typed_in_the_inspector_wins_and_undo_brings_the_link_back(named):
+    win, _hole, length = named
+    win.inspector.set_feature(win.document, win.document.get_feature("ext_base"))
+    spin = next(s for s in win.inspector.findChildren(QDoubleSpinBox) if s.value() == 25.0 and s is not win.inspector._edge_op_spin)
+    spin.setValue(31.0)
+    win.inspector._on_apply_clicked()
+    assert get_size(win.document, length) == 31.0 and length not in win.document.size_links.links
+    assert "It was wall * 2 + 1 mm" in win.sizes_panel.lbl_message.text() and "has a plain number now" in win._status_label.text()
+    win.undo()
+    assert get_size(win.document, length) == 25.0 and length in win.document.size_links.links
+
+
+def test_a_number_typed_in_a_feature_panel_wins_and_is_shown_in_the_preview(named):
+    win, _hole, length = named
+    assert win.edit_solid_feature("ext_base")
+    win.feature_panel.spin_distance.setValue(33.0)
+    win.update_feature_preview()
+    assert analyze_shape(win.last_feature_preview.shape).bbox_max_mm[2] == pytest.approx(33.0, abs=0.05)  # a box around a curved shape is a little loose
+    assert length in win.document.size_links.links  # nothing is decided before OK
+    assert win.commit_solid_feature()
+    assert get_size(win.document, length) == 33.0 and length not in win.document.size_links.links
+    assert "has a plain number now" in win._status_label.text()
+
+
+def test_a_feature_panel_that_changes_something_else_keeps_the_link(named):
+    win, _hole, length = named
+    win.document.units.display_unit = Unit.INCH
+    assert win.edit_solid_feature("ext_base")
+    win.feature_session.set_fields(direction="reverse", distance=25.0 + 1e-10)
+    assert win.commit_solid_feature()
+    assert get_size(win.document, length) == 25.0 and length in win.document.size_links.links
+
+
+def test_a_dimension_typed_in_a_sketch_wins_and_one_only_looked_at_keeps_its_link(win):
+    win.document.units.display_unit = Unit.INCH
+    ref = ref_of(win.document, "sk_base", "outer_diameter")
+    assert name_size(win.document, ref, "across").ok
+    assert type_name_value(win.document, "across", "4 / 3", "in").ok
+    win.rebuild_document()
+    win._commit_document("Name Size")
+    exact, cid = get_size(win.document, ref), ref.key.removeprefix("dim:")
+    assert win.edit_sketch("sk_base") and win.edit_dimension_inline(cid)
+    win._on_inline_accepted(win.inline_editor.text())
+    win.set_sketch_dimension_value(cid, 40.0)
+    win.sketch_session.undo()
+    win.finish_sketch()
+    assert get_size(win.document, ref) == exact and ref in win.document.size_links.links
+    assert win.edit_sketch("sk_base")
+    win.set_sketch_dimension_value(cid, 41.0)
+    win.finish_sketch()
+    assert get_size(win.document, ref) == 41.0 and ref not in win.document.size_links.links
+
+
+def test_an_edit_in_a_sketch_that_is_rolled_back_keeps_the_link(win):
+    ref = ref_of(win.document, "sk_base", "outer_diameter")
+    assert name_size(win.document, ref, "across").ok
+    win._commit_document("Name Size")
+    assert win.edit_sketch("sk_base")
+    win.set_sketch_dimension_value(ref.key.removeprefix("dim:"), -5.0)
+    win.finish_sketch()
+    assert ref in win.document.size_links.links
+
+
+def test_a_new_feature_with_the_id_of_a_deleted_one_has_no_link(named):
+    win, hole, length = named
+    win._on_feature_deleted("hole_1")
+    assert hole not in win.document.size_links.links and length in win.document.size_links.links
+    win.undo()
+    assert hole in win.document.size_links.links
+
+
+def test_a_new_part_from_a_sketch_has_no_old_links_and_undo_brings_them_back(named):
+    win, hole, length = named
+    win.accept_imported_document(build_solid_part(cylinder(THROUGH, hole_diameter=12.0)))
+    assert not win.document.size_links
+    win.undo()
+    assert win.document.size_links.links.keys() == {hole, length}
+
+
+def test_a_file_that_does_not_fit_its_formulas_is_said_after_opening(named):
+    win, _hole, length = named
+    data = win.document.to_dict()
+    next(f for f in data["features"] if f["id"] == "ext_base")["distance"] = {"mm": 30.0}
+    win.load_document(PartDocument.from_dict(data))
+    assert get_size(win.document, length) == 30.0
+    assert "the file has another size" in win.sizes_panel.lbl_message.text() and "Sizes panel" in win._status_label.text()
+    assert win.doc_history.undo_depth == 0

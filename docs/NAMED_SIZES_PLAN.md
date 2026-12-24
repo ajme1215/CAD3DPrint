@@ -1,7 +1,7 @@
 # Named sizes: change one number, the whole part follows
 
-**State: the owner has said yes; steps 1 and 2 are built** (`cad_core/modeling/sizes.py` and `formulas.py`,
-`ui_desktop/sizes_panel.py`; `test_sizes`, `test_ui_sizes`, `test_formulas`).
+**State: the owner has said yes; steps 1 to 3 are built** (`cad_core/modeling/sizes.py`, `formulas.py`, `size_links.py`,
+`ui_desktop/sizes_panel.py`; `test_sizes`, `test_ui_sizes`, `test_formulas`, `test_size_links`).
 A fresh subagent has challenged the plan; its points are worked in.
 
 ## What the owner gets

@@ -1251,7 +1251,8 @@ class SolidFeatureSession:
                 f.axis_origin_2d = (float(choice.origin_2d[0]), float(choice.origin_2d[1]))
                 f.axis_dir_2d = (float(choice.dir_2d[0]), float(choice.dir_2d[1]))
             elif key == "distance":
-                f.distance = value if isinstance(value, Length) else Length.from_mm(float(value))  # type: ignore[union-attr]
+                value = value if isinstance(value, Length) else Length.from_mm(float(value))
+                f.distance = self._keep_stored(key, value)  # type: ignore[union-attr,assignment]
             elif key in ("draft", "angle"):
                 setattr(f, key, value if isinstance(value, Angle) else Angle.from_degrees(float(value)))
             elif key == "operation":

@@ -75,6 +75,7 @@ from cad_core.modeling.references import (
     revolve_face_matchers,
 )
 from cad_core.modeling.shell_ops import apply_shell
+from cad_core.modeling.size_links import SizeLinks
 from cad_core.modeling.solid_ops import extrude_profile, revolve_profile
 from cad_core.sketch.entities import SketchLine
 from cad_core.sketch.wire_builder import sketch_to_faces
@@ -197,6 +198,8 @@ class PartDocument:
     units: DocumentUnits = field(default_factory=DocumentUnits)
     features: list[Feature] = field(default_factory=list)
     last_build: BuildResult | None = None
+    #: Names of sizes and the formulas lengths follow. A rebuild never reads them: the features have plain lengths
+    size_links: SizeLinks = field(default_factory=SizeLinks)
 
     def add_feature(self, feature: Feature) -> Feature:
         self.features.append(feature)
@@ -212,6 +215,7 @@ class PartDocument:
         for i, f in enumerate(self.features):
             if f.id == feature_id:
                 self.features.pop(i)
+                self.size_links.forget_feature(feature_id)
                 return True
         return False
 
@@ -886,12 +890,15 @@ class PartDocument:
         return body_name
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "schema": "cad3dprint.project.v1",
             "name": self.name,
             "units": self.units.to_dict(),
             "features": [f.to_dict() for f in self.features],
         }
+        if self.size_links:  # a part without names is saved as it always was
+            data["sizes"] = self.size_links.to_dict()
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> PartDocument:
@@ -899,6 +906,7 @@ class PartDocument:
             name=str(data.get("name", "Untitled Part")),
             units=DocumentUnits.from_dict(data.get("units", {})),
             features=[feature_from_dict(fd) for fd in data.get("features", [])],
+            size_links=SizeLinks.from_dict(data["sizes"]) if data.get("sizes") else SizeLinks(),
         )
 
     def save_json(self, path: str | Path) -> Path:

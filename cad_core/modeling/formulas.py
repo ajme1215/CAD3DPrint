@@ -81,6 +81,13 @@ class Formula:
 
     _root: _Node
 
+    @classmethod
+    def of_mm(cls, mm: float) -> Formula:
+        """The plain length ``mm``."""
+        number = f"{abs(mm):.12f}".rstrip("0").rstrip(".")
+        size = _Num(number, float(number), "mm")
+        return cls(_Minus(size) if mm < 0 else size)
+
     @property
     def text(self) -> str:
         return _write(self._root)
