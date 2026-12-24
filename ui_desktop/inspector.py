@@ -41,6 +41,7 @@ from cad_core.modeling.features import (
 from cad_core.modeling.hole_ops import describe_hole, hole_centers
 from cad_core.modeling.hole_standards import FITS, preset_matches, size_label
 from cad_core.modeling.operations import EdgeInfo, FaceInfo
+from cad_core.modeling.sizes import followed
 from cad_core.modeling.tool_edit import TOOL_KINDS
 from cad_core.units import Angle, DocumentUnits, Length
 
@@ -170,6 +171,12 @@ class PropertyInspectorWidget(QWidget):
         self._form_layout.addRow("Suppressed:", chk_sup)
         self._apply_callbacks.append(lambda f=feature, c=chk_sup: setattr(f, "suppressed", c.isChecked()))
         self._add_build_status_row(doc, feature)
+        formulas = [f"{label} = {formula}" for _ref, label, formula in followed(doc, feature.id)]
+        if formulas:
+            lbl = QLabel("\n".join(formulas), self._form_widget)
+            lbl.setWordWrap(True)
+            lbl.setToolTip("Change these in the Sizes panel. A number typed here ends the formula")
+            self._form_layout.addRow("Formulas:", lbl)
 
         if isinstance(feature, SketchFeature):
             self._build_sketch_fields(feature)

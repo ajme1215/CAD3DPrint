@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from PySide6.QtWidgets import QDoubleSpinBox, QInputDialog
+from PySide6.QtWidgets import QDoubleSpinBox, QInputDialog, QLabel
 
 from cad_core.modeling.document import PartDocument
 from cad_core.modeling.operations import analyze_shape
@@ -11,7 +11,7 @@ from cad_core.modeling.sizes import get_size, list_sizes, name_size, type_name_v
 from cad_core.modeling.sizes import type_size as type_size_text
 from cad_core.units import DocumentUnits, Length, Unit
 from sketch_ingest.solid_builder import build_solid_part
-from sketch_ingest.solid_parts import THROUGH
+from sketch_ingest.solid_parts import FROM_END, THROUGH
 from test_sizes import ref_of
 from test_solid_builder import bracket, cylinder
 from test_ui_solids import _window
@@ -331,3 +331,48 @@ def test_naming_is_locked_while_something_is_open(named):
     assert not win.name_size(length, "total") and not win.change_size("wall", "9")
     assert win.document.to_dict() == before
     win.cancel_solid_feature()
+
+
+# ---- Formulas shown where a size is edited ------------------------------------------------------------------------
+
+
+def label_texts(widget) -> str:
+    return "\n".join(w.text() for w in widget.findChildren(QLabel))
+
+
+def test_the_inspector_and_the_panels_show_what_a_size_follows(named):
+    win, hole, _length = named
+    win.inspector.set_feature(win.document, win.document.get_feature("ext_base"))
+    assert "Distance = wall * 2 + 1 mm" in label_texts(win.inspector)
+    win.inspector.set_feature(win.document, win.document.get_feature("sk_base"))
+    assert "wall" not in label_texts(win.inspector)
+    for fid, text in (("ext_base", "Distance = wall * 2 + 1 mm"), (hole.feature_id, "Diameter = wall")):
+        assert win.edit_solid_feature(fid)
+        assert text in win.feature_panel.note_label.text() and "ends the formula" in win.feature_panel.note_label.text()
+        win.cancel_solid_feature()
+
+
+def test_the_table_of_a_sketch_shows_what_a_dimension_follows(named):
+    win, *_ = named
+    ref = ref_of(win.document, "sk_base", "outer_diameter")
+    assert win.change_size(ref, "wall * 3") and win.edit_sketch("sk_base")
+    names = [win.sketch_panel.table.item(r, 0).text() for r in range(win.sketch_panel.table.rowCount())]
+    assert "outer_diameter = wall * 3" in names
+    win.cancel_sketch(confirm=False)
+
+
+def test_a_wall_of_a_shell_follows_and_a_number_typed_in_its_panel_wins(win):
+    from test_tools_ui import click, face_at
+
+    win._on_feature_deleted("hole_1")
+    win.tool_actions["shell"].trigger()
+    click(win, "face", face_at(win.tool_session.pick_shape(), z=win._last_build.metrics.bbox_max_mm[2]))
+    win.tool_panel.spins["thickness"].setValue(2.0)
+    shell = win.commit_tool()
+    ref = ref_of(win.document, shell, "Wall thickness")
+    assert win.name_size(ref, "wall") and win.change_size("wall", "2.5") and get_size(win.document, ref) == 2.5
+    assert win.edit_tool(shell) and "Wall thickness = wall" in label_texts(win.tool_panel)
+    win.tool_panel.spins["thickness"].setValue(3.0)
+    assert win.commit_tool() == shell
+    assert get_size(win.document, ref) == 3.0 and ref not in win.document.size_links.links
+    assert "has a plain number now" in win.sizes_panel.lbl_message.text()

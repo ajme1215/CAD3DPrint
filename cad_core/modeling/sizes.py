@@ -398,6 +398,16 @@ def _needed(links: SizeLinks, name: str) -> set[str]:
     return found
 
 
+def followed(doc: PartDocument, feature_id: str) -> list[tuple[SizeRef, str, str]]:
+    """(which, label, formula) of every length of a feature that follows a formula."""
+    feature = doc.get_feature(feature_id)
+    links = doc.size_links.links
+    keys = _keys(feature) if feature is not None else []
+    return [
+        (SizeRef(feature_id, key), label, links[SizeRef(feature_id, key)].formula.text) for key, label in keys if SizeRef(feature_id, key) in links
+    ]
+
+
 def name_values(doc: PartDocument) -> dict[str, float]:
     """The length in mm of every name."""
     return work_out(doc.size_links.names)

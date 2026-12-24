@@ -17,6 +17,7 @@ undo) and ``cad_core.sketch.tool_state`` (tools, snapping). This module only dra
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import math
 
 import numpy as np
@@ -457,7 +458,9 @@ class SketchPanel(QWidget):
         self._units = DocumentUnits()
         self._loading = False
 
-    def refresh(self, session: SketchEditSession, units: DocumentUnits, *, title: str, status: str = "") -> None:
+    def refresh(
+        self, session: SketchEditSession, units: DocumentUnits, *, title: str, status: str = "", formulas: Mapping[str, str] | None = None
+    ) -> None:
         self._units = units
         dof = session.dof_analysis()
         self.title_label.setText(f"<b>{title}</b>")
@@ -473,7 +476,10 @@ class SketchPanel(QWidget):
             dims = session.all_dimensions()
             self.table.setRowCount(len(dims))
             for r, c in enumerate(dims):
-                name_it = QTableWidgetItem(getattr(c, "name", None) or c.id)
+                formula = (formulas or {}).get(c.id, "")
+                name_it = QTableWidgetItem((getattr(c, "name", None) or c.id) + (f" = {formula}" if formula else ""))
+                if formula:
+                    name_it.setToolTip(f"Follows {formula}. A number typed here ends the formula; change it in the Sizes panel")
                 name_it.setFlags(name_it.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 name_it.setData(Qt.ItemDataRole.UserRole, c.id)
                 kind_it = QTableWidgetItem(dimension_kind_label(c))

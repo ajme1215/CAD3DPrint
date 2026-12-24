@@ -64,10 +64,10 @@ from cad_core.modeling.operations import inspect_edge, inspect_face
 from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.references import FaceRef
 from cad_core.modeling.sizes import (
-    SizeRef, SizeTrial, check_opened, delete_name, link_again, name_size, reconcile, rename_size, size_name, type_name_value, type_size,
+    DIM, SizeRef, SizeTrial, check_opened, delete_name, followed, link_again, name_size, reconcile, rename_size, size_name, type_name_value, type_size,
     unlink_size,
 )
-from cad_core.modeling.tool_edit import TOOL_KINDS
+from cad_core.modeling.tool_edit import TOOL_KINDS, ToolSession
 from cad_core.sketch.annotations import dimension_at, entities_in_polygon, glyph_at
 from cad_core.sketch.commands import (
     DIMENSION_TITLES,
@@ -2442,7 +2442,8 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         valid = set(session.sketch.entities) | set(session.sketch.points) | {c.id for c in session.sketch.constraints}
         self.sketch_selection &= valid
         self._redraw_sketch_geometry()
-        self.sketch_panel.refresh(session, self.document.units, title=self._sketch_title, status=status)
+        formulas = {ref.key.removeprefix(DIM): text for ref, _label, text in followed(self.document, session.feature_id or "")}
+        self.sketch_panel.refresh(session, self.document.units, title=self._sketch_title, status=status, formulas=formulas)
         self._refresh_prompt()
         dof = session.dof_analysis().dof
         if status:
@@ -2607,7 +2608,7 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
             axis_index=axis_choice_of(f, choices) if isinstance(f, RevolveFeature) else -1,
             face_label=describe_face_ref(self.document, f.up_to_face) if isinstance(f, ExtrudeFeature) else "",
             axis_label=describe_axis(f, choices) if isinstance(f, RevolveFeature) else "",
-            note="Suppressed: previewed as active, kept suppressed on OK." if f.suppressed else "",
+            note=self._panel_note(session),
         )
         self.inspector.clear_geometry_selection()
         self._arrow_anchor = None
@@ -2949,10 +2950,18 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
     # Phase 3B run 2: Hole / Fillet / Chamfer panel, pick model, hole placement, edge picking
     # ------------------------------------------------------------------
 
+    def _panel_note(self, session: SolidFeatureSession | ToolSession) -> str:
+        """What the owner should know about the feature a panel is opened for."""
+        notes = ["Suppressed: previewed as active, kept suppressed on OK."] if session.feature.suppressed else []
+        formulas = [] if session.is_new else [f"{label} = {formula}" for _ref, label, formula in followed(self.document, session.feature.id)]
+        if formulas:
+            notes.append(f"{'; '.join(formulas)}. A number typed here ends the formula.")
+        return "\n".join(notes)
+
     def _load_run2_panel(self, session: SolidFeatureSession, title: str) -> None:
         f = session.feature
         units = self.document.units
-        note = "Suppressed: previewed as active, kept suppressed on OK." if f.suppressed else ""
+        note = self._panel_note(session)
         if session.kind == "hole":
             sk = self.document.get_feature(session.sketch_id) if session.sketch_id else None
             self.feature_panel.load_hole(

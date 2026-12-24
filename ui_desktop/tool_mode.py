@@ -99,7 +99,7 @@ class ToolModeMixin:
         self.tool_session = session
         self.sketch_state = "tool"
         self.last_tool_preview = None
-        note = "Suppressed: previewed as active, kept suppressed on OK." if session.feature.suppressed else ""
+        note = self._panel_note(session)
         try:
             self.tool_panel.load(session, self.document.units, title=title, note=note)
             self.inspector.clear_geometry_selection()
