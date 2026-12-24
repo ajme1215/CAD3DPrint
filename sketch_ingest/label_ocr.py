@@ -34,6 +34,8 @@ from typing import NamedTuple
 import cv2
 import numpy as np
 
+from sketch_ingest.image_files import write_png
+
 # Characters a dimension label is made of (the whitelist of the restricted configurations).
 DIMENSION_WHITELIST = "0123456789.,mMcinDIARx"
 
@@ -686,9 +688,11 @@ class TesseractBatchRunner:
         self.timeout_s = timeout_s
 
     def _cmd(self, list_file: str, args: tuple[str, ...]) -> list[str]:
-        cmd = [self.executable, list_file, "stdout"]
+        # it runs in the folder of the crops, so a path from here must be a full one
+        program = os.path.abspath(self.executable) if os.path.dirname(self.executable) else self.executable
+        cmd = [program, list_file, "stdout"]
         if self.tessdata_dir:
-            cmd += ["--tessdata-dir", self.tessdata_dir]
+            cmd += ["--tessdata-dir", os.path.abspath(self.tessdata_dir)]
         cmd += ["-l", "eng", *args, *_NO_DICT, "tsv"]
         return cmd
 
@@ -704,11 +708,11 @@ class TesseractBatchRunner:
         with tempfile.TemporaryDirectory(prefix="cad3d_ocr_") as tmp:
             paths = []
             for i, img in enumerate(images):
-                p = os.path.join(tmp, f"crop_{i:04d}.png")
-                cv2.imwrite(p, img)
-                paths.append(p)
-            list_file = os.path.join(tmp, "crops.txt")
-            Path(list_file).write_text("\n".join(paths) + "\n", encoding="utf-8")
+                paths.append(f"crop_{i:04d}.png")
+                write_png(os.path.join(tmp, paths[-1]), img)
+            # short names, and the folder as the working folder: Tesseract on Windows cannot open a folder like José
+            list_file = "crops.txt"
+            Path(tmp, list_file).write_text("\n".join(paths) + "\n", encoding="utf-8")
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             # one thread per launch: the configs already run side by side, and Tesseract's own threads busy-wait for
             # each other when the processor is shared (the same crops took 11 s instead of 0.1 s on a busy computer)
@@ -722,6 +726,7 @@ class TesseractBatchRunner:
                         stderr=subprocess.PIPE,
                         creationflags=flags,
                         env=env,
+                        cwd=tmp,
                     )
                     procs.append((name, proc))
                 # the configs run in parallel, so they share one deadline (not timeout_s each, one after another)

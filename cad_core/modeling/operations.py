@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from typing import Sequence
 
 from OCP.Bnd import Bnd_Box
-from OCP.BRep import BRep_Tool
+from OCP.BRep import BRep_Builder, BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
 from OCP.BRepAlgoAPI import BRepAlgoAPI_Common, BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
 from OCP.BRepBndLib import BRepBndLib
@@ -33,8 +33,8 @@ from OCP.GeomAbs import (
 )
 from OCP.GProp import GProp_GProps
 from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_REVERSED
-from OCP.TopExp import TopExp
-from OCP.TopoDS import TopoDS, TopoDS_Edge, TopoDS_Face, TopoDS_Shape
+from OCP.TopExp import TopExp, TopExp_Explorer
+from OCP.TopoDS import TopoDS, TopoDS_Compound, TopoDS_Edge, TopoDS_Face, TopoDS_Shape
 from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape, TopTools_IndexedMapOfShape
 from OCP.gp import gp_Ax1, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
 
@@ -191,6 +191,29 @@ def get_indexed_edges(shape: TopoDS_Shape) -> list[TopoDS_Edge]:
     emap = TopTools_IndexedMapOfShape()
     TopExp.MapShapes_s(shape, TopAbs_EDGE, emap)
     return [TopoDS.Edge_s(emap.FindKey(i)) for i in range(1, emap.Extent() + 1)]
+
+
+def _parts(shape: TopoDS_Shape, kind) -> list[TopoDS_Shape]:
+    """The pieces of one kind (``TopAbs_SOLID`` ...); one shared by two others is listed twice."""
+    out, exp = [], TopExp_Explorer(shape, kind)
+    while exp.More():
+        out.append(exp.Current())
+        exp.Next()
+    return out
+
+
+def _compound(shapes: Sequence[TopoDS_Shape]) -> TopoDS_Shape:
+    comp, builder = TopoDS_Compound(), BRep_Builder()
+    builder.MakeCompound(comp)
+    for s in shapes:
+        builder.Add(comp, s)
+    return comp
+
+
+def _volume(shape: TopoDS_Shape) -> float:
+    props = GProp_GProps()
+    BRepGProp.VolumeProperties_s(shape, props)
+    return abs(float(props.Mass()))
 
 
 def get_indexed_faces(shape: TopoDS_Shape) -> list[TopoDS_Face]:
@@ -383,17 +406,18 @@ def analyze_shape(shape: TopoDS_Shape) -> ShapeMetrics:
     checker = BRepCheck_Analyzer(shape)
     is_valid = bool(checker.IsValid())
 
-    vprops = GProp_GProps()
-    BRepGProp.VolumeProperties_s(shape, vprops)
-    vol = abs(float(vprops.Mass()))
+    vol = _volume(shape)
 
     sprops = GProp_GProps()
     BRepGProp.SurfaceProperties_s(shape, sprops)
     area = float(sprops.Mass())
 
-    bbox = Bnd_Box()
-    BRepBndLib.Add_s(shape, bbox)
-    xmin, ymin, zmin, xmax, ymax, zmax = bbox.Get()
+    quick, exact = Bnd_Box(), Bnd_Box()
+    BRepBndLib.Add_s(shape, quick)
+    BRepBndLib.AddOptimal_s(shape, exact, False, True)
+    # the quick box can be millimeters too large around fillets and cones; else it stays as it always was
+    off = max(abs(a - b) for a, b in zip(quick.Get(), exact.Get()))
+    xmin, ymin, zmin, xmax, ymax, zmax = (exact if off > 1e-3 else quick).Get()
 
     faces = get_indexed_faces(shape)
     edges = get_indexed_edges(shape)

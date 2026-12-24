@@ -21,6 +21,8 @@ from urllib.parse import urlparse
 import cv2
 import numpy as np
 
+from sketch_ingest.image_files import read_image
+
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 
 _LIVE_MANAGERS: weakref.WeakSet[LlamaServerManager] = weakref.WeakSet()
@@ -270,7 +272,7 @@ atexit.register(_cleanup_live_managers)
 def encode_image_data_url(image: Path | bytes | np.ndarray, *, max_side_px: int = 1600) -> str:
     """Decode, optionally downscale, and re-encode an image as a clean EXIF-free PNG data URL."""
     if isinstance(image, Path):
-        arr = cv2.imread(str(image), cv2.IMREAD_COLOR)
+        arr = read_image(image)
         if arr is None:
             raise LocalAiRuntimeError(f"Failed to decode image for local VLM: {image}")
     elif isinstance(image, (bytes, bytearray)):

@@ -14,6 +14,7 @@ from sketch_ingest.contracts import (
     TextRegion,
     VectorizationConfig,
 )
+from sketch_ingest.image_files import read_image
 from sketch_ingest.pipeline import ImagePreprocessor
 
 SUPPORTED_IMAGE_EXTENSIONS: tuple[str, ...] = (".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff")
@@ -29,7 +30,7 @@ def load_sketch_image(
     src = Path(path)
     if not src.exists():
         raise FileNotFoundError(f"Sketch image not found: {src}")
-    img = cv2.imread(str(src), cv2.IMREAD_COLOR)
+    img = read_image(src)
     if img is None:
         raise ValueError(f"OpenCV failed to decode image: {src}")
     h, w = img.shape[:2]
@@ -1107,7 +1108,7 @@ class OpenCvPreprocessor(ImagePreprocessor):
         config: VectorizationConfig | None = None,
     ) -> PreprocessedSketch:
         cfg = config or VectorizationConfig()
-        bgr = cv2.imread(str(image.source_path), cv2.IMREAD_COLOR)
+        bgr = read_image(image.source_path)
         if bgr is None:
             raise ValueError(f"Failed to read sketch image: {image.source_path}")
 

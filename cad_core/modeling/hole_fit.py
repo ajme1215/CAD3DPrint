@@ -22,11 +22,11 @@ from OCP.BRepExtrema import BRepExtrema_DistShapeShape
 from OCP.GeomAbs import GeomAbs_Circle, GeomAbs_Cylinder, GeomAbs_Line, GeomAbs_Plane
 from OCP.IntCurvesFace import IntCurvesFace_ShapeIntersector
 from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_IN, TopAbs_ON, TopAbs_REVERSED
-from OCP.TopExp import TopExp_Explorer
 from OCP.TopoDS import TopoDS, TopoDS_Face, TopoDS_Shape
 from OCP.gp import gp_Dir, gp_Lin, gp_Pnt
 
 from cad_core.modeling.features import SketchFeature
+from cad_core.modeling.operations import _parts
 from cad_core.sketch.constraints import HorizontalDistanceConstraint, VerticalDistanceConstraint
 
 #: The thinnest wall (mm) next to a hole that counts as one: less is "touches an edge"
@@ -37,14 +37,6 @@ _CURVE_PIECES = 96  # a curved edge that is no full circle is looked at as this 
 _SEARCH_STEPS = 400
 
 Vec = tuple[float, float, float]
-
-
-def _explore(shape: TopoDS_Shape, kind) -> list[TopoDS_Shape]:
-    out, ex = [], TopExp_Explorer(shape, kind)
-    while ex.More():
-        out.append(ex.Current())
-        ex.Next()
-    return out
 
 
 @dataclass(slots=True)
@@ -65,7 +57,7 @@ class HoleRoom:
 
     def __post_init__(self) -> None:
         axis, origin = np.asarray(self.axis), np.asarray(self.plane.origin_mm)
-        for shape in _explore(self.target, TopAbs_FACE):
+        for shape in _parts(self.target, TopAbs_FACE):
             face = TopoDS.Face_s(shape)
             surface = BRepAdaptor_Surface(face)
             if surface.GetType() == GeomAbs_Plane:
@@ -99,7 +91,7 @@ class HoleRoom:
 
     def _read_outline(self) -> None:
         """The edges around the faces the holes start on, in sketch coordinates."""
-        edges = [e for face in self._faces for e in _explore(face, TopAbs_EDGE)]
+        edges = [e for face in self._faces for e in _parts(face, TopAbs_EDGE)]
         segments, circles = [], []
         for i, shape in enumerate(edges):
             if any(shape.IsSame(other) for j, other in enumerate(edges) if j != i):

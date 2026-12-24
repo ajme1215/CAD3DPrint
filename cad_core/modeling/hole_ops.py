@@ -32,18 +32,15 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from OCP.Bnd import Bnd_Box
-from OCP.BRep import BRep_Builder
 from OCP.BRepAlgoAPI import BRepAlgoAPI_Common, BRepAlgoAPI_Fuse
 from OCP.BRepBndLib import BRepBndLib
 from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakePolygon
 from OCP.BRepClass3d import BRepClass3d_SolidClassifier
-from OCP.BRepGProp import BRepGProp
 from OCP.BRepPrimAPI import BRepPrimAPI_MakeRevol
-from OCP.GProp import GProp_GProps
 from OCP.IntCurvesFace import IntCurvesFace_ShapeIntersector
 from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
 from OCP.TopAbs import TopAbs_IN
-from OCP.TopoDS import TopoDS_Compound, TopoDS_Shape
+from OCP.TopoDS import TopoDS_Shape
 from OCP.TopTools import TopTools_ListOfShape
 from OCP.gp import gp_Ax1, gp_Dir, gp_Lin, gp_Pnt
 
@@ -51,6 +48,7 @@ from cad_core.modeling.errors import FeatureError
 from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.features import ExtrudeDirection, ExtrudeExtent, HoleFeature, HoleType, SketchFeature
 from cad_core.modeling.hole_fit import WALL_TOL_MM, HoleRoom, describe_misfit
+from cad_core.modeling.operations import _compound, _volume
 from cad_core.modeling.solid_ops import _linear_range
 
 _log = logging.getLogger(__name__)
@@ -313,12 +311,6 @@ def _revolve(
     return revol.Shape()
 
 
-def _volume(shape: TopoDS_Shape) -> float:
-    props = GProp_GProps()
-    BRepGProp.VolumeProperties_s(shape, props)
-    return abs(float(props.Mass()))
-
-
 def _touches(
     target: TopoDS_Shape,
     target_box: Bnd_Box,
@@ -366,15 +358,6 @@ def _is_covered(
             if classifier.State() == TopAbs_IN:
                 return True
     return False
-
-
-def _compound(shapes: list[TopoDS_Shape]) -> TopoDS_Shape:
-    comp = TopoDS_Compound()
-    builder = BRep_Builder()
-    builder.MakeCompound(comp)
-    for sh in shapes:
-        builder.Add(comp, sh)
-    return comp
 
 
 def _fuse_all(shapes: list[TopoDS_Shape]) -> TopoDS_Shape:

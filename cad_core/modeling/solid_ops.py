@@ -61,6 +61,7 @@ from cad_core.modeling.errors import FeatureError
 from cad_core.modeling.features import ExtrudeDirection, ExtrudeExtent
 from cad_core.modeling.operations import (
     _combine_shapes,
+    _parts,
     analyze_shape,
     boolean_common,
     boolean_cut,
@@ -129,15 +130,6 @@ def _wires_of(shape: TopoDS_Shape) -> list[TopoDS_Wire]:
         wires.append(TopoDS.Wire_s(exp.Current()))
         exp.Next()
     return wires
-
-
-def _count_solids(shape: TopoDS_Shape) -> int:
-    n = 0
-    exp = TopExp_Explorer(shape, TopAbs_SOLID)
-    while exp.More():
-        n += 1
-        exp.Next()
-    return n
 
 
 def _faces_compound(faces: list[TopoDS_Face]) -> TopoDS_Shape:
@@ -447,7 +439,7 @@ def _up_to_face(
     probe = _profile_inner_point(faces)
     half = BRepPrimAPI_MakeHalfSpace(BRepBuilderAPI_MakeFace(gp_Pln(up_to_plane.to_gp_ax3())).Face(), gp_Pnt(*probe))
     trimmed = boolean_common(tool, half.Solid())
-    if trimmed.IsNull() or _count_solids(trimmed) == 0:
+    if trimmed.IsNull() or not _parts(trimmed, TopAbs_SOLID):
         raise FeatureError("the extrusion does not reach the up-to face")
     return trimmed
 

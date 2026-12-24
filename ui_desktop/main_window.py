@@ -1162,12 +1162,27 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         )
         if not path:
             return
+        path = self._with_ending(path, (".cadproj.json", ".json"))
+        if path is None:
+            return
         try:
             saved = self.document.save_json(path)
             self._status_label.setText(f"Saved project to {saved}")
         except Exception as exc:
             log_handled_exception(f"Save project failed: {path}")
             QMessageBox.critical(self, "Save Failed", str(exc))
+
+    def _with_ending(self, path: str, endings: tuple[str, ...]) -> str | None:
+        """``path`` with the file ending the save window may have left out. ``None``: that file exists and must stay."""
+        if path.lower().endswith(endings):
+            return path
+        path += endings[0]
+        yes = QMessageBox.StandardButton.Yes
+        if Path(path).exists() and QMessageBox.question(
+            self, "File Exists", f"There is already a file with this name:\n{path}\n\nReplace it?"
+        ) != yes:
+            return None
+        return path
 
     def _export_dialog(self, fmt: str) -> None:
         if self._last_build is None or self._last_build.shape is None:
@@ -1183,6 +1198,9 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         path, _ = QFileDialog.getSaveFileName(self, f"Export {fmt.upper()}", str(Path.cwd() / "exports" / default_fn), filt)
         if not path:
             return
+        path = self._with_ending(path, (".step", ".stp") if fmt == "step" else (f".{fmt}",))
+        if path is None:
+            return
         try:
             if fmt == "3mf":
                 res = export_3mf(self._last_build.shape, path, object_name=self.document.name)
@@ -1190,11 +1208,12 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
                 res = export_stl(self._last_build.shape, path, object_name=self.document.name)
             else:
                 res = export_step(self._last_build.shape, path)
-            QMessageBox.information(
-                self,
-                "Export Complete",
-                f"Exported {res.format.upper()} ({res.file_size_bytes:,} bytes) to:\n{res.path}",
-            )
+            text = f"Exported {res.format.upper()} ({res.file_size_bytes:,} bytes) to:\n{res.path}"
+            shown = FeatureTreeWidget.displayed_bodies(self._last_build)
+            left_out = [name for name in self._last_build.bodies if name not in shown]
+            if left_out:
+                text += f"\n\nOnly {' and '.join(shown)} was exported. These bodies are not in this file: {', '.join(left_out)}."
+            QMessageBox.information(self, "Export Complete", text)
         except Exception as exc:
             log_handled_exception(f"Export {fmt} failed")
             QMessageBox.critical(self, "Export Failed", str(exc))

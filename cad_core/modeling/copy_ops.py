@@ -16,19 +16,16 @@ from OCP.BRepAdaptor import BRepAdaptor_Curve
 from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
 from OCP.BRepBndLib import BRepBndLib
 from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
-from OCP.BRepGProp import BRepGProp
 from OCP.BRepPrimAPI import BRepPrimAPI_MakeBox
 from OCP.GeomAbs import GeomAbs_Circle, GeomAbs_Line
-from OCP.GProp import GProp_GProps
 from OCP.TopAbs import TopAbs_SOLID
-from OCP.TopExp import TopExp_Explorer
 from OCP.TopoDS import TopoDS_Edge, TopoDS_Shape
 from OCP.TopTools import TopTools_ListOfShape
 from OCP.gp import gp_Ax1, gp_Ax2, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
 
 from cad_core.modeling.edge_refs import EdgeRef
 from cad_core.modeling.errors import FeatureError
-from cad_core.modeling.operations import _run_boolean
+from cad_core.modeling.operations import _parts, _run_boolean, _volume
 from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.tool_features import MAX_COPIES, MIN_COPIES
 
@@ -139,17 +136,7 @@ def moved(shape: TopoDS_Shape, move: gp_Trsf) -> TopoDS_Shape:
 
 
 def solid_count(shape: TopoDS_Shape) -> int:
-    n, exp = 0, TopExp_Explorer(shape, TopAbs_SOLID)
-    while exp.More():
-        n += 1
-        exp.Next()
-    return n
-
-
-def _volume(shape: TopoDS_Shape) -> float:
-    props = GProp_GProps()
-    BRepGProp.VolumeProperties_s(shape, props)
-    return abs(float(props.Mass()))
+    return len(_parts(shape, TopAbs_SOLID))
 
 
 def _shape_list(shapes: Sequence[TopoDS_Shape]) -> TopTools_ListOfShape:

@@ -11,8 +11,6 @@ from pathlib import Path
 from typing import Any, Callable
 
 from OCP.BRepCheck import BRepCheck_Analyzer
-from OCP.BRepGProp import BRepGProp
-from OCP.GProp import GProp_GProps
 from OCP.TopoDS import TopoDS_Face, TopoDS_Shape
 
 from cad_core.files import replacing
@@ -39,6 +37,7 @@ from cad_core.modeling.features import (
 )
 from cad_core.modeling.operations import (
     ShapeMetrics,
+    _volume,
     analyze_shape,
     apply_chamfer,
     apply_fillet,
@@ -695,12 +694,8 @@ class PartDocument:
     @staticmethod
     def _adds_nothing(before: TopoDS_Shape, after: TopoDS_Shape) -> bool:
         """Is a body the same size as before something was added to it?"""
-        sizes = []
-        for shape in (before, after):
-            props = GProp_GProps()
-            BRepGProp.VolumeProperties_s(shape, props)
-            sizes.append(float(props.Mass()))
-        return sizes[1] - sizes[0] <= max(1e-6, 1e-9 * abs(sizes[0]))
+        size = _volume(before)
+        return _volume(after) - size <= max(1e-6, 1e-9 * size)
 
     @staticmethod
     def _extrude_step(

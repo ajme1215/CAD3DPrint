@@ -11,6 +11,7 @@ from PySide6.QtWidgets import QApplication
 
 from ui_desktop.crash_guard import install_crash_guard
 from ui_desktop.main_window import CadMainWindow
+from ui_desktop.worker_utils import leave_program
 
 _CAD_STYLESHEET = """
 QMainWindow, QWidget {
@@ -139,6 +140,7 @@ def main() -> int:
         QTimer.singleShot(int(exit_after) + 200, app.quit)
     code = app.exec()
     guard.logger.info("CAD3DPrint exited with code %s", code)
+    leave_program(code)
     return code
 
 

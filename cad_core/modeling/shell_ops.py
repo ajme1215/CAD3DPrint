@@ -15,7 +15,7 @@ from typing import Iterator, Sequence
 
 import numpy as np
 from OCP.Bnd import Bnd_Box
-from OCP.BRep import BRep_Builder, BRep_Tool
+from OCP.BRep import BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
 from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut, BRepAlgoAPI_Defeaturing
 from OCP.BRepBndLib import BRepBndLib
@@ -39,14 +39,13 @@ from OCP.GeomAbs import (
 )
 from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
 from OCP.TopAbs import TopAbs_EDGE, TopAbs_IN, TopAbs_REVERSED, TopAbs_SHELL, TopAbs_SOLID
-from OCP.TopExp import TopExp_Explorer
-from OCP.TopoDS import TopoDS, TopoDS_Compound, TopoDS_Face, TopoDS_Shape
+from OCP.TopoDS import TopoDS, TopoDS_Face, TopoDS_Shape
 from OCP.gp import gp_Pnt, gp_Trsf, gp_Vec
 
 from cad_core.modeling import shell_worker
-from cad_core.modeling.copy_ops import _combine, _shape_list, _volume, moved
+from cad_core.modeling.copy_ops import _combine, _shape_list, moved
 from cad_core.modeling.errors import FeatureError
-from cad_core.modeling.operations import get_indexed_faces
+from cad_core.modeling.operations import _compound, _parts, _volume, get_indexed_faces
 from cad_core.tessellation import tessellate_shape
 
 _log = logging.getLogger("cad3dprint.shell")
@@ -59,24 +58,8 @@ CHECK_GRID = 8
 REMEMBER = 16
 
 
-def _compound(shapes: Sequence[TopoDS_Shape]) -> TopoDS_Shape:
-    comp, builder = TopoDS_Compound(), BRep_Builder()
-    builder.MakeCompound(comp)
-    for s in shapes:
-        builder.Add(comp, s)
-    return comp
-
-
 def _solids(shape: TopoDS_Shape) -> list[TopoDS_Shape]:
     return _parts(shape, TopAbs_SOLID)
-
-
-def _parts(shape: TopoDS_Shape, kind) -> list[TopoDS_Shape]:
-    out, exp = [], TopExp_Explorer(shape, kind)
-    while exp.More():
-        out.append(exp.Current())
-        exp.Next()
-    return out
 
 
 def _distance(a: TopoDS_Shape, b: TopoDS_Shape) -> float | None:

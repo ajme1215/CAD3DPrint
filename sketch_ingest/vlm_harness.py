@@ -48,6 +48,7 @@ from sketch_ingest.blueprint import (
 )
 from sketch_ingest.contracts import DimensionCallout, VectorizationConfig
 from sketch_ingest.corner_reader import CornerTop, find_corner_top, read_corner_top
+from sketch_ingest.image_files import read_image
 from sketch_ingest.local_ai import (
     LlamaServerConfig,
     LlamaServerManager,
@@ -261,7 +262,7 @@ def prepare_harness_image(
     source_path = ""
     if isinstance(image, (str, Path)):
         source_path = str(image)
-        bgr = cv2.imread(source_path, cv2.IMREAD_COLOR)
+        bgr = read_image(source_path)
         if bgr is None:
             raise ValueError(f"Failed to read sketch image: {source_path}")
     else:

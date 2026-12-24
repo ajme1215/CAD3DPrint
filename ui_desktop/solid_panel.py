@@ -61,8 +61,6 @@ OPERATION_LABELS = ((OperationType.ADD, "Add"), (OperationType.CUT, "Cut"), (Ope
 HOLE_TYPE_LABELS = ((HoleType.SIMPLE, "Simple"), (HoleType.COUNTERBORE, "Counterbore"), (HoleType.COUNTERSINK, "Countersink"))
 HOLE_EXTENT_LABELS = ((ExtrudeExtent.BLIND, "Blind"), (ExtrudeExtent.THROUGH_ALL, "Through All"))
 HOLE_DIRECTION_LABELS = ((ExtrudeDirection.NORMAL, "Normal"), (ExtrudeDirection.REVERSE, "Reverse"))
-#: Hole length fields (spin box key = HoleFeature field)
-HOLE_LENGTH_FIELDS = ("diameter", "depth", "cbore_diameter", "cbore_depth", "csk_diameter")
 EDGE_HINT = "Click edges to add / remove them; click a face to add all its edges"
 #: The preset the other combo takes when a custom hole gets a size or a fit
 DEFAULT_SIZE = "M3"
@@ -699,11 +697,6 @@ class SolidFeaturePanel(QWidget):
     def _touch(self, key: str) -> None:
         if not self._loading:
             self._touched.add(key)
-
-    def hole_size_fit(self) -> tuple[str, str]:
-        """The size / fit shown ("" for a custom one)."""
-        size, fit = self.cmb_size.currentData(), self.cmb_fit.currentData()
-        return ("" if size == "__other__" else str(size)), ("" if fit == "__other__" else str(fit))
 
     def distance_mm(self) -> float:
         return Length.from_value(self.spin_distance.value(), self._units.display_unit).mm

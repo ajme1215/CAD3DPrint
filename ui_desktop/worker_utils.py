@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import logging
+import os
+
 from PySide6.QtCore import QThread
+
+from sketch_ingest.local_ai.runtime import _cleanup_live_managers
 
 # Workers that outlived their dialog. Destroying a running QThread aborts the process, so a reference is
 # kept here until the thread has finished.
@@ -39,3 +44,11 @@ def wait_for_detached_workers(wait_ms: int = 5000) -> bool:
     for worker in list(_DETACHED_WORKERS):
         worker.wait(wait_ms)
     return prune_detached_workers() == 0
+
+
+def leave_program(code: int, wait_ms: int = 2000) -> None:
+    """Call last. A job that will not stop is ended with the program; without this Qt aborts ("crashed") at the exit."""
+    if not wait_for_detached_workers(wait_ms):
+        _cleanup_live_managers()  # the local AI server must not stay behind
+        logging.shutdown()
+        os._exit(code)

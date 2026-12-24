@@ -79,6 +79,7 @@ from sketch_ingest import (
     set_view_overall_size,
 )
 from sketch_ingest.blueprint import SHORT_EDGE, overlapping_holes, set_section_size
+from sketch_ingest.image_files import read_image
 from sketch_ingest.local_ai import LocalAiSettingsManager, QtSettingsAdapter
 from sketch_ingest.pipeline import add_notches
 from sketch_ingest.size_text import typed_size_mm
@@ -1014,7 +1015,7 @@ class BaseDrawingStudioDialog(QDialog):
         if bgr is None:
             path = Path(self._photo_entries[row]["path"])  # type: ignore[arg-type]
             if path.is_file():
-                bgr = cv2.imread(str(path), cv2.IMREAD_COLOR)
+                bgr = read_image(path)
         if bgr is None:
             self.lbl_source_photo.setText(f"Could not display {self._photo_entries[row]['path']}")
             return

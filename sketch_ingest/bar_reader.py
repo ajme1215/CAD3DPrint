@@ -19,6 +19,7 @@ import numpy as np
 
 from cad_core.units import Length, Unit
 from sketch_ingest.ocr_dimensions import parse_dimension_text
+from sketch_ingest.size_text import _VULGAR
 from sketch_ingest.sketch_reader import READER_SYSTEM_PROMPT, Box, VisionClient, _box_gap
 
 MIN_BAR_ASPECT = 5.0
@@ -267,8 +268,8 @@ class Chain:
 
 def clean_label_text(text: str) -> str:
     """Plain characters for the size parser: 1½″ -> 1 1/2"."""
-    for sign, plain in (("½", "1/2"), ("¼", "1/4"), ("¾", "3/4"), ("⅛", "1/8"), ("⅜", "3/8"), ("⅝", "5/8"), ("⅞", "7/8")):
-        text = text.replace(sign, " " + plain)
+    for sign, plain in _VULGAR.items():
+        text = text.replace(sign, plain)
     text = text.replace("⁄", "/").replace("″", '"').replace("''", '"').replace("’’", '"')
     text = re.sub(r"\s+", " ", text).strip(" .,;:-")
     text = re.sub(r"(/\d+)\s?[- ]\s?(?:11|ll|II)$", r'\1"', text)  # 1/4" with the inch mark read as 11

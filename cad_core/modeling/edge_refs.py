@@ -217,11 +217,6 @@ def _edge_geom(edge: TopoDS_Edge) -> _EdgeGeom:
     return _EdgeGeom("other", pts)
 
 
-def _edge_points(edge: TopoDS_Edge) -> tuple[str, Vec3, Vec3, Vec3, float | None]:
-    g = _edge_geom(edge)
-    return g.kind, _t3(g.points[0]), _t3(g.points[1]), _t3(g.points[2]), g.radius
-
-
 def _list_shapes(shapes: Any) -> list[TopoDS_Shape]:
     """The shapes of a ``TopTools_ListOfShape`` (``First`` / ``Last`` for the usual one or two faces of an edge:
     iterating the list from Python is far slower)."""
@@ -280,12 +275,6 @@ class _Topology:
 
     def index_of(self, edge: TopoDS_Edge) -> int:
         return self.emap.FindIndex(edge) - 1
-
-
-def _edge_face_indices(shape: TopoDS_Shape) -> tuple[list[TopoDS_Edge], dict[int, list[int]]]:
-    """(indexed edges, edge index -> indices of the faces containing it), in ``get_indexed_*`` order."""
-    topo = _Topology(shape)
-    return topo.edges, dict(enumerate(topo.adjacent))
 
 
 # ----------------------------------------------------------------------------------------------------------------------
