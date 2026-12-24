@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from OCP.BRepCheck import BRepCheck_Analyzer
+from OCP.BRepGProp import BRepGProp
+from OCP.GProp import GProp_GProps
 from OCP.TopoDS import TopoDS_Face, TopoDS_Shape
 
 from cad_core.modeling.features import (
@@ -307,9 +309,14 @@ class PartDocument:
                         target=bodies.get(feat.body_name),
                         up_to_plane=up_to_plane,
                     )
+                    before = bodies.get(feat.body_name)
                     active_body_name = self._apply_body_op(
                         bodies, feat.body_name, feat.operation, tool_shape
                     )
+                    if feat.operation == OperationType.ADD and before is not None:
+                        if self._adds_nothing(before, bodies[feat.body_name]):
+                            note = "It adds nothing: the body already fills its whole place"
+                            warning = "; ".join(w for w in (warning, note) if w)
                     descriptors[feat.id] = self._safe_matchers(
                         feat,
                         lambda: extrude_face_matchers(
@@ -675,6 +682,16 @@ class PartDocument:
         if target is None:
             raise FeatureError("There is no body to work on: extrude or revolve a solid first")
         return target
+
+    @staticmethod
+    def _adds_nothing(before: TopoDS_Shape, after: TopoDS_Shape) -> bool:
+        """Is a body the same size as before something was added to it?"""
+        sizes = []
+        for shape in (before, after):
+            props = GProp_GProps()
+            BRepGProp.VolumeProperties_s(shape, props)
+            sizes.append(float(props.Mass()))
+        return sizes[1] - sizes[0] <= max(1e-6, 1e-9 * abs(sizes[0]))
 
     @staticmethod
     def _extrude_step(

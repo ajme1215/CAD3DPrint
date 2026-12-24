@@ -42,6 +42,8 @@ Details of the rules:
   a tie: reported missing.
   A circle that was the outside of its face when it was picked (``EdgeRef.outer``) is the rim of a cylinder if the
   sketch outline of that face is one circle: then the edge with the radius that circle has now is taken.
+  A circle with the face around it (``outer`` false) is only looked for among such circles, and only among the corners of
+  bosses or among the edges of holes, whichever it was (``EdgeRef.raised``).
 - Rule 3 skips edges touching an identified face the reference does not name: such an edge is not the picked one
   (e.g. the base circle of a boss that moved to where a chamfer's edge was).
 - Points are compared at the start / middle / end parameter of the edge; a full circle is compared by its centre,
@@ -59,6 +61,7 @@ import numpy as np
 from OCP.BRep import BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Curve
 from OCP.BRepClass import BRepClass_FaceClassifier
+from OCP.BRepClass3d import BRepClass3d_SolidClassifier
 from OCP.GeomAbs import GeomAbs_Circle, GeomAbs_Line
 from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_IN, TopAbs_ON
 from OCP.TopExp import TopExp
@@ -87,6 +90,8 @@ class EdgeRef:
     ``curve``: one of ``EDGE_CURVES``. ``start_mm`` / ``mid_mm`` / ``end_mm``: points of the edge at its first /
     middle / last parameter. ``radius_mm``: for a circle / arc. ``outer``: for a full circle on a linked flat face, is
     it the outside of that face (the rim of a cylinder) and not a hole in it; ``None`` when not known (older files).
+    ``raised``: for such a circle, does the body go on from it, up from the face (the corner around a boss)? The edge of a
+    hole has the same face around it, but nothing goes up there.
     """
 
     faces: tuple[FaceRef | None, FaceRef | None]
@@ -96,6 +101,7 @@ class EdgeRef:
     end_mm: Vec3
     radius_mm: float | None = None
     outer: bool | None = None
+    raised: bool | None = None
 
     def __post_init__(self) -> None:
         if self.curve not in EDGE_CURVES:
@@ -114,6 +120,7 @@ class EdgeRef:
             "end_mm": list(self.end_mm),
             "radius_mm": self.radius_mm,
             "outer": self.outer,
+            "raised": self.raised,
         }
 
     @classmethod
@@ -130,6 +137,7 @@ class EdgeRef:
             end_mm=_t3(data["end_mm"]),
             radius_mm=float(r) if r is not None else None,
             outer=bool(data["outer"]) if data.get("outer") is not None else None,
+            raised=bool(data["raised"]) if data.get("raised") is not None else None,
         )
 
 
@@ -232,6 +240,7 @@ class _Topology:
     no edge x face scans) and edge geometry computed on demand."""
 
     def __init__(self, shape: TopoDS_Shape) -> None:
+        self.shape = shape
         self.emap = TopTools_IndexedMapOfShape()
         TopExp.MapShapes_s(shape, TopAbs_EDGE, self.emap)
         fmap = TopTools_IndexedMapOfShape()
@@ -300,10 +309,12 @@ def edge_ref_from_pick(shape: TopoDS_Shape, edge_index: int, face_refs: Mapping[
         )
     g = topo.geom(edge_index)
     refs: list[FaceRef | None] = [face_refs.get(fi) for fi in topo.adjacent[edge_index]][:2]
-    outer = None
+    outer = raised = None
     if g.kind == "circle" and g.closed:
         flat = [fi for fi in topo.adjacent[edge_index] if face_refs.get(fi) is not None]
-        outer = not _material_outside(topo.faces[flat[0]], g) if len(flat) == 1 else None
+        if len(flat) == 1:
+            outer = not _material_outside(topo.faces[flat[0]], g)
+            raised = _is_raised(topo, g) if not outer else None
     while len(refs) < 2:
         refs.append(None)
     refs.sort(key=lambda r: 0 if r is not None and r.is_linked else 1)
@@ -315,6 +326,7 @@ def edge_ref_from_pick(shape: TopoDS_Shape, edge_index: int, face_refs: Mapping[
         end_mm=_t3(g.points[2]),
         radius_mm=g.radius,
         outer=outer,
+        raised=raised,
     )
 
 
@@ -573,6 +585,9 @@ def _rule_one_face(
                     assert g.radius is not None
                     # hole rim: material just outside it (not e.g. the outer rim of a boss / ring)
                     rings.append((abs(g.radius - r_pick), ei, _material_outside(topo.faces[fi], g)))
+            if ref.outer is False:
+                # known to have the face around it: the outside of the face is never meant, however near in size
+                rings = [r for r in rings if r[2] and (ref.raised is None or _is_raised(topo, topo.geom(r[1])) == ref.raised)]
             rings.sort()
             if not rings or not rings[0][2]:
                 continue
@@ -584,6 +599,25 @@ def _rule_one_face(
         if hits:
             return [hits.pop()], False
     return [], False
+
+
+def _is_raised(topo: _Topology, g: _EdgeGeom) -> bool:
+    """Does the body go on inside circle ``g``, up from the flat face around it (a boss), or is it the edge of a hole?"""
+    assert g.center is not None and g.radius is not None and g.axis is not None
+    d = g.points[1] - g.center
+    way = d / max(float(np.linalg.norm(d)), 1e-12)
+    step = max(1e-3, 1e-3 * g.radius)
+    solid = BRepClass3d_SolidClassifier(topo.shape)
+
+    def inside(across: float, up: float) -> bool:
+        q = g.center + (g.radius + across) * way + up * g.axis
+        solid.Perform(gp_Pnt(float(q[0]), float(q[1]), float(q[2])), 1e-7)
+        return solid.State() == TopAbs_IN
+
+    for up in (step, -step):
+        if not inside(step, up):  # the open side of the face around the circle
+            return inside(-step, up)
+    return False
 
 
 def _outline_rim(topo: _Topology, faces: list[int], center: np.ndarray, m: FaceMatcher | None) -> set[int]:

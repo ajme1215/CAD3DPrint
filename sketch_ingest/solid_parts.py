@@ -584,8 +584,9 @@ _MUST_FIT: dict[str, tuple[tuple[str, str, float], ...]] = {
     CYLINDER: (("hole_diameter", "outer_diameter", 1.0), ("hole_depth", "length", 1.0)),
     RIM_OR_HEAD: (
         ("hole_diameter", "outer_diameter", 1.0),
+        ("hole_diameter", "rim_diameter", 1.0),
         ("outer_diameter", "rim_diameter", 1.0),
-        ("rim_thickness", "length", 1.0),
+        ("hole_depth", "length", 1.0),
     ),
     BOX: (("hole_diameter", "width", 1.0), ("hole_diameter", "depth", 1.0), ("hole_depth", "height", 1.0)),
     BENT_BRACKET: (
@@ -618,7 +619,10 @@ def _mark_sizes_that_cannot_fit(
     marked: set[str] = set()
     rejected: list[str] = []
     for small, large, share in _MUST_FIT.get(part.kind, ()):
-        a, b = part.sizes.get(small), part.sizes.get(large)
+        a, b, name = part.sizes.get(small), part.sizes.get(large), boxes[large].label
+        if part.kind == RIM_OR_HEAD and small == "hole_depth" and b is not None:
+            thickness = part.sizes.get("rim_thickness")  # the length may be the one without the rim
+            b, name = None if thickness is None else b + thickness, "the length and the rim or head together"
         if a is None or b is None or a < share * b - _TOL_MM or small in marked:
             continue
         marked.add(small)
@@ -626,7 +630,7 @@ def _mark_sizes_that_cannot_fit(
         text = next(s.text for s in reading.sizes if s.measures == measure)
         inside = _behind_a_sign(text) if measure in _DIAMETERS else ""
         if measure in ("hole_diameter", "hole_depth"):
-            large_text = f"{boxes[large].label} ({short_size(b, 'in' if reading.unit == 'in' else 'mm')})"
+            large_text = f"{name} ({short_size(b, 'in' if reading.unit == 'in' else 'mm')})"
             why = f"is not smaller than {large_text}" if share == 1.0 else f"is more than half of {large_text}"
             notes[small] = f"Read: '{text}'. Not used, because it cannot fit: it {why}."
             if inside:
@@ -649,6 +653,14 @@ def _mark_sizes_that_cannot_fit(
         if both:
             notes[large] = f"{notes[large].rstrip('.')}. Smaller than {boxes[small].label}. Check both."
             doubtful.add(large)
+    thickness, length = part.sizes.get("rim_thickness"), part.sizes.get("length")
+    if part.kind == RIM_OR_HEAD and None not in (thickness, length) and thickness >= length - _TOL_MM:  # type: ignore[operator]
+        notes["rim_thickness"] = f"{notes['rim_thickness'].rstrip('.')}. Only possible if the length is without the rim or head."
+        doubtful.add("rim_thickness")
+    if part.kind == RIM_OR_HEAD and reading.kind == CYLINDER and "outer_diameter" in part.sizes:
+        # For a plain cylinder the AI was asked for the widest size
+        notes["outer_diameter"] = f"{notes['outer_diameter'].rstrip('.')}. This may be the rim or head. Check it."
+        doubtful.add("outer_diameter")
     for key in rejected:
         del part.sizes[key]
         bare.pop(key, None)

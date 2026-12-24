@@ -442,7 +442,7 @@ class SolidPartDialog(QDialog):
         if part.kind == RIM_OR_HEAD:
             whole = whole_length(part)
             self.lbl_height.setText(
-                "Whole length: " + ("not known yet" if whole is None else f"{short_size(whole, part.unit)}, with the rim or head")
+                "Whole length: " + ("not known yet" if whole is None else f"{size_text(whole, part.unit)}, with the rim or head")
             )
         reasons = reasons_not_to_build_solid(part, {key: edit.text().strip() for key, edit in self._edits.items()})
         self.lbl_problem.setText(" ".join(reasons))
