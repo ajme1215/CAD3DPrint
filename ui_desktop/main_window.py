@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -62,7 +63,10 @@ from cad_core.modeling.hole_standards import FITS, preset_matches
 from cad_core.modeling.operations import inspect_edge, inspect_face
 from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.references import FaceRef
-from cad_core.modeling.sizes import SizeRef, SizeTrial, change_sizes, check_opened, list_sizes, reconcile
+from cad_core.modeling.sizes import (
+    SizeRef, SizeTrial, check_opened, delete_name, link_again, name_size, reconcile, rename_size, size_name, type_name_value, type_size,
+    unlink_size,
+)
 from cad_core.modeling.tool_edit import TOOL_KINDS
 from cad_core.sketch.annotations import dimension_at, entities_in_polygon, glyph_at
 from cad_core.sketch.commands import (
@@ -118,7 +122,7 @@ from ui_desktop.local_ai_settings_dialog import LocalAiSettingsDialog
 from ui_desktop.sketch_import_dialog import SketchImportDialog
 from ui_desktop.sketch_mode import HudWidget, InlineValueEditor, ShortcutsDialog, SketchOverlay, SketchPanel
 from ui_desktop.sketch_ui import CommandLine, HoverTip, QuickTipsPanel, SketchRibbon, command_icon
-from ui_desktop.sizes_panel import SizesPanel
+from ui_desktop.sizes_panel import SizesPanel, panel_rows
 from ui_desktop.solid_panel import SolidFeaturePanel
 from ui_desktop.tool_mode import ToolModeMixin
 from ui_desktop.viewport import CadViewportWidget, SelectionInfo
@@ -257,7 +261,14 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         self.sizes_dock.setMinimumWidth(315)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.sizes_dock)
         self.tabifyDockWidget(self.inspector_dock, self.sizes_dock)
-        self.sizes_panel.size_typed.connect(self.change_size)
+        self.sizes_panel.value_typed.connect(self.change_size)
+        self.sizes_panel.renamed.connect(lambda old, new: self._edit_sizes("Rename Size", lambda: rename_size(self.document, old, new)))
+        self.sizes_panel.name_requested.connect(self._ask_size_name)
+        self.sizes_panel.delete_requested.connect(lambda n: self._edit_sizes("Delete Name", lambda: delete_name(self.document, n)))
+        self.sizes_panel.unlink_requested.connect(
+            lambda ref: self._edit_sizes("Use a Plain Number", lambda: SizeTrial(unlink_size(self.document, ref)))
+        )
+        self.sizes_panel.relink_requested.connect(lambda ref: self._edit_sizes("Follow Formula", lambda: link_again(self.document, ref)))
         self._init_tool_mode()  # stage 2 tools: Measure, ... (ui_desktop/tool_mode.py)
         self.inspector_dock.raise_()
         # View state (not part of the document / undo): hidden bodies and hidden finished sketches
@@ -990,29 +1001,39 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
 
     def _refresh_sizes(self) -> None:
         self.sizes_panel.show_message("")
-        self.sizes_panel.set_sizes(list_sizes(self.document), self.document.units.display_unit.value)
+        self.sizes_panel.set_rows(panel_rows(self.document))
 
-    def change_size(self, ref: SizeRef, text: str) -> bool:
-        """A size typed in the Sizes panel: tried on a copy, and one undo step if the part still works with it."""
+    def change_size(self, key: SizeRef | str, text: str) -> bool:
+        """What was typed in the Sizes panel for a length or a name: a number or a formula."""
+        unit = self.document.units.display_unit.value
+        if typed_size_mm(text, unit) is not None:
+            text = re.sub(r"(\d)\s*-\s*(\d+\s*/)", r"\1 \2", text)  # 1-1/2 on its own is a size, as everywhere else
+        if isinstance(key, str):
+            return self._edit_sizes("Change Named Size", lambda: type_name_value(self.document, key, text, unit))
+        return self._edit_sizes("Change Size", lambda: type_size(self.document, key, text, unit))
+
+    def name_size(self, ref: SizeRef, name: str) -> bool:
+        return self._edit_sizes("Name Size", lambda: name_size(self.document, ref, name))
+
+    def _ask_size_name(self, ref: SizeRef) -> None:
+        name, ok = QInputDialog.getText(self, "Name This Size", f"Name for {size_name(self.document, ref)}, such as wall:")
+        if ok:
+            self.name_size(ref, name)
+
+    def _edit_sizes(self, label: str, edit: Callable[[], SizeTrial]) -> bool:
+        """One change from the Sizes panel: tried on a copy, and one undo step if the part still works with it."""
         if self._document_locked():
             return False
-        unit = self.document.units.display_unit.value
-        mm = typed_size_mm(text, unit)
-        if mm is None and text.strip().startswith("-"):  # the offset of a plane may go the other way
-            mm = typed_size_mm(text.strip()[1:], unit)
-            mm = None if mm is None else -mm
-        if mm is None:
-            trial = SizeTrial(False, f"'{text.strip()}' is not a size. Type a number, such as 12.5, 1 1/2 in or 40 mm.")
-        else:
-            trial = change_sizes(self.document, {ref: mm})
+        trial = edit()
         if not trial.ok:
             self._refresh_sizes()  # the box shows the old value again
             self.sizes_panel.show_message(f"Not changed. {trial.message}", error=True)
             self._status_label.setText(f"Not changed. {trial.message}")
             return False
         self.rebuild_document()
-        self._commit_document("Change Size")
-        self.sizes_panel.show_message("\n".join(trial.warnings))
+        self._commit_document(label)
+        if trial.warnings:
+            self.sizes_panel.show_message("\n".join(trial.warnings))
         return True
 
     def _on_entity_selected(self, sel: SelectionInfo) -> None:

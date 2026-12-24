@@ -396,3 +396,8 @@ def _needed(links: SizeLinks, name: str) -> set[str]:
             found.add(one)
             todo += links.names[one].names
     return found
+
+
+def name_values(doc: PartDocument) -> dict[str, float]:
+    """The length in mm of every name."""
+    return work_out(doc.size_links.names)

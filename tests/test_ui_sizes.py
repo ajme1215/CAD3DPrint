@@ -3,19 +3,19 @@
 from __future__ import annotations
 
 import pytest
-from PySide6.QtWidgets import QDoubleSpinBox
+from PySide6.QtWidgets import QDoubleSpinBox, QInputDialog
 
 from cad_core.modeling.document import PartDocument
 from cad_core.modeling.operations import analyze_shape
 from cad_core.modeling.sizes import get_size, list_sizes, name_size, type_name_value
 from cad_core.modeling.sizes import type_size as type_size_text
-from cad_core.units import DocumentUnits, Unit
+from cad_core.units import DocumentUnits, Length, Unit
 from sketch_ingest.solid_builder import build_solid_part
 from sketch_ingest.solid_parts import THROUGH
 from test_sizes import ref_of
 from test_solid_builder import bracket, cylinder
 from test_ui_solids import _window
-from ui_desktop.sizes_panel import COL_VALUE
+from ui_desktop.sizes_panel import COL_FORMULA, COL_SIZE, COL_VALUE
 
 
 def type_size(win, ref, text: str) -> None:
@@ -46,14 +46,14 @@ def test_a_typed_size_changes_the_part_and_is_one_undo_step(win):
     assert win.redo() and shown(win, ref) == "33.25 mm"
 
 
-@pytest.mark.parametrize("text, words", [("abc", "is not a size"), ("", "is not a size"), ("0", "more than 0"), ("-3", "more than 0"), ("90", "would not work")])
+@pytest.mark.parametrize("text, words", [("abc", "no size with the name abc"), ("", "type a size"), ("2 ft", "use mm, cm or in"), ("0", "more than 0"), ("-3", "more than 0"), ("90", "would not work")])
 def test_a_wrong_size_is_refused_with_the_reason(win, text, words):
     ref = ref_of(win.document, "hole_1", "Diameter")
     before, depth, old = win.document.to_dict(), win.doc_history.undo_depth, shown(win, ref)
     type_size(win, ref, text)
     assert win.document.to_dict() == before and win.doc_history.undo_depth == depth
     assert shown(win, ref) == old
-    assert words in win.sizes_panel.lbl_message.text() and "Not changed" in win.sizes_panel.lbl_message.text()
+    assert words in win.sizes_panel.lbl_message.text().replace("Type", "type") and "Not changed" in win.sizes_panel.lbl_message.text()
     type_size(win, ref, "11")
     assert not win.sizes_panel.lbl_message.text()
 
@@ -93,9 +93,9 @@ def test_a_hole_that_no_longer_fits_is_said_in_the_panel():
 
 def test_the_list_follows_every_other_change(win):
     win._on_feature_deleted("hole_1")
-    assert not [r for r in win.sizes_panel._rows if r.ref.feature_id == "hole_1"]
+    assert not [r for r in win.sizes_panel._rows if getattr(r.key, "feature_id", "") == "hole_1"]
     win.undo()
-    assert [r for r in win.sizes_panel._rows if r.ref.feature_id == "hole_1"]
+    assert [r for r in win.sizes_panel._rows if getattr(r.key, "feature_id", "") == "hole_1"]
     win._new_empty_document()
     assert win.sizes_panel.table.rowCount() == 0 and "no sizes yet" in win.sizes_panel.lbl_hint.text()
 
@@ -225,3 +225,109 @@ def test_a_file_that_does_not_fit_its_formulas_is_said_after_opening(named):
     assert get_size(win.document, length) == 30.0
     assert "the file has another size" in win.sizes_panel.lbl_message.text() and "Sizes panel" in win._status_label.text()
     assert win.doc_history.undo_depth == 0
+
+
+# ---- Names and formulas in the panel ----------------------------------------------------------------------------
+
+
+def cell(win, key, col):
+    return win.sizes_panel.table.item(win.sizes_panel.row_of(key), col)
+
+
+def select(win, key):
+    win.sizes_panel.table.setCurrentCell(win.sizes_panel.row_of(key), COL_VALUE)
+
+
+def test_naming_a_size_and_using_the_name_in_the_panel(win, monkeypatch):
+    hole, length = ref_of(win.document, "hole_1", "Diameter"), ref_of(win.document, "ext_base", "Distance")
+    panel = win.sizes_panel
+    assert not panel.btn_name.isEnabled()
+    select(win, hole)
+    monkeypatch.setattr(QInputDialog, "getText", lambda *_a, **_k: ("wall", True))
+    depth = win.doc_history.undo_depth
+    panel.btn_name.click()
+    assert panel._rows[0].key == "wall" and cell(win, hole, COL_FORMULA).text() == "wall"
+    cell(win, length, COL_FORMULA).setText("wall*2+1")
+    assert cell(win, length, COL_FORMULA).text() == "wall * 2 + 1 mm" and shown(win, length) == "25 mm"
+    cell(win, "wall", COL_VALUE).setText("10")
+    assert sizes_of(win, hole, length) == [10.0, 21.0] and shown(win, length) == "21 mm"
+    assert win._last_build.metrics.bbox_max_mm[2] == pytest.approx(21.0)
+    assert win.doc_history.undo_depth == depth + 3
+    win.undo()
+    assert sizes_of(win, hole, length) == [12.0, 25.0] and cell(win, "wall", COL_VALUE).text() == "12 mm"
+
+
+def test_renaming_in_place_and_deleting(named):
+    win, hole, length = named
+    cell(win, "wall", COL_SIZE).setText("bore")
+    assert cell(win, length, COL_FORMULA).text() == "bore * 2 + 1 mm"
+    cell(win, "bore", COL_SIZE).setText("in")
+    assert "is a unit" in win.sizes_panel.lbl_message.text() and cell(win, "bore", COL_SIZE).text() == "bore"
+    select(win, "bore")
+    assert not win.sizes_panel.btn_delete.isHidden() and win.sizes_panel.btn_name.isHidden()
+    win.sizes_panel.btn_delete.click()
+    assert "still used by" in win.sizes_panel.lbl_message.text() and "bore" in win.document.size_links.names
+    for ref in (hole, length):
+        select(win, ref)
+        win.sizes_panel.btn_plain.click()
+    select(win, "bore")
+    win.sizes_panel.btn_delete.click()
+    assert not win.document.size_links and sizes_of(win, hole, length) == [12.0, 25.0]
+
+
+def test_a_link_that_ended_is_shown_and_can_come_back(named):
+    win, _hole, length = named
+    win.document.get_feature("ext_base").distance = Length.from_mm(31.0)
+    win._on_inspector_modified()
+    assert cell(win, length, COL_FORMULA).text() == "was wall * 2 + 1 mm"
+    select(win, length)
+    assert not win.sizes_panel.btn_again.isHidden() and win.sizes_panel.btn_plain.isHidden()
+    win.sizes_panel.btn_again.click()
+    assert get_size(win.document, length) == 25.0 and cell(win, length, COL_FORMULA).text() == "wall * 2 + 1 mm"
+    win.undo()
+    cell(win, length, COL_FORMULA).setText("was wall * 3")  # typed over what is shown
+    assert get_size(win.document, length) == 36.0
+
+
+def test_an_emptied_formula_keeps_the_number(named):
+    win, _hole, length = named
+    cell(win, length, COL_FORMULA).setText("")
+    assert get_size(win.document, length) == 25.0 and length not in win.document.size_links.links
+    before = win.document.to_dict()
+    cell(win, length, COL_FORMULA).setText(" ")
+    assert win.document.to_dict() == before
+
+
+def test_names_that_lead_back_to_themselves_are_refused_in_the_panel(named):
+    win, _hole, length = named
+    assert win.name_size(length, "total")
+    before = win.document.to_dict()
+    cell(win, "wall", COL_FORMULA).setText("total / 2")
+    text = win.sizes_panel.lbl_message.text()
+    assert "wall uses total" in text and "total uses wall" in text and win.document.to_dict() == before
+    assert cell(win, "wall", COL_FORMULA).text() == ""
+
+
+def test_a_mixed_number_with_a_dash_is_a_size_here_too(win):
+    length = ref_of(win.document, "ext_base", "Distance")
+    cell(win, length, COL_VALUE).setText("1-1/2 in")
+    assert get_size(win.document, length) == pytest.approx(38.1)
+
+
+def test_switching_units_changes_the_numbers_shown_and_no_size(named):
+    win, hole, length = named
+    before = win.document.to_dict()["features"]
+    win._cmb_units.setCurrentIndex(win._cmb_units.findData("in"))
+    assert cell(win, hole, COL_VALUE).text().endswith('"') and cell(win, length, COL_FORMULA).text() == "wall * 2 + 1 mm"
+    assert win.document.to_dict()["features"] == before
+    cell(win, "wall", COL_VALUE).setText("1/2")
+    assert get_size(win.document, hole) == pytest.approx(12.7) and get_size(win.document, length) == pytest.approx(26.4)
+
+
+def test_naming_is_locked_while_something_is_open(named):
+    win, _hole, length = named
+    assert win.edit_solid_feature("ext_base")
+    before = win.document.to_dict()
+    assert not win.name_size(length, "total") and not win.change_size("wall", "9")
+    assert win.document.to_dict() == before
+    win.cancel_solid_feature()
