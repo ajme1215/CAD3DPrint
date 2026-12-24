@@ -242,8 +242,16 @@ class PartDocument:
             if f.id == feature_id:
                 self.features.pop(i)
                 self.size_links.forget_feature(feature_id)
+                self._forget_standing_on(feature_id)
                 return True
         return False
+
+    def _forget_standing_on(self, feature_id: str) -> None:
+        from cad_core.modeling.lay_flat import without_step  # local: lay_flat imports this module
+
+        if self.lay_flat is not None:
+            made_of = [f for f in self.features if hasattr(f, "body_name")]
+            self.lay_flat = without_step(self.last_build, self.lay_flat, feature_id) if made_of else None  # nothing is left to stand
 
     def set_suppressed(self, feature_id: str, suppressed: bool) -> bool:
         feat = self.get_feature(feature_id)

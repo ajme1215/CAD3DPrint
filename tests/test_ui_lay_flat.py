@@ -120,10 +120,10 @@ def test_a_lost_face_is_said_and_comes_back_with_undo(win):
     win.load_document(p.doc)
     lay(win, z=15)
     win._on_feature_suppressed(top.id, True)
-    assert "not there any more" in win._status_label.text() and "not there any more" in win.command_line.text
-    assert "not there any more" in win.print_panel.lbl_stands.text() and shown_size(win) == pytest.approx((40, 20, 10))
+    assert "could not be found again" in win._status_label.text() and "could not be found again" in win.command_line.text
+    assert "could not be found again" in win.print_panel.lbl_stands.text() and shown_size(win) == pytest.approx((40, 20, 10))
     win.check_for_printing()
-    assert "not there any more" in win.print_panel.lbl_result.text()
+    assert "could not be found again" in win.print_panel.lbl_result.text()
     assert win.undo() and "you chose" in win.print_panel.lbl_stands.text() and win._placement.turns
 
 
@@ -200,7 +200,7 @@ def test_exports_stand_and_step_does_not(win, tmp_path, monkeypatch):
     lay(win, z=15)
     win._on_feature_suppressed(top.id, True)
     answer[0] = QMessageBox.StandardButton.No
-    assert not export("stl", "b") and "not there any more" in said[-1]
+    assert not export("stl", "b") and "could not be found again" in said[-1]
     assert export("step", "b")  # nothing to ask there
     answer[0] = QMessageBox.StandardButton.Yes
     assert export("stl", "c")
@@ -216,3 +216,26 @@ def test_an_empty_part_and_other_units(win):
     assert not win.start_lay_flat() and win.viewport.bed is None
     win.show_on_bed(True)
     assert win.viewport.bed is None and not win.viewport.has_model
+
+
+def test_a_changed_limit_does_not_change_the_view(win):
+    win.load_document(_ledge(8).doc)
+    assert win.lay_flat_on(face_at(win._last_build.shape, x=0))
+    win.check_for_printing()
+    win.show_on_bed(False)
+    win.print_panel.box_bed[2].setValue(180)
+    assert not win.on_bed and win.print_panel.has_result
+    win.check_for_printing()
+    assert win.on_bed
+
+
+def test_nothing_is_said_about_a_part_that_is_gone(win):
+    assert win.lay_flat_on(face_at(win._last_build.shape, x=0)) and win.on_bed
+    chosen = win.document.lay_flat
+    for f in reversed([f.id for f in win.document.features]):
+        win._on_feature_deleted(f)
+    assert win.document.lay_flat is None and not win.on_bed and not win.act_on_bed.isChecked()
+    assert "no part yet" in win.print_panel.lbl_stands.text() and "Start a sketch" in win.current_prompt()
+    while win.document.lay_flat is None:
+        assert win.undo()
+    assert win.document.lay_flat == chosen and "face you chose" in win.print_panel.lbl_stands.text()

@@ -13,8 +13,7 @@ from PySide6.QtGui import QAction
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox
 
 from cad_core.modeling.errors import FeatureError
-from cad_core.modeling.face_picks import face_pick
-from cad_core.modeling.lay_flat import stand_on, standing
+from cad_core.modeling.lay_flat import choose, stand_on, standing
 from cad_core.modeling.placement import Placement
 from cad_core.tessellation import DisplayMesh
 from print_export.better_side import BetterSide, better_side, support_places
@@ -71,13 +70,14 @@ class StandModeMixin:
         self._placement, self._stand_problem = Placement(), ""
         if self._last_build is not None:
             try:
-                self._placement = standing(self._last_build, self.document.lay_flat)
+                self._placement = standing(self._last_build, self.document.lay_flat, self._last_print_mesh)
             except FeatureError as exc:
                 self._stand_problem = str(exc)
             except Exception:
                 log_handled_exception("Lay Flat: finding the face failed")
                 self._stand_problem = "The face the part stands on could not be found (see the log)"
-        self.print_panel.set_standing(self.document.lay_flat is not None, self._stand_problem)
+        there = self._last_build is not None and self._last_build.shape is not None
+        self.print_panel.set_standing(self.document.lay_flat is not None, self._stand_problem, there=there)
 
     def _stand_problem_text(self) -> str:
         return f"Lay Flat: {self._stand_problem}. The part stands as it is drawn. Use Lay Flat to choose a face again."
@@ -119,12 +119,12 @@ class StandModeMixin:
         if self.sketch_state not in ("idle", "lay_flat") or build is None or build.shape is None:
             return False
         try:
-            stand_on(build.shape, face_index)
+            stand_on(build.shape, face_index, self._last_print_mesh)
         except FeatureError as exc:
             self.viewport.clear_selection()
             self._status_label.setText(f"Lay Flat: {exc}. Click another face (Esc cancels).")
             return False
-        pick = face_pick(build.shape, face_index, build.face_refs, build.put)
+        pick = choose(build, face_index)
         self.cancel_lay_flat()
         self._stand(pick, "Lay Flat")
         self._status_label.setText("Lay Flat: the part stands on that face for printing. The design has not moved.")
@@ -171,6 +171,7 @@ class StandModeMixin:
         """Draw the design, or the part as it stands on the bed."""
         design, mesh = self._design_mesh, self._last_print_mesh
         if design is None or mesh is None:
+            self.on_bed = False
             self.viewport.set_bed(None)
             self.viewport.clear_model()  # New / Open / Load of an empty part: no stale body on screen
             self.viewport.render()
@@ -194,8 +195,9 @@ class StandModeMixin:
 
     # -- the print check --------------------------------------------------------------------------------------------
 
-    def check_for_printing(self) -> None:
-        """Tools > Check for Printing: the part as it stands, with the limits of the Printing panel."""
+    def check_for_printing(self, *, show: bool = True) -> None:
+        """Tools > Check for Printing: the part as it stands, with the limits of the Printing panel. Without ``show`` the view
+        stays as it is."""
         if self._document_locked():
             return
         self.print_dock.show()
@@ -230,8 +232,8 @@ class StandModeMixin:
             notes.append(f"Only {' and '.join(shown)} was checked. Not checked: {', '.join(others)}.")
         self._print_problems, self._better = problems, better
         panel.show_result(problems, not_checked=notes)
-        panel.show_better(better.places if better else None, support_places(problems))
-        if self._placement.turns and not self.on_bed:
+        panel.show_better(better, support_places(problems))
+        if show and self._placement.turns and not self.on_bed:
             self.on_bed = True  # "under" and "above" are easier to see on the part as it stands
             self._show_model(fit=True)
         self._draw_print_marks()
@@ -274,7 +276,7 @@ class StandModeMixin:
         if self.on_bed:
             self._show_bed(self.viewport.display_mesh)
         if self.print_panel.has_result:
-            self.check_for_printing()
+            self.check_for_printing(show=False)
 
     def _forget_print_check(self) -> None:
         """The part changes: what was found before is no longer true."""

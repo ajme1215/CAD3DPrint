@@ -13,7 +13,7 @@ from cad_core import PartDocument, tessellate_shape
 from cad_core.modeling.errors import FeatureError
 from cad_core.modeling.face_picks import face_pick
 from cad_core.modeling.features import ExtrudeDirection, ExtrudeFeature, OperationType
-from cad_core.modeling.lay_flat import stand_on, standing
+from cad_core.modeling.lay_flat import choose, stand_on, standing
 from cad_core.modeling.operations import analyze_shape, get_indexed_faces, inspect_face
 from cad_core.modeling.placement import Placement
 from cad_core.modeling.planes import SketchPlane
@@ -43,7 +43,7 @@ def built(part) -> PartDocument:
 
 
 def lay(doc, face: int) -> Placement:
-    doc.lay_flat = face_pick(doc.last_build.shape, face, doc.last_build.face_refs)
+    doc.lay_flat = choose(doc.last_build, face)
     return standing(doc.last_build, doc.lay_flat)
 
 
@@ -129,7 +129,7 @@ def test_a_removed_face_is_said_and_no_other_is_taken():
     lay(doc, face_at(doc.last_build.shape, z=15))
     doc.set_suppressed(top.id, True)
     doc.rebuild()
-    with pytest.raises(FeatureError, match="not there any more"):
+    with pytest.raises(FeatureError, match="could not be found again"):
         standing(doc.last_build, doc.lay_flat)
     doc.set_suppressed(top.id, False)
     doc.rebuild()
@@ -167,7 +167,7 @@ def test_a_mirrored_side_is_found_by_its_place_until_it_is_gone():
     assert standing(doc.last_build, doc.lay_flat).turn[2] == pytest.approx((1, 0, 0))
     doc.remove_feature("mir")
     doc.rebuild()
-    with pytest.raises(FeatureError, match="not there any more"):
+    with pytest.raises(FeatureError, match="could not be found again"):
         standing(doc.last_build, doc.lay_flat)
 
 
@@ -180,7 +180,7 @@ def test_a_face_at_the_same_place_that_looks_the_other_way_is_another_one():
     block.direction = ExtrudeDirection.NORMAL  # above: now the bottom is there
     doc.rebuild()
     doc.last_build.face_refs = {}
-    with pytest.raises(FeatureError, match="not there any more"):
+    with pytest.raises(FeatureError, match="could not be found again"):
         standing(doc.last_build, pick)
 
 
@@ -277,3 +277,140 @@ def test_a_lying_bolt_is_stood_on_its_head_in_a_moment():
     took = time.perf_counter() - start
     assert support_places(now) > 0 and side.places == 0 and took < 8.0, took
     assert abs(inspect_face(lying, side.face).normal[2]) < 1e-6
+
+
+# ---- Found by the review ---------------------------------------------------------------------------------------
+
+
+def _down(doc) -> list[float]:
+    """What of the design looks down now."""
+    return (np.array(standing(doc.last_build, doc.lay_flat).inverse().direction((0, 0, -1))).round(6) + 0.0).tolist()
+
+
+def _again(doc) -> PartDocument:
+    doc.rebuild()
+    return doc
+
+
+def test_a_side_that_several_steps_share_is_found_when_one_of_them_goes():
+    p = Part()
+    p.block(0, 10, rects=[(0, 0, 40, 20)])
+    tower = p.block(0, 30, rects=[(40, 0, 10, 20)])
+    doc = built(p)
+    lay(doc, face_at(doc.last_build.shape, y=0))
+    tower.suppressed = True
+    assert _down(_again(doc)) == [0, -1, 0]
+    tower.suppressed = False
+    doc.remove_feature(tower.id)
+    assert _down(_again(doc)) == [0, -1, 0]
+
+
+@pytest.mark.parametrize("first", [True, False])
+def test_the_bottom_may_become_part_of_a_larger_one_and_back(first):
+    p = Part()
+    p.block(0, 10, rects=[(0, 0, 40, 20)])
+    doc = built(p)
+    if first:
+        lay(doc, face_at(doc.last_build.shape, z=0))
+    larger = p.block(0, 5, rects=[(-10, -10, 60, 40)])
+    built(p)
+    if not first:
+        lay(doc, face_at(doc.last_build.shape, z=0))
+    assert _down(doc) == [0, 0, -1]
+    larger.suppressed = True
+    assert _down(_again(doc)) == [0, 0, -1]
+
+
+def test_a_top_that_was_widened_goes_on_growing():
+    p = Part()
+    box = p.block(0, 10, rects=[(0, 0, 40, 20)])
+    doc = built(p)
+    lay(doc, face_at(doc.last_build.shape, z=10))
+    box.distance = mm(25)
+    other = p.block(0, 25, rects=[(40, 0, 10, 20)])
+    assert _down(_again(doc)) == [0, 0, 1]
+    box.distance = other.distance = mm(12)
+    assert _down(_again(doc)) == [0, 0, 1]
+    lay(doc, face_at(doc.last_build.shape, z=12))  # chosen while both make it
+    box.distance = other.distance = mm(9)
+    assert _down(_again(doc)) == [0, 0, 1]
+
+
+def test_a_new_step_with_the_number_of_a_deleted_one_is_not_the_chosen_face():
+    p = Part()
+    p.block(0, 10, rects=[(0, 0, 40, 20)])
+    boss = p.block(10, 6, rects=[(5, 5, 8, 8)])
+    doc = built(p)
+    lay(doc, face_at(doc.last_build.shape, z=16))
+    doc.remove_feature(boss.id)
+    with pytest.raises(FeatureError, match="could not be found again"):
+        standing(doc.rebuild(), doc.lay_flat)
+    new = p.block(0, 30, rects=[(60, 0, 20, 20)])
+    new.id = boss.id
+    with pytest.raises(FeatureError, match="could not be found again"):
+        standing(doc.rebuild(), doc.lay_flat)
+
+
+def test_nothing_is_left_to_stand_when_every_step_is_deleted():
+    doc = plate(holes=())
+    lay(doc, face_at(doc.last_build.shape, x=0))
+    doc.remove_feature("ext_1")
+    assert doc.lay_flat is None
+
+
+def test_a_top_that_leans_a_hair_can_be_stood_on():
+    part = _side_view([(0, 0), (100, 0), (100, 10 + 100 * np.tan(np.radians(0.05))), (0, 10)])
+    doc = built(part)
+    shape = doc.last_build.shape
+    top = max(range(len(get_indexed_faces(shape))), key=lambda i: inspect_face(shape, i).normal[2])
+    put = stand_on(shape, top)
+    assert np.linalg.det(np.array(put.turn)) == pytest.approx(1, abs=1e-12)
+    assert np.array(put.turn) @ np.array(put.turn).T == pytest.approx(np.eye(3), abs=1e-12)
+    assert box_of(put.shape(shape))[0][2] == pytest.approx(0, abs=1e-5)
+
+
+def test_a_side_with_fewer_but_much_larger_overhangs_is_not_better():
+    """A hose fitting on its flange: two small barbs. On its tip only one place hangs over, but that is the whole flange."""
+    p = Part()
+    p.block(0, 4, circles=[(0, 0, 20)])
+    p.block(4, 26, circles=[(0, 0, 6)])
+    for z in (14, 24):
+        p.block(z, 3, circles=[(0, 0, 9.5)])
+    _shape, now, side = _side(p)
+    assert support_places(now) == 2 and (side is None or side.places == 0)
+
+
+def test_a_side_with_more_but_much_smaller_overhangs_is_better():
+    """A plate with a boss on each side: now the whole plate hangs over."""
+    p = Part()
+    p.block(0, 3, rects=[(0, 0, 100, 60)])
+    p.block(3, 8, rects=[(45, 25, 10, 10)])
+    p.block(-8, 8, rects=[(45, 25, 10, 10)])
+    p.block(-8, 8, rects=[(0, 0, 100, 12)])
+    shape, now, side = _side(p)
+    assert support_places(now) == 1 and side is not None and abs(inspect_face(shape, side.face).normal[2]) < 0.01
+
+
+def test_a_thin_card_is_not_stood_on_its_edge():
+    p = Part()
+    p.block(0, 1.6, rects=[(0, 0, 100, 100)])
+    for z in (1.6, -1.5):
+        p.block(z, 1.5, rects=[(20, 20, 30, 8)])
+    shape, _now, side = _side(p)
+    assert side is None or abs(inspect_face(shape, side.face).normal[2]) > 0.99
+
+
+def test_a_long_thread_takes_a_moment():
+    doc = bolt(length=60.0, head=0)
+    _checked(doc, 4.0)
+    shape = doc.last_build.shape
+    display, mesh = tessellate_shape(shape)
+    lying = Placement.of([[0, 0, 1], [0, 1, 0], [-1, 0, 0]], np.zeros(3))
+    put = lying.meshes(display, mesh)
+    now = check_part(lying.shape(shape), *put, Limits())
+    start = time.process_time()  # not the clock: other programs may be busy
+    side = better_side(lying.shape(shape), *put, Limits(), now)
+    assert side is not None and side.places == 0
+    lay(doc, face_at(shape, z=0))
+    standing(doc.last_build, doc.lay_flat, mesh)
+    assert time.process_time() - start < 5.0  # it was more than 15 s

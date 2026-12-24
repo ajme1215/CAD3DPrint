@@ -96,7 +96,7 @@ such as a funnel on a plate, was reported as starting in the air.
 **Not tried:** Windows, and a printed bolt and nut. The gap of 0.2 mm is a common value, not a measured one.
 
 
-## 4. Lay Flat (built 2026-12-24)
+## 4. Lay Flat (built and reviewed, 2026-12-24)
 **What the owner gets:** Tools > **Lay Flat...** (also in the Printing tab): click a flat face, and the part stands on it for printing. The program shows it on the
 printer bed at once. **Stand as Drawn** takes it back. When the check finds overhangs and another side is better, a button lays the part there and checks again.
 
@@ -105,10 +105,18 @@ printer bed at once. **Stand as Drawn** takes it back. When the check finds over
 2. The print checks, STL and 3MF use the part as it stands; STEP, sketches and all tools use it as it is drawn. Opening a tool or sketch goes back to the design.
 3. The part turns the shortest way, keeps its place on the plate, and its lowest point is at Z = 0. Without Lay Flat, files are what they always were.
 4. A face is refused when it is not flat, or when another place of the part reaches lower.
-5. The face is found again after every change, by the step that made it, or else by its plane. A slot through it does not matter. When it is gone, or something
-   reaches lower now: the status line, the line under the view and the Printing tab say so, the part stands as drawn, and STL / 3MF ask first. No other face is taken.
+5. The face is found again after every change, by the plane that the step that made it has now, or else by the plane it had. A slot through it does not matter, nor which
+   steps share it. When it is gone, or something reaches lower now: the status line, the line under the view and the Printing tab say so, the part stands as drawn, and
+   STL / 3MF ask first. A face in another plane is never taken.
 6. **Better side** (`print_export/better_side.py`): the 12 largest flat sides on which the part does not fall over are checked for overhangs and size. One is offered
-   only when fewer places hang over than now, or when the part fits the printer only there.
+   only when at most half as much area hangs over there, or when the part fits the printer only there.
+
+### What the review of Lay Flat changed (fresh subagent, 2026-12-24)
+- A side that several steps share was called gone when one of them changed. Now the plane counts.
+- A new step can get the number of a deleted one, and its face was taken for the chosen one. Now a deleted step is forgotten; with no step left, the choice is too.
+- The better side counted places: a side with one huge overhang won over two small ones. Now the area counts, and the part must not be tippy (10% of its height).
+- The overhang check looked at each of thousands of tiny bits of a thread separately: a 100 mm M8 rod took about 21 s, now under 3 s, with the same answers.
+- A changed limit no longer switches the view to the bed; a part that is gone is no longer said to stand on a face; a top that leans by 0.05 degrees can be stood on.
 
 ## 5. Move / Rotate (built 2026-12-24)
 **What the owner gets:** Solid > **Move / Rotate...**: type how far the part moves along X, Y and Z and how far it turns, and see it before OK. It is a normal step of the

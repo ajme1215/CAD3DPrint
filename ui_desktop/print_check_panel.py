@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
 )
 
 from cad_core.units import MM_PER_INCH, Unit
+from print_export.better_side import BetterSide
 from print_export.print_checks import Limits, Problem, problem_text
 from sketch_ingest.size_text import short_size
 from ui_desktop.length_box import LengthBox
@@ -218,9 +219,11 @@ class PrintCheckPanel(QWidget):
         self._say("\n".join([text, *not_checked]), warn=bool(n or not_checked))
         self._write_rows()
 
-    def set_standing(self, chosen: bool, problem: str = "") -> None:
-        """``chosen``: with Lay Flat; ``problem``: why that face cannot be used now."""
+    def set_standing(self, chosen: bool, problem: str = "", *, there: bool = True) -> None:
+        """``chosen``: with Lay Flat; ``problem``: why that face cannot be used now; ``there``: is there a part?"""
         text = "It stands on the face you chose." if chosen else "It stands as it is drawn."
+        if not there:
+            text = "There is no part yet."
         if problem:
             text = f"{problem}. It stands as it is drawn until you choose a face again."
         self.lbl_stands.setText(text)
@@ -231,21 +234,20 @@ class PrintCheckPanel(QWidget):
         with QSignalBlocker(self.chk_on_bed):
             self.chk_on_bed.setChecked(on)
 
-    def show_better(self, places: int | None, now: int) -> None:
-        """``places``: how many places need supports on the better side (``None``: no side is better), ``now``: as it stands."""
+    def show_better(self, better: BetterSide | None, now: int) -> None:
+        """``better``: the better side (``None``: there is none), ``now``: how many places need supports as it stands."""
         self._hide_better()
-        if places is None:
+        if better is None:
             if now:
-                self.lbl_better.setText("No other flat side of the part is better.")
+                self.lbl_better.setText("No other flat side of the part is much better.")
                 self.lbl_better.show()
             return
-        was = f"now {now} place{'' if now == 1 else 's'}"
-        if places >= now:
+        if better.fits:
             text = "On another side it fits the printer."
-        elif places == 0:
-            text = f"On another side nothing hangs over ({was})."
+        elif better.places == 0:
+            text = f"On another side nothing hangs over (now {now} place{'' if now == 1 else 's'})."
         else:
-            text = f"On another side only {places} place{' hangs' if places == 1 else 's hang'} over ({was})."
+            text = "On another side less than half as much hangs over."
         self.lbl_better.setText(text)
         self.lbl_better.show()
         self.btn_better.show()

@@ -200,6 +200,13 @@ def _joined(pairs: np.ndarray, count: int) -> np.ndarray:
     return connected_components(links, directed=False)[1]
 
 
+def _groups(of: np.ndarray, count: int) -> Callable[[int], np.ndarray]:
+    """``of``: the group (0 .. ``count`` - 1) of each thing. Gives a function: group -> the things in it, in their order."""
+    order = np.argsort(of, kind="stable")
+    start = np.searchsorted(of[order], np.arange(count + 1))
+    return lambda group: order[start[group] : start[group + 1]]
+
+
 def _spread(shape: _Triangles, step: float) -> tuple[np.ndarray, np.ndarray]:
     """Points about ``step`` mm apart all over the triangles, at least one on each, and the triangle of each point.
     The same ones every time."""
@@ -370,25 +377,40 @@ def steep_overhangs(mesh: PrintMesh, limits: Limits) -> list[Problem]:
     holds = (beyond < -_SAME_MM) | on_floor | on_plate[edge].all(axis=1)  # material goes down from here
 
     picked = np.nonzero(steep)[0]
+    areas, area_at = np.unique(area_of[picked], return_inverse=True)
+    n = len(areas)
+    triangles_in = _groups(area_at, n)
+    border_in = _groups(np.searchsorted(areas, area_of[inside]), n)
+    # a long thread has thousands of steep bits, each a fraction of a mm: they cannot be too long wherever they are held
+    corners_at = np.repeat(area_at, 3)
+    low, high = np.full((n, 2), np.inf), np.full((n, 2), -np.inf)
+    seen = shape.corners[picked].reshape(-1, 3)[:, :2]
+    np.minimum.at(low, corners_at, seen)
+    np.maximum.at(high, corners_at, seen)
+    is_small = np.linalg.norm(high - low, axis=1) <= min(LEDGE_MM, 0.5 * CEILING_MM)
+    has_hold = np.zeros(n, dtype=bool)
+    has_hold[np.searchsorted(areas, area_of[inside[holds]])] = True
+    has_hold[area_at[on_plate[tris[picked]].any(axis=1)]] = True
+
     spots, spot_of = _spread(_Triangles(shape.corners[picked], shape.normals[picked], shape.areas[picked]), _ACROSS_MM)
-    spot_area = area_of[picked[spot_of]]
+    spots_in = _groups(area_at[spot_of], n)
     found = []
     is_held = on_plate.copy()
-    for area in np.unique(area_of[picked]):
-        mine = picked[area_of[picked] == area]
-        at_border = area_of[inside] == area
+    for area in np.nonzero(~(is_small & has_hold))[0]:
+        mine, at_border = picked[triangles_in(area)], border_in(area)
         corners = np.unique(tris[mine])
         marks = shape.corners[mine]
-        holding = edge[at_border & holds]
+        rim, rim_holds = edge[at_border], holds[at_border]
+        holding = rim[rim_holds]
         held = np.vstack([_along(points[holding[:, 0]], points[holding[:, 1]])[0], points[corners[on_plate[corners]]]])[:, :2]
         if not len(held):
             found.append(Problem("air", areas=marks))
             continue
         near = cKDTree(held)
         is_held[holding] = True
-        ledge, bridge = _unheld(points, edge[at_border & ~holds], is_held, near)
+        ledge, bridge = _unheld(points, rim[~rim_holds], is_held, near)
         is_held[holding] = on_plate[holding]
-        inner = np.vstack([spots[spot_area == area], points[corners]])[:, :2]
+        inner = np.vstack([spots[spots_in(area)], points[corners]])[:, :2]
         found += _ledge_or_ceiling(ledge, max(bridge, 2.0 * float(near.query(inner)[0].max())), marks)
     return _in_one_row(found + air)
 
