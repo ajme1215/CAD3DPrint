@@ -586,6 +586,7 @@ def extract_raw_with_vlm(
     *,
     view_role_hint: str | None = None,
     default_unit: Unit = Unit.MM,
+    page_unit: str = "",
 ) -> dict[str, object]:
     """Run Stage 2: read every view of the sheet (see ``sketch_reader``) into one normalized payload."""
     h, w = prepared.oriented_bgr.shape[:2]
@@ -616,6 +617,7 @@ def extract_raw_with_vlm(
             client,
             role=role,
             default_unit=default_unit,
+            page_unit=page_unit,
         )
 
         def to_sheet(pt: Sequence[float], region: tuple[int, int, int, int] = (rx, ry, rw, rh)) -> list[float]:
@@ -1340,9 +1342,9 @@ def ingest_to_blueprint_non_ai(
         # Capture unbound plain numeric note as a candidate 2.5D part thickness
         for c in res.callouts:
             if c.id not in bound_ids and c.prefix == "" and not c.check_value and part_thickness_mm is None:
-                if verts and not says_thickness(c.raw_text):
+                if not says_thickness(c.raw_text):
                     warnings.append(f"Also read '{c.raw_text}', which was not used. Check it against the sketch.")
-                    continue  # an outline with steps has many sizes: a leftover one is no proof of a thickness
+                    continue  # it may be the distance of a hole: a leftover size is no proof of a thickness
                 part_thickness_mm = Length.from_value(c.value, c.unit).mm
                 thickness_provenance = "written"
 
@@ -1517,27 +1519,40 @@ class DrawingIngestHarness:
         auto_orient: bool = True,
     ) -> DrawingBlueprint:
         raw_payloads: list[tuple[dict[str, object], PreparedHarnessImage]] = []
-        for idx, path in enumerate(paths):
+        pictures = []
+        for path in paths:
             self._check_cancelled()
-            prepared = prepare_harness_image(path, auto_orient=auto_orient)
+            pictures.append(prepare_harness_image(path, auto_orient=auto_orient))
+        self._check_cancelled()
+        # First what it is, for the form that asks the owner about parts that are not flat, and the unit of the page: the
+        # reading below takes everything for a flat part, and needs the unit for sizes that are written without one
+        solid, notes = None, []
+        try:
+            # The whole page: the cut is made for flat outlines and can lose a view or a label that is drawn faintly
+            solid = read_solid([p.oriented_bgr if p.page_bgr is None else p.page_bgr for p in pictures[:MAX_NAMING_PHOTOS]], client)
+        except LocalAiRuntimeError:  # an answer that was cut off must not stop the flat reading
+            self._check_cancelled()
+            _LOG.warning("The question what the object is failed", exc_info=True)
+            notes.append("The local AI did not say what the object is. If it is not flat, use Choose Shape.")
+        page_unit = solid.unit if solid is not None and (solid.unit_written or solid.unit != "mm") else ""
+        if page_unit:
+            default_unit = Unit.INCH if page_unit == "in" else Unit.MM
+        if solid is not None and page_unit and not solid.unit_written:
+            words = {"in": "inches", "cm": "centimeters"}[page_unit]
+            notes.append(f"No unit is written on the page. Sizes without a unit were taken as {words}: check them.")
+        for idx, prepared in enumerate(pictures):
+            self._check_cancelled()
             hint = view_role_hints[idx] if (view_role_hints and idx < len(view_role_hints)) else None
             raw = extract_raw_with_vlm(
-                prepared, client, view_role_hint=hint, default_unit=default_unit
+                prepared, client, view_role_hint=hint, default_unit=default_unit, page_unit=page_unit
             )
             self._check_cancelled()
             raw = verify_low_confidence_crops(raw, prepared, client)
             raw_payloads.append((raw, prepared))
         blueprint = assemble_blueprint_from_vlm(raw_payloads, name=name, default_unit=default_unit)
         self._check_cancelled()
-        # The reading above takes everything for a flat part. This says if it is one, for the form that asks the owner
-        try:
-            # The whole page: the cut is made for flat outlines and can lose a view or a label that is drawn faintly
-            pages = [p.oriented_bgr if p.page_bgr is None else p.page_bgr for _, p in raw_payloads[:MAX_NAMING_PHOTOS]]
-            blueprint.solid = read_solid(pages, client)
-        except LocalAiRuntimeError:  # an answer that was cut off must not throw the flat reading away
-            self._check_cancelled()
-            _LOG.warning("The question what the object is failed", exc_info=True)
-            blueprint.warnings.append("The local AI did not say what the object is. If it is not flat, use Choose Shape.")
+        blueprint.solid = solid
+        blueprint.warnings.extend(notes)
         return blueprint
 
     def ingest(

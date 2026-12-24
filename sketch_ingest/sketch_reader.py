@@ -27,6 +27,7 @@ import numpy as np
 from cad_core.units import Unit
 from sketch_ingest.blueprint import STEPS_FROM_DRAWING_NOTE
 from sketch_ingest.ocr_dimensions import parse_dimension_text
+from sketch_ingest.size_text import OTHER_UNIT, UNIT_MM, numbers_in
 
 Box = tuple[int, int, int, int]  # x, y, w, h in pixels
 
@@ -365,8 +366,12 @@ def _missing() -> dict[str, object]:
     return {"value": None, "unit": "mm", "raw_text": "", "confidence": 0.0, "anchor_label": ""}
 
 
-def parse_labels(raw_labels: object, default_unit: Unit) -> list[_Label]:
-    """Clean the model's label list: drop sizes that are not written, trust the copied text over the number."""
+def parse_labels(raw_labels: object, default_unit: Unit, page_unit: str = "") -> list[_Label]:
+    """Clean the model's label list: drop sizes that are not written, trust the copied text over the number.
+
+    A label without a unit is in the unit the model gives for it, else in ``page_unit`` ("mm", "cm", "in"), else in ``default_unit``.
+    """
+    page_unit = page_unit or ("in" if default_unit == Unit.INCH else "mm")
     labels: list[_Label] = []
     for raw in raw_labels if isinstance(raw_labels, list) else []:
         if not isinstance(raw, dict):
@@ -376,25 +381,33 @@ def parse_labels(raw_labels: object, default_unit: Unit) -> list[_Label]:
             continue  # not handwriting: without a size on the sheet the model fills in the words and examples it was given
         value = raw.get("value")
         value = float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else 0.0
-        unit = str(raw.get("unit", "none"))
+        written = [u for _, u in numbers_in(text)]
+        if OTHER_UNIT in written:
+            continue  # feet, meters, an angle: not a size this part can take
+        said_unit, measures = str(raw.get("unit", "none")), str(raw.get("measures", "other"))
+        unit = said_unit if said_unit in UNIT_MM else page_unit
         parsed = parse_dimension_text(text, default_unit) if any(ch.isdigit() for ch in text) else None
         confidence = 0.95
         if parsed is not None and parsed.value > 0.0:
-            read_mm = value * {"cm": 10.0, "in": 25.4}.get(unit, 25.4 if default_unit == Unit.INCH and unit == "none" else 1.0)
-            text_mm = parsed.value * (25.4 if parsed.unit == Unit.INCH else 1.0)
-            if abs(read_mm - text_mm) > 0.02 * max(text_mm, 1e-6):
+            read_mm = value * UNIT_MM[unit]
+            if any(written):
+                value, unit = parsed.value, "in" if parsed.unit == Unit.INCH else "mm"
+            else:  # only a number on the paper
+                value = parsed.value
+                if unit != page_unit:
+                    confidence = 0.6
+            if abs(read_mm - value * UNIT_MM[unit]) > 0.02 * max(value * UNIT_MM[unit], 1e-6):
                 confidence = 0.6
-            value, unit = parsed.value, "in" if parsed.unit == Unit.INCH else "mm"
+            if parsed.prefix == "radius" and measures in ("hole_diameter", "overall_width", "overall_height"):
+                value, confidence = 2.0 * value, 0.6
         elif value > 0.0:
             confidence = 0.7  # a number without readable text behind it
-            if unit == "cm":
-                value, unit = 10.0 * value, "mm"
-            elif unit == "none":
-                unit = "in" if default_unit == Unit.INCH else "mm"
             text = f"{value:g} {unit}"
         else:
             continue
-        labels.append(_Label(text, value, unit, str(raw.get("measures", "other")), confidence))
+        if unit == "cm":
+            value, unit = 10.0 * value, "mm"
+        labels.append(_Label(text, value, unit, measures, confidence))
     return labels
 
 
@@ -616,6 +629,7 @@ def read_view(
     *,
     role: str = "single_2_5d",
     default_unit: Unit = Unit.MM,
+    page_unit: str = "",
 ) -> tuple[dict[str, object], dict[str, object], list[str]]:
     """Read one view. Returns ``(view, thickness measurement, notes)`` with the view normalized to 0..1000."""
     h_px, w_px = bgr.shape[:2]
@@ -625,7 +639,7 @@ def read_view(
     said = client.chat_json(
         READER_SYSTEM_PROMPT, LABELS_PROMPT, images=[image], json_schema=LABELS_JSON_SCHEMA, max_tokens=1600
     )
-    labels = parse_labels(said.get("labels"), default_unit)
+    labels = parse_labels(said.get("labels"), default_unit, page_unit)
     hole_labels = [lb for lb in labels if lb.measures == "hole_diameter"]
     several_sizes = len({round(lb.mm, 3) for lb in hole_labels}) > 1
 

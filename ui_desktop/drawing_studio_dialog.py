@@ -78,11 +78,10 @@ from sketch_ingest import (
     recheck_blueprint_after_edit,
     set_view_overall_size,
 )
-from sketch_ingest.bar_reader import clean_label_text
-from sketch_ingest.blueprint import SHORT_EDGE, set_section_size
+from sketch_ingest.blueprint import SHORT_EDGE, overlapping_holes, set_section_size
 from sketch_ingest.local_ai import LocalAiSettingsManager, QtSettingsAdapter
-from sketch_ingest.ocr_dimensions import parse_dimension_text
 from sketch_ingest.pipeline import add_notches
+from sketch_ingest.size_text import typed_size_mm
 from sketch_ingest.solid_builder import build_solid_part
 from sketch_ingest.solid_parts import FLAT_PART, SolidPart
 from sketch_ingest.studio_render import _fmt_len as _fmt_len_short
@@ -123,14 +122,7 @@ _VARIANT_SUBTITLES = {
 
 def _parse_length_mm(text: str, unit: Unit) -> float | None:
     """A typed size in mm; plain numbers are in ``unit``, and ``54 3/4``, ``3/4"`` or ``19 mm`` work too."""
-    text = text.strip()
-    try:
-        return Length.from_value(float(text), unit).mm
-    except ValueError:
-        parsed = parse_dimension_text(clean_label_text(text), unit)
-    if parsed is None or text.startswith("-"):
-        return None
-    return Length.from_value(parsed.value, parsed.unit).mm
+    return typed_size_mm(text, unit.value)
 
 
 class _LengthBox(QDoubleSpinBox):
@@ -1133,21 +1125,26 @@ class BaseDrawingStudioDialog(QDialog):
             self.btn_cancel_analysis.setEnabled(False)
             self._harness.request_cancel()
 
-    def _finish_worker(self) -> None:
-        if self._worker is not None:
-            self._worker.wait(2000)
+    def _finish_worker(self) -> bool:
+        """False when the window was closed before this result arrived: it was already waiting in the queue then."""
+        if self._worker is None:
+            return False
+        self._worker.wait(2000)
         self._worker = None
         self._analyzing = False
         self.progress_bar.hide()
+        return True
 
     def _on_analysis_cancelled(self) -> None:
-        self._finish_worker()
+        if not self._finish_worker():
+            return
         self.lbl_status.setText("Analysis cancelled.")
         self._update_action_states()
         self.analysis_finished.emit(False)
 
     def _on_analysis_ok(self, payload: object) -> None:
-        self._finish_worker()
+        if not self._finish_worker():
+            return
         bp, preps = payload  # type: ignore[misc]
         self._prepared_images = list(preps)
         self.load_blueprint(bp)
@@ -1208,10 +1205,10 @@ class BaseDrawingStudioDialog(QDialog):
     def _photo_not_read(self) -> str | None:
         """The selected photo, if the open drawing was read from other ones."""
         row = self.photo_list.currentRow()
-        if self._read_paths is None or not 0 <= row < len(self._photo_entries):
+        if not 0 <= row < len(self._photo_entries) or (self._read_paths is None and self.source_blueprint is not None):
             return None
         path = str(self._photo_entries[row]["path"])
-        return None if path in self._read_paths else path
+        return None if path in (self._read_paths or ()) else path
 
     def _build_solid(self, part: SolidPart, name: str) -> None:
         self.open_in_sketch_mode = False
@@ -1224,7 +1221,8 @@ class BaseDrawingStudioDialog(QDialog):
         return _bgr_to_qpixmap(bgr) if bgr is not None else None
 
     def _on_analysis_setup_required(self, reason: str) -> None:
-        self._finish_worker()
+        if not self._finish_worker():
+            return
         self.lbl_status.setText(reason)
         self._update_action_states()
         choice = self._prompt_setup_required(reason)
@@ -1237,7 +1235,8 @@ class BaseDrawingStudioDialog(QDialog):
             self.analysis_finished.emit(False)
 
     def _on_analysis_failed(self, message: str) -> None:
-        self._finish_worker()
+        if not self._finish_worker():
+            return
         self.lbl_status.setText(f"Analysis failed: {message}")
         self._update_action_states()
         self.analysis_finished.emit(False)
@@ -1700,14 +1699,11 @@ class BaseDrawingStudioDialog(QDialog):
     # ------------------------------------------------------------------
 
     def save_blueprint_to(self, path: str | Path) -> Path:
-        bp = self.active_blueprint or self.source_blueprint
-        if bp is None:
-            raise ValueError("No blueprint loaded to save.")
+        """Save the drawing itself. A version (V1 to V4) is worked out again after loading: it rounds guesses, which then look like sizes."""
         sheet = self.sheet_blueprint()
-        if sheet is not None and sheet.other_parts:
-            bp = copy.deepcopy(bp)
-            bp.other_parts = sheet.other_parts
-        return bp.save(path)
+        if sheet is None:
+            raise ValueError("No blueprint loaded to save.")
+        return sheet.save(path)
 
     def _save_blueprint_dialog(self) -> None:
         if self.active_blueprint is None:
@@ -1803,7 +1799,9 @@ class BaseDrawingStudioDialog(QDialog):
                 mode="drive",
             )
             add_notches(doc, view, depth_mm)
-            doc.rebuild()
+            failed = next((s for s in doc.rebuild().feature_statuses if not s.success), None)
+            if doc.last_build.shape is None:
+                raise ValueError(failed.message if failed is not None else "the part is empty")
             return doc
 
         self._start_build(_build)
@@ -1821,7 +1819,8 @@ class BaseDrawingStudioDialog(QDialog):
         self._update_action_states()
 
     def _on_build_ok(self, doc: object) -> None:
-        self._finish_worker()
+        if not self._finish_worker():
+            return
         self.generated_document = doc  # type: ignore[assignment]
         self.lbl_status.setText("3D CAD part built successfully.")
         self._update_action_states()
@@ -1829,7 +1828,8 @@ class BaseDrawingStudioDialog(QDialog):
         self.accept()
 
     def _on_build_failed(self, message: str) -> None:
-        self._finish_worker()
+        if not self._finish_worker():
+            return
         self.lbl_status.setText(f"3D build failed: {message}")
         self._update_action_states()
         self.generation_finished.emit(False)
@@ -1871,6 +1871,8 @@ class BaseDrawingStudioDialog(QDialog):
         if bp is not None and not_understood_reason(bp):
             text = f"This sketch was not understood, so there is no part to build. {not_understood_reason(bp)}"
             text, color = f"{text} If you know what it is, click Choose Shape.", "#F06464"
+        elif bp is not None and overlapping_holes(bp):
+            text, color = "Two holes overlap, so there is no part to build. Check their diameters and the overall size.", "#F06464"
         elif bp is not None and missing_sizes(bp):
             asked = ", ".join(dict.fromkeys(m.what for m in missing_sizes(bp)))
             text, color = f"Not on the drawing: {asked}. Type it under Dimensions & Thickness before the part can be built.", "#E8B04B"

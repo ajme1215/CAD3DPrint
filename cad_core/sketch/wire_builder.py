@@ -4,20 +4,25 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from itertools import combinations
 from typing import TYPE_CHECKING
 
+from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
 from OCP.BRepBuilderAPI import (
     BRepBuilderAPI_MakeEdge,
     BRepBuilderAPI_MakeFace,
     BRepBuilderAPI_MakeWire,
 )
+from OCP.BRepExtrema import BRepExtrema_DistShapeShape
+from OCP.BRepGProp import BRepGProp
 from OCP.GC import GC_MakeArcOfCircle
+from OCP.GProp import GProp_GProps
 from OCP.GeomAPI import GeomAPI_PointsToBSpline
 from OCP.GeomAbs import GeomAbs_C2
 from OCP.ShapeFix import ShapeFix_Face
 from OCP.TColgp import TColgp_Array1OfPnt
 from OCP.TopAbs import TopAbs_REVERSED
-from OCP.TopoDS import TopoDS, TopoDS_Edge, TopoDS_Face, TopoDS_Wire
+from OCP.TopoDS import TopoDS, TopoDS_Edge, TopoDS_Face, TopoDS_Shape, TopoDS_Wire
 from OCP.gp import gp_Ax2, gp_Circ, gp_Dir, gp_Elips, gp_Pln, gp_Pnt, gp_Vec
 
 from cad_core.sketch.entities import SketchArc, SketchCircle, SketchEllipse, SketchLine, SketchSpline
@@ -283,6 +288,32 @@ def _chain_loops(segments: list[_2DEdgeSegment], tol: float = 1e-3) -> list[tupl
     return loops
 
 
+def _face_area(shape: TopoDS_Shape) -> float:
+    props = GProp_GProps()
+    BRepGProp.SurfaceProperties_s(shape, props)
+    return abs(props.Mass())
+
+
+def _refuse_crossing_loops(loops: list[tuple[TopoDS_Wire, list[tuple[float, float]]]], plane: gp_Pln) -> None:
+    """Raise if two outlines cross. OpenCascade makes a face of them that counts as valid, but its area is wrong.
+
+    Outlines that lie beside or inside each other, or that only touch, are fine.
+    """
+    boxes = [(min(xs), min(ys), max(xs), max(ys)) for xs, ys in (zip(*poly) for _, poly in loops)]
+    for i, j in combinations(range(len(loops)), 2):
+        a, b = boxes[i], boxes[j]
+        # the samples of an arc lie a little inside its true outline
+        slack = 0.02 * max(a[2] - a[0], a[3] - a[1], b[2] - b[0], b[3] - b[1])
+        if a[0] > b[2] + slack or b[0] > a[2] + slack or a[1] > b[3] + slack or b[1] > a[3] + slack:
+            continue
+        if BRepExtrema_DistShapeShape(loops[i][0], loops[j][0]).Value() > 1e-6:
+            continue
+        faces = [BRepBuilderAPI_MakeFace(plane, loops[k][0], True).Face() for k in (i, j)]
+        shared, smaller = _face_area(BRepAlgoAPI_Common(*faces).Shape()), min(map(_face_area, faces))
+        if 1e-6 * smaller < shared < (1.0 - 1e-6) * smaller:
+            raise ValueError("two outlines cross each other. Move them apart, or draw them as one outline")
+
+
 def sketch_to_faces(sketch: Sketch, plane: SketchPlane) -> list[TopoDS_Face]:
     """Solve a 2D sketch and construct planar OCCT TopoDS_Faces with inner holes."""
     solve_res = sketch.solve()
@@ -296,6 +327,9 @@ def sketch_to_faces(sketch: Sketch, plane: SketchPlane) -> list[TopoDS_Face]:
     loops = _chain_loops(segments)
     if not loops:
         raise ValueError(f"Sketch '{sketch.name}' produced no closed loops")
+
+    gp_plane = gp_Pln(plane.to_gp_ax3())
+    _refuse_crossing_loops(loops, gp_plane)
 
     # Classify containment depth: even depth -> outer profile, odd depth -> hole
     areas = [abs(_polygon_signed_area(poly)) for _, poly in loops]
@@ -316,7 +350,6 @@ def sketch_to_faces(sketch: Sketch, plane: SketchPlane) -> list[TopoDS_Face]:
             # Immediate parent is the smallest containing loop
             parents[i] = min(containing, key=lambda idx: areas[idx])
 
-    gp_plane = gp_Pln(plane.to_gp_ax3())
     faces: list[TopoDS_Face] = []
 
     for i in range(n_loops):

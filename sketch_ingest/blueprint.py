@@ -11,6 +11,7 @@ import json
 import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from itertools import combinations
 from pathlib import Path
 
 from cad_core.units import Length, Unit
@@ -528,12 +529,35 @@ def _resize_mitered_board(view: BlueprintView, local_axis: str, target_mm: float
             dim.note = "Follows from the long edge and the width"
 
 
+def _resize_circle(view: BlueprintView, diameter_mm: float) -> None:
+    """A round part has one size: width, height and radius change together, whichever of them was given."""
+    profile = view.profile
+    scale = diameter_mm / profile.width_mm if profile.width_mm > 1e-6 else 1.0
+    profile.width_mm = profile.height_mm = float(diameter_mm)
+    profile.radius_mm = 0.5 * float(diameter_mm)
+    profile.vertices_mm = [(x * scale, y * scale) for x, y in profile.vertices_mm]
+    if profile.center_mm is not None:
+        profile.center_mm = (profile.center_mm[0] * scale, profile.center_mm[1] * scale)
+    for feat in view.features:
+        feat.center_mm = (feat.center_mm[0] * scale, feat.center_mm[1] * scale)
+    for dim in view.dimensions:
+        if dim.kind in ("width", "height", "depth") and _is_profile_dimension(dim) and abs(dim.value_mm - diameter_mm) > 1e-3:
+            dim.value = round(Length.from_mm(diameter_mm).to(dim.unit), 6)
+            dim.raw_text = f"{dim.value:g} {dim.unit.value}"
+            dim.provenance = "propagated"
+            dim.check_value = dim.needs_review = False
+            dim.note = "A round part has one size"
+
+
 def _scale_view_axis(view: BlueprintView, local_axis: str, target_mm: float) -> None:
     """Proportionally scale a view's profile and feature centers along ``'x'`` or ``'y'``."""
     if target_mm <= 1e-6:
         return
     if view.profile.shape == "mitered_board":
         _resize_mitered_board(view, local_axis, target_mm)
+        return
+    if view.profile.shape == "circle":
+        _resize_circle(view, target_mm)
         return
     if local_axis == "x":
         cur = float(view.profile.width_mm)
@@ -751,7 +775,7 @@ def reconcile_multiview_dimensions(
                 )
 
         if global_axis == "overall_height" and (
-            bp.part_thickness_mm is None or bp.thickness_provenance == "inferred"
+            bp.part_thickness_mm is None or bp.thickness_provenance in ("inferred", "propagated")
         ):
             bp.part_thickness_mm = consensus_mm
             bp.thickness_provenance = "propagated"
@@ -1157,7 +1181,18 @@ def reasons_not_to_build(blueprint: DrawingBlueprint) -> list[str]:
     reason = not_understood_reason(blueprint)
     if reason:
         return [reason]
+    if overlapping_holes(blueprint):
+        return ["Two holes overlap."]
     return [f"The {what} is not known." for what in dict.fromkeys(m.what for m in missing_sizes(blueprint))]
+
+
+def overlapping_holes(blueprint: DrawingBlueprint) -> bool:
+    """Two holes of the outline that is built cross each other: one outline cannot have both."""
+    holes = [f for f in primary_view(blueprint).features if f.kind == "hole" and f.diameter_mm]
+    return any(
+        abs(a.diameter_mm - b.diameter_mm) / 2 < math.dist(a.center_mm, b.center_mm) < (a.diameter_mm + b.diameter_mm) / 2 - 1e-6  # type: ignore[operator]
+        for a, b in combinations(holes, 2)
+    )
 
 
 def measured_from_drawing(blueprint: DrawingBlueprint) -> list[str]:
