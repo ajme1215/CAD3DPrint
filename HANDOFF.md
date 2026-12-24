@@ -7,7 +7,7 @@ state, the code map, known issues and the roadmap.
 
 ## 0. Cold-start checklist
 1. Read `GEMINI.md` (hard rules) and this file.
-2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`9307 passed`** expected (~7.7k of them are the generated click matrix).
+2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`9414 passed`** expected (~7.7k of them are the generated click matrix).
    The generated sets (`test_sketch_click_matrix`, `test_sketch_random_actions`) carry the `slow` marker:
    `-m "not slow"` gives a quick check while iterating (814 tests, 7688 deselected), but the full `pytest -v` is what must pass before a commit.
    In one process the full run takes about 45 minutes, because every window a test leaves open slows the next ones. One process per
@@ -85,6 +85,21 @@ state, the code map, known issues and the roadmap.
    **Never commit to `main` or push it without the owner's approval.**
 
 ## 1. Current Status
+- **Review of everything between `main` and `named-sizes` (2026-12-24, five fresh reviewers; every fix has a test that failed first):**
+  - `e6e6bff` drawings, `1eeb4ac` lost work, `a52c6c2` export and Windows, `7ad2e79` geometry, `caabe60` window. The tests: `tests/test_*_review.py`.
+  - **The kernel can crash the program** (Shell, and Fillet on some edges). Python cannot catch that. Shell, Fillet and Chamfer now run in a small helper
+    process (`cad_core/modeling/kernel_helper.py`), which is started again after a crash and stopped after 30 seconds. In 75 crashes and 1,000 random fillets
+    the program went on. Joining, cutting and Offset still run in the program itself: no crash was seen there.
+  - Shell results are compared with the mesh that gets printed (`_is_shell`). Save and export write a new file first (`cad_core/files.py`).
+  - **Left as it is:**
+    - A fillet or chamfer on the rim of one copy in a pattern stays at that place. With another spacing it can sit on another copy. Following it needs a
+      reference to the wall of that copy.
+    - No recovery file after a crash or power cut: a new feature, so the owner's choice. The crashes found no longer need it.
+    - The export holds one body only. It now says which bodies are left out; exporting all of them is the owner's choice.
+    - A new sketch that takes the id of a deleted hidden one starts hidden.
+    - Two ways to open, preview and close a panel (`tool_mode.py` and the older half of `main_window.py`), and three small writers of size texts. Joining them is
+      a larger change without a visible gain now.
+  - **Not tried:** Windows, and the real local model since the order of its questions changed in `e6e6bff` (the form is asked before the sizes).
 - **Workspace:** `C:\Projects\CAD3DPrint` · **Remote:** `https://github.com/ajme1215/CAD3DPrint.git` (public) · branch `main`.
 - **Phases done:** Phase 1 (core CAD engine, viewer, print export), Phase 2 (paper-sketch ingestion + review dialog),
   Phase 3A (interactive 2D sketching in the main window), **Phase 3A.5 (pro sketching UX)** and the **3A.5 hand-test
@@ -256,7 +271,7 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
       `up_to_face`, revolve `axis_ref`; `FeatureBuildStatus.warning` ("Not following its face: …"); plain error
       messages (other exceptions are logged and summarised).
     - Stage 2 tools: `modeling/tool_features.py` (the feature classes), `tool_edit.py` (`ToolSession`, the open tool without GUI),
-      `copy_ops.py` (mirror / pattern moves and copies), `shell_ops.py` (checked hollowing), `measure.py`, `face_picks.py` (a
+      `copy_ops.py` (mirror / pattern moves and copies), `shell_ops.py` (checked hollowing), `kernel_helper.py` (Shell, Fillet and Chamfer in a process of their own), `measure.py`, `face_picks.py` (a
       picked face found again after a change). An offset plane is a `FaceRef` with role `"plane"`.
     - `modeling/feature_edit.py` — `SolidFeatureSession` (create / edit an Extrude or Revolve on a copy of the
       document, preview, commit = one undo step, cancel = nothing), `axis_choices`, depth-arrow math
@@ -315,7 +330,7 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
     `find_corner_top`, `read_corner_top`), `sketch_reader.py` (the two questions per view and the checks against the ink: `find_outlines`,
     `find_loops`, `match_holes`, `parse_labels`, `choose_overall_size`), `blueprint.py` (`DrawingBlueprint`, view
     reconciliation, geometry checks, `recheck_blueprint_after_edit`), `design_variants.py` (V1 to V4), `studio_render.py` (SVG),
-    `size_text.py` (typed and written sizes), `solid_parts.py`, `solid_reader.py`, `solid_builder.py` (parts that are not flat).
+    `image_files.py` (photos from any folder), `size_text.py` (typed and written sizes), `solid_parts.py`, `solid_reader.py`, `solid_builder.py` (parts that are not flat).
 - **`ui_desktop/`** — Qt 6 GUI:
   - `app.py` (entry point), `main_window.py` (`CadMainWindow`: menus / toolbars, sketch-mode state machine
     `idle` / `pick_face` / `editing`, document undo / redo), `viewport.py` (VTK viewport, picking, sketch input hooks,
@@ -335,7 +350,7 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
     pages of the same panel; `viewport.py` edge picking / hover / picked-edge highlight on the session's pick model
     (`pick_entity`, `set_picked_edges`, `hover_edge_filter`).
   - `drawing_studio_dialog.py` (Base Drawing Studio, `Ctrl+Shift+I`), `solid_form.py` (shape and sizes of a solid part), `local_ai_settings_dialog.py` (AI toggle, warning,
-    downloads), `worker_utils.py` (closing a window without killing its running thread).
+    downloads), `length_box.py` (a size that is asked for), `worker_utils.py` (closing a window without killing its running thread).
 - **`tests/`** — `test_units`, `test_sketch_solver`, `test_modeling`, `test_print_export`, `test_sketch_ingest`,
   `test_sketch_editing`, `test_ui_smoke`, `test_sketch_mode_core` (GUI-free 3A), `test_ui_sketch_mode` (offscreen 3A),
   `test_sketch_solver_core`, `test_sketch_inference_hud`, `test_sketch_modify_tools` (GUI-free 3A.5),
