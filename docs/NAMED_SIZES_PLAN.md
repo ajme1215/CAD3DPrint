@@ -1,6 +1,7 @@
 # Named sizes: change one number, the whole part follows
 
-**State: the owner has said yes; step 1 is built** (`cad_core/modeling/sizes.py`, `ui_desktop/sizes_panel.py`, `test_sizes`, `test_ui_sizes`).
+**State: the owner has said yes; steps 1 and 2 are built** (`cad_core/modeling/sizes.py` and `formulas.py`,
+`ui_desktop/sizes_panel.py`; `test_sizes`, `test_ui_sizes`, `test_formulas`).
 A fresh subagent has challenged the plan; its points are worked in.
 
 ## What the owner gets
@@ -11,7 +12,7 @@ A fresh subagent has challenged the plan; its points are worked in.
 
 ## Rules
 1. **The features keep plain lengths.** Names and formulas are stored beside them in the document: `(feature id, size) -> formula, last value`.
-2. **Formulas** know numbers, fractions (`1 1/2`), mm and inches, names, and `+ - * / ( )`. Own small parser, never Python's `eval`. `width * width` is refused.
+2. **Formulas** know numbers, fractions (`1 1/2`), mm, cm and inches, names, and `+ - * / ( )`. Own small parser, never Python's `eval`. `width * width` is refused.
    A number without a unit that is added to a length gets the unit of the part when it is typed.
 3. **Values are written only from the Sizes panel**, never in a normal rebuild. Otherwise a number typed elsewhere would be silently put back, and the
    preview of an open panel would jump.
