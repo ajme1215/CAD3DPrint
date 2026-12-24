@@ -30,10 +30,10 @@ state, the code map, known issues and the roadmap.
    PY
    ```
 4. **Current state (2026-12-24): start here.** The newest branch is **`print-tools`** (print checks, text, threads), checked out in `.claude/worktrees/overnight`. It sits on
-   `named-sizes`, which has a review of everything since `main` with its fixes (§1), and that sits on `bracket-to-stl`. **Not pushed:** `print-tools`, and
-   on `named-sizes` everything after `674f6b5`. The owner asked on 2026-12-24 to push `print-tools` as a backup if the check for photos, private
-   files and sizes from their sketches is clean. It found one thing: `e6e6bff` repeats a real rail size that is already public in `tests/test_bar_reader.py` and
-   `sketch_ingest/bar_reader.py` on `origin/named-sizes`. The push waits for the owner's answer on that. Normal push only, never `main`. See what is still
+   `named-sizes`, which has a review of everything since `main` with its fixes (§1), and that sits on `bracket-to-stl`. The branch `named-sizes` itself is not pushed
+   after `674f6b5`, but `print-tools` contains all of it. `print-tools` was pushed as a backup on 2026-12-24 with the
+   owner's OK. **Rule for pushes (owner, 2026-12-24): sizes that are already public on GitHub do not need the owner's OK again. Only photos, private files or new
+   sizes from their sketches do.** Check every unpushed commit for those first. Pushing itself still needs the owner's word; normal push only, never `main`. See what is still
    local with `git log --oneline print-tools --not --remotes=origin`. Nothing is half done: **next is what the owner reports from `docs/CLICK_TESTS.md`** (part D first), fixed before
    anything new. **Text and threads are built and reviewed too** (`docs/PRINT_TOOLS_PLAN.md` parts 2 and 3).
    **NEXT TASK after those reports: Lay Flat and Move/Rotate** (§6, Phase 3C.2; asked for by the owner on 2026-12-24, nothing of it is built). Nothing is
