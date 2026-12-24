@@ -15,6 +15,10 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import ConvexHull, QhullError, cKDTree
 
+from vtkmodules.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray
+from vtkmodules.vtkCommonCore import reference, vtkPoints
+from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData, vtkStaticCellLocator
+
 from cad_core.tessellation import PrintMesh
 
 #: How far a ledge may stick out, and how wide a ceiling between walls may be, before filament sags
@@ -25,6 +29,12 @@ ANGLE_SLACK_DEG = 1.0
 _LENGTH_SLACK_MM = 0.05
 _ON_PLATE_MM = 0.05
 _BED_SLACK_MM = 0.01
+#: Two sides of a wall are about parallel; more than this and it is a wedge, whose edge is meant to be sharp
+_WALL_ANGLE_DEG = 15.0
+_WALL_STEP_MM = 1.0  # distance of the points where the thickness is measured,
+_WALL_POINTS = 60_000  # and about how many at most: on a big part they lie farther apart
+_SAME_PLACE_STEPS = 5.0  # a narrow thin strip has few points
+_JUST_INSIDE_MM = 1e-3
 _ALONG_MM = 0.5  # distance of the points in which an edge is measured
 _ACROSS_MM = 0.7  # and an area
 
@@ -43,7 +53,7 @@ class Limits:
 
 @dataclass(frozen=True, slots=True)
 class Problem:
-    """One row for the user. ``kind``: too_big, turn, lay_down, ledge, ceiling, air."""
+    """One row for the user. ``kind``: too_big, turn, lay_down, ledge, ceiling, air, thin."""
 
     kind: str
     size_mm: float = 0.0
@@ -51,6 +61,7 @@ class Problem:
     bed_mm: tuple[float, float, float] = (0.0, 0.0, 0.0)
     turn_deg: float = 0.0
     areas: np.ndarray = field(default_factory=lambda: np.zeros((0, 3, 3)))  # triangles to mark, mm
+    points: np.ndarray = field(default_factory=lambda: np.zeros((0, 3)))  # dots to mark, mm
     lines: tuple[np.ndarray, ...] = ()  # to draw beside the part, (N, 3) each
 
     @property
@@ -77,6 +88,8 @@ def problem_text(problem: Problem, length: Callable[[float], str]) -> str:
         return f"A ceiling {size} wide between its walls has nothing under it. {support}"
     if problem.kind == "air":
         return f"This place starts in the air, with nothing under it. {support}"
+    if problem.kind == "thin":
+        return f"This wall is only about {size} thick. It may come out weak or not at all."
     raise ValueError(problem.kind)
 
 
@@ -241,3 +254,55 @@ def steep_overhangs(mesh: PrintMesh, limits: Limits) -> list[Problem]:
         elif ceiling > CEILING_MM + 2.0 * _LENGTH_SLACK_MM:
             found.append(Problem("ceiling", ceiling, areas=marks))
     return found
+
+
+# ---- Thin walls ----------------------------------------------------------------------------------------
+
+
+def _wall_points(shape: _Triangles) -> tuple[np.ndarray, np.ndarray, float]:
+    """(points on the surface, the triangle of each, their distance)."""
+    step = max(_WALL_STEP_MM, math.sqrt(float(shape.areas.sum()) / _WALL_POINTS))
+    if len(shape.areas) <= _WALL_POINTS:
+        return (*_spread(shape, step), step)
+    # so many small triangles that the middles of some of them, chosen evenly by area, do
+    chosen = np.nonzero(np.diff(np.floor(np.append(0.0, np.cumsum(shape.areas)) / step**2)) > 0)[0]
+    return shape.corners[chosen].mean(axis=1), chosen, step
+
+
+def _first_hits(mesh: PrintMesh, start: np.ndarray, end: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """For every line start-end: which share of it lies before the first triangle, and that triangle (-1: none)."""
+    points, cells, data = vtkPoints(), vtkCellArray(), vtkPolyData()
+    points.SetDataTypeToDouble()
+    points.SetData(numpy_to_vtk(np.ascontiguousarray(mesh.vertices, dtype=np.float64), deep=True))
+    threes = np.insert(np.asarray(mesh.triangles, dtype=np.int64), 0, 3, axis=1)
+    cells.ImportLegacyFormat(numpy_to_vtkIdTypeArray(np.ascontiguousarray(threes.ravel()), deep=True))
+    data.SetPoints(points)
+    data.SetPolys(cells)
+    finder = vtkStaticCellLocator()
+    finder.SetDataSet(data)
+    finder.BuildLocator()
+    share, part, cell, place, local = reference(0.0), reference(0), reference(0), [0.0] * 3, [0.0] * 3
+    shares, hit = np.full(len(start), np.inf), np.full(len(start), -1)
+    for i, (a, b) in enumerate(zip(start.tolist(), end.tolist())):
+        if finder.IntersectWithLine(a, b, 0.0, share, place, local, part, cell):
+            shares[i], hit[i] = share.get(), cell.get()
+    return shares, hit
+
+
+def thin_walls(mesh: PrintMesh, limits: Limits) -> list[Problem]:
+    """Places with less material than ``limits.wall_mm`` between two sides, the thinnest first."""
+    shape = _triangles(mesh)
+    points, of, step = _wall_points(shape)
+    into = -shape.normals[of]
+    share, hit = _first_hits(mesh, points + _JUST_INSIDE_MM * into, points + (_JUST_INSIDE_MM + limits.wall_mm) * into)
+    thick = _JUST_INSIDE_MM + share * limits.wall_mm
+    faces_it = np.einsum("ij,ij->i", into, shape.normals[hit]) >= math.cos(math.radians(_WALL_ANGLE_DEG))
+    thin = (hit >= 0) & faces_it & (thick < limits.wall_mm - _LENGTH_SLACK_MM)
+    if not thin.any():
+        return []
+    points, thick = points[thin], thick[thin]
+    # points close to each other, also those on the two sides of the wall, are one place
+    near = cKDTree(points).query_pairs(max(_SAME_PLACE_STEPS * step, 1.2 * limits.wall_mm), output_type="ndarray")
+    place = _joined(near, len(points))
+    found = [Problem("thin", float(thick[place == p].min()), points=points[place == p]) for p in np.unique(place)]
+    return sorted(found, key=lambda problem: problem.size_mm)

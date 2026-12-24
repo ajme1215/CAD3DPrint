@@ -27,7 +27,7 @@ from cad_core.modeling.tool_features import ShellFeature
 from cad_core.sketch.solver import Sketch
 from cad_core.tessellation import PrintMesh
 from cad_core.units import Angle
-from print_export.print_checks import Limits, problem_text, steep_overhangs, too_big
+from print_export.print_checks import Limits, problem_text, steep_overhangs, thin_walls, too_big
 from tests.test_kernel_review import PICKED, Part, face_pick, mm
 
 LIMITS = Limits()
@@ -209,6 +209,95 @@ def test_a_part_that_fits_in_no_way_says_the_sizes_and_shows_the_printer():
     assert box.mean(axis=0)[:2] == pytest.approx([150, 125], abs=0.1)  # around the part
 
 
+# ---- Thin walls ----------------------------------------------------------------------------------------
+
+
+def _rib(thick) -> Part:
+    p = _box(80, 20, 3)
+    p.block(3, 20, rects=[(0, 10, 80, thick)])
+    return p
+
+
+def _tube(outer, inner) -> Part:
+    p = Part()
+    p.block(0, 20, circles=[(0, 0, outer)])
+    return _cut(p, 20, 20, circles=[(0, 0, inner)])
+
+
+def _wedge(degrees) -> Part:
+    p = Part()
+    p.block(0, 20, outline=[(0, 0), (20, -20 * math.tan(math.radians(degrees / 2))), (20, 20 * math.tan(math.radians(degrees / 2)))])
+    return p
+
+
+def _two_holes(between, turn=0.0) -> Part:
+    a, half = math.radians(turn), 0.5 * (3 + between)
+    x, y = half * math.cos(a), half * math.sin(a)
+    return _cut(_box(), 10, 10, circles=[(15 + x, 10 + y, 1.5), (15 - x, 10 - y, 1.5)])
+
+
+@pytest.mark.parametrize("part, thick", [
+    (lambda: _rib(0.6), 0.6),
+    (lambda: _rib(0.7), 0.7),
+    (lambda: _tube(10, 9.5), 0.5),
+    (lambda: _cut(_box(200, 200, 10), 10, 9.5, rects=[(90, 90, 20, 20)]), 0.5),
+    (lambda: _two_holes(0.5), 0.5),
+    (lambda: _cut(_box(), 10, 10, circles=[(1.9, 10, 1.5)]), 0.4),
+    (lambda: _side_view([(0, 0), (30, 0), (30, 3), (15.9, 3), (15.35, 13), (14.65, 13), (14.1, 3), (0, 3)]), 0.7),
+], ids=["rib 0.6", "rib 0.7", "tube", "pocket floor", "between holes", "hole to outside", "tapered rib"])
+def test_a_thin_wall_is_one_row(part, thick):
+    mesh = _mesh(part())
+    (found,) = thin_walls(mesh, LIMITS)
+    assert found.size_mm == pytest.approx(thick, abs=0.1) and "thick" in _text(found)
+    low, high = mesh.vertices.min(axis=0) - 1e-6, mesh.vertices.max(axis=0) + 1e-6
+    assert len(found.points) and np.all((found.points >= low) & (found.points <= high))
+
+
+@pytest.mark.parametrize("part", [
+    lambda: _box(),
+    lambda: _rib(0.8),
+    lambda: _tube(40, 39.2),
+    lambda: _wedge(30),
+    lambda: _bottom(FilletFeature, 3),
+    lambda: _bottom(ChamferFeature, 3),
+    lambda: _hole_from_below(HoleType.COUNTERSINK, 3.4, csk_diameter=6.92),
+    lambda: _two_holes(0.9),
+    lambda: BRepPrimAPI_MakeSphere(10.0).Shape(),
+    lambda: BRepPrimAPI_MakeCone(5.0, 0.0, 20.0).Shape(),
+], ids=["box", "rib 0.8", "round wall 0.8", "wedge 30", "fillet", "chamfer", "countersink", "holes 0.9 apart", "ball", "cone tip"])
+def test_good_walls_have_no_row(part):
+    assert thin_walls(_mesh(part()), LIMITS) == []
+
+
+def test_a_very_sharp_edge_is_too_thin_and_listed():
+    assert len(thin_walls(_mesh(_wedge(10)), LIMITS)) == 1
+
+
+def test_only_the_thin_place_is_marked():
+    """Marking whole triangles coloured a 200 x 200 mm plate for a pocket of 20 x 20 mm."""
+    (found,) = thin_walls(_mesh(_cut(_box(200, 200, 10), 10, 9.5, rects=[(90, 90, 20, 20)])), LIMITS)
+    assert found.points[:, :2].min() >= 90 - 1e-6 and found.points[:, :2].max() <= 110 + 1e-6
+    assert np.ptp(found.points[:, 0]) > 15 and np.ptp(found.points[:, 1]) > 15  # all of the floor
+
+
+def test_two_thin_places_are_two_rows():
+    p = _cut(_box(60, 20, 10), 10, 9.5, rects=[(5, 5, 10, 10)])
+    p = _cut(p, 10, 9.7, rects=[(40, 5, 10, 10)])
+    found = thin_walls(_mesh(p), LIMITS)
+    assert sorted(round(f.size_mm, 2) for f in found) == [0.3, 0.5]
+
+
+@pytest.mark.parametrize("turn", [0, 7, 23, 41, 58, 73, 89])
+def test_holes_close_together_are_found_whichever_way_they_lie(turn):
+    assert len(thin_walls(_mesh(_two_holes(0.6, turn)), LIMITS)) == 1
+    assert thin_walls(_mesh(_two_holes(0.9, turn)), LIMITS) == []
+
+
+def test_the_wall_limit_can_be_changed():
+    assert thin_walls(_mesh(_rib(0.6)), Limits(wall_mm=0.4)) == []
+    assert thin_walls(_mesh(_rib(1.5)), Limits(wall_mm=2.0))
+
+
 def test_the_checks_are_fast_on_a_big_mesh():
     n = 330
     u, v = np.meshgrid(np.linspace(0, 1, n), np.linspace(0, 1, n), indexing="ij")
@@ -219,4 +308,5 @@ def test_the_checks_are_fast_on_a_big_mesh():
     start = time.perf_counter()
     steep_overhangs(mesh, LIMITS)
     too_big(mesh, LIMITS)
+    thin_walls(mesh, LIMITS)
     assert time.perf_counter() - start < 3.0
