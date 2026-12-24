@@ -7,7 +7,7 @@ state, the code map, known issues and the roadmap.
 
 ## 0. Cold-start checklist
 1. Read `GEMINI.md` (hard rules) and this file.
-2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`9274 passed`** expected (~7.7k of them are the generated click matrix).
+2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`9307 passed`** expected (~7.7k of them are the generated click matrix).
    The generated sets (`test_sketch_click_matrix`, `test_sketch_random_actions`) carry the `slow` marker:
    `-m "not slow"` gives a quick check while iterating (814 tests, 7688 deselected), but the full `pytest -v` is what must pass before a commit.
    In one process the full run takes about 45 minutes, because every window a test leaves open slows the next ones. One process per
@@ -159,11 +159,14 @@ state, the code map, known issues and the roadmap.
   - Known: the 8B model takes a bushing with a rim for a bent bracket, and mixes up a corner edge and the middle of a face.
   - To add a shape: `BUILDABLE_KINDS`, `_SIZES`, `_CHOICES` and `fit_problems` in `solid_parts.py`, a function in `solid_builder._BUILDERS`, a row in
     `PARTS` of `test_solid_builder`.
-- **Named sizes** (branch `named-sizes`, `docs/NAMED_SIZES_PLAN.md`; tests `test_sizes`, `test_formulas`, `test_size_links`, `test_ui_sizes`):
+- **Named sizes** (branch `named-sizes`, `docs/NAMED_SIZES_PLAN.md`; tests `test_sizes`, `test_formulas`, `test_size_links`, `test_ui_sizes`, `test_named_sizes_review`):
   - `cad_core/modeling/sizes.py` lists every length and changes them all or nothing, on a copy first. `formulas.py` is a small parser of its own; no
     text is run as code. `size_links.py` holds names and links beside the features, in `PartDocument.size_links`, saved as `"sizes"` only if there are any.
   - Lengths are written only from the Sizes panel (`CadMainWindow._edit_sizes`), never by a rebuild. `_commit_document` calls `reconcile`: a length typed
     somewhere else wins, its link ends and is kept as "was ..." so it can come back. `load_document` calls `check_opened`; a file never changes lengths.
+  - `reconcile` also ends the link of a length that does nothing now (the depth of a through hole). Undo keeps the `SizeLinks` object itself; files keep
+    text, so `parse_formula` refuses a formula that would not read back the same (`read_formula`).
+  - Not done: formulas typed outside the panel, angles, counts. A change rebuilds the part twice (once on a copy): 1.3 s with 62 features.
   - Every place that edits lengths has to go through `_commit_document`, or a link stays although its number was typed over.
 - **First click test of the bracket** (owner, 2026-12-23; tests in `test_hole_fit` and `test_ui_solid_form`):
   - `cad_core/modeling/hole_fit.py` checks every hole of every part at each rebuild. If it touches or crosses an edge, breaks out at the side, goes through
@@ -191,7 +194,7 @@ state, the code map, known issues and the roadmap.
   when two looks of the model agree and they fit one drawing scale; everything else is flagged as not written. 3D drawings
   (`is_drawn_at_an_angle`) only get their sizes listed. Leg and front view read live with 8B; the small frame has no readable sizes.
   Details, limits and click test: `docs/OVERNIGHT.md`.
-- **Tests:** **`9274 passed`** on `bracket-to-stl` (`test_sizes`, `test_formulas`, `test_size_links`, `test_ui_sizes`, `test_hole_fit`, `test_rim_review`, `test_solid_reading_checks`, `test_solid_form_review`, `test_solid_history_review`, `test_solid_reading`, `test_solid_builder`, `test_ui_solid_form`, `test_extrude_to_point`; made-up
+- **Tests:** **`9307 passed`** on `bracket-to-stl` (`test_sizes`, `test_formulas`, `test_size_links`, `test_ui_sizes`, `test_named_sizes_review`, `test_hole_fit`, `test_rim_review`, `test_solid_reading_checks`, `test_solid_form_review`, `test_solid_history_review`, `test_solid_reading`, `test_solid_builder`, `test_ui_solid_form`, `test_extrude_to_point`; made-up
   sheets in `tests/solid_sheets.py`). **`8594 passed`** on `tools-hand-test-fixes` (`test_model_picking`). **`8572 passed`** on `sketch-reading-frame-leg-front` (`test_panel_reader`). **`8557 passed`** on `cad-stage-2` (2026-12-22, Linux; stage 2 tools: `test_tools_core`, `test_tools_ui`). **`8506 passed`** on `text-reading-fixes` (2026-12-22, Linux). **8502 tests** on `holes-and-edges`, the merge of run 2 with the drawing studio work (2026-12-22, Linux: 8499 passed, the 3 known OCR
   photo tests failed as before; not run on Windows).
   **8356 tests** after the desk top reader, the Wayland start fix (`use_x11_for_the_3d_view` in `ui_desktop/app.py`: VTK needs X11
