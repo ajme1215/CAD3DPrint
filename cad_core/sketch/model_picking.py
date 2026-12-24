@@ -21,6 +21,7 @@ _LOOK_AROUND_PX = ((0.0, 0.0), (0.5, 0.0), (-0.5, 0.0), (0.0, 0.5), (0.0, -0.5))
 _SAME_PLACE_PX = 1.0
 #: The mesh of a round face may lie this much (mm) in front of its exact edge
 _MESH_SLACK_MM = 0.1
+_NEAR_MM = 0.01
 
 
 def _first_hit(mesh: DisplayMesh, camera: CameraState, x: float, y: float) -> tuple[int, float, np.ndarray] | None:
@@ -81,20 +82,31 @@ def pick_edge(
     fwd, right, up = camera.basis()
     rel = np.asarray(mesh.edge_points, dtype=np.float64) - np.asarray(camera.position, dtype=np.float64)
     depth = rel @ fwd
-    if camera.parallel:
-        px_per_mm = np.full(len(rel), camera.height_px / (2.0 * camera.parallel_scale))
-    else:
-        half = math.tan(math.radians(camera.view_angle_deg) / 2.0)
-        px_per_mm = camera.height_px / (2.0 * half * np.maximum(depth, 1e-9))
-    screen = np.stack([rel @ right, rel @ up], axis=1) * px_per_mm[:, None]
-    screen += np.array([camera.width_px / 2.0 - float(x), camera.height_px / 2.0 - float(y)])
-    first, second = mesh.edge_lines[:, 0], mesh.edge_lines[:, 1]
-    p, d = screen[first], screen[second] - screen[first]
+    a, b = rel[mesh.edge_lines[:, 0]], rel[mesh.edge_lines[:, 1]]
+    da, db = depth[mesh.edge_lines[:, 0]], depth[mesh.edge_lines[:, 1]]
+    if not camera.parallel:  # a line that runs past the eye is cut off just in front of it
+        ahead = np.maximum(da, db) > _NEAR_MM
+        t = np.where(ahead, (_NEAR_MM - da) / np.where(da == db, 1.0, db - da), 0.0)[:, None]
+        at_near = a + t * (b - a)
+        a, b = np.where((ahead & (da < _NEAR_MM))[:, None], at_near, a), np.where((ahead & (db < _NEAR_MM))[:, None], at_near, b)
+        da, db = a @ fwd, b @ fwd
+
+    def on_screen(points: np.ndarray, away: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        if camera.parallel:
+            px_per_mm = np.full(len(points), camera.height_px / (2.0 * camera.parallel_scale))
+        else:
+            half = math.tan(math.radians(camera.view_angle_deg) / 2.0)
+            px_per_mm = camera.height_px / (2.0 * half * np.maximum(away, 1e-9))
+        screen = np.stack([points @ right, points @ up], axis=1) * px_per_mm[:, None]
+        return screen + np.array([camera.width_px / 2.0 - float(x), camera.height_px / 2.0 - float(y)]), px_per_mm
+
+    (p, scale_a), (q, scale_b) = on_screen(a, da), on_screen(b, db)
+    d = q - p
     size = np.einsum("ij,ij->i", d, d)
     f = np.clip(-np.einsum("ij,ij->i", p, d) / np.where(size > 0.0, size, 1.0), 0.0, 1.0)
     gap = np.linalg.norm(p + f[:, None] * d, axis=1)
     if not camera.parallel:
-        gap = np.where((depth[first] > 0.0) & (depth[second] > 0.0), gap, np.inf)
+        gap = np.where(ahead, gap, np.inf)
     tried: set[int] = set()
     best: tuple[int, Vec3] | None = None
     best_depth, reach = math.inf, float(tol_px)
@@ -106,10 +118,10 @@ def pick_edge(
             continue
         tried.add(edge)
         # the place on the screen back to the place on the edge (perspective)
-        wa, wb = px_per_mm[first[i]], px_per_mm[second[i]]
+        wa, wb = scale_a[i], scale_b[i]
         k = f[i] * wb / (f[i] * wb + (1.0 - f[i]) * wa)
-        point = (1.0 - k) * mesh.edge_points[first[i]] + k * mesh.edge_points[second[i]]
-        away = (1.0 - k) * depth[first[i]] + k * depth[second[i]]
+        point = np.asarray(camera.position, dtype=np.float64) + (1.0 - k) * a[i] + k * b[i]
+        away = (1.0 - k) * da[i] + k * db[i]
         if away < best_depth - _MESH_SLACK_MM and (see_through or _is_seen(mesh, camera, point)):
             if best is None:
                 reach = min(reach, float(gap[i]) + _SAME_PLACE_PX)

@@ -17,13 +17,12 @@ from pathlib import Path
 import cv2
 import numpy as np
 from PySide6.QtCore import QCoreApplication, QPoint, QRectF, QSettings, QThread, Qt, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QTransform, QValidator
+from PySide6.QtGui import QBrush, QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QTransform
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
-    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QFrame,
@@ -86,6 +85,7 @@ from sketch_ingest.size_text import typed_size_mm
 from sketch_ingest.solid_builder import build_solid_part
 from sketch_ingest.solid_parts import FLAT_PART, SolidPart
 from sketch_ingest.studio_render import _fmt_len as _fmt_len_short
+from ui_desktop.length_box import LengthBox
 from ui_desktop.local_ai_settings_dialog import LocalAiSettingsDialog
 from ui_desktop.solid_form import BUILD, CANCEL, SolidFormFn, SolidPartDialog
 from ui_desktop.worker_utils import release_worker
@@ -124,57 +124,6 @@ _VARIANT_SUBTITLES = {
 def _parse_length_mm(text: str, unit: Unit) -> float | None:
     """A typed size in mm; plain numbers are in ``unit``, and ``54 3/4``, ``3/4"`` or ``19 mm`` work too."""
     return typed_size_mm(text, unit.value)
-
-
-class _LengthBox(QDoubleSpinBox):
-    """Size box that always holds mm but shows and reads the drawing's unit, fractions of an inch included."""
-
-    def __init__(self, missing_text: Callable[[Unit], str], parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self._unit = Unit.MM
-        self._missing_text = missing_text
-        self.lineEdit().setPlaceholderText("Type the size, for example 5")
-        self.setDecimals(4)
-        self.setRange(0.0, 2000.0)
-        # Only a finished number counts, not every digit while typing "20"
-        self.setKeyboardTracking(False)
-        self.set_unit(Unit.MM)
-
-    def set_unit(self, unit: Unit) -> None:
-        self._unit = unit
-        self.setSingleStep(25.4 / 16.0 if unit == Unit.INCH else 1.0)
-        self.setSpecialValueText(self._missing_text(unit))
-        self.setValue(self.value())  # show it in the new unit
-
-    def setValue(self, value: float) -> None:  # noqa: N802 (Qt name)
-        super().setValue(value)
-        self._empty_if_missing()
-
-    def _empty_if_missing(self) -> None:
-        """While the box is in use, the sentence about the missing size makes room: digits typed into it were lost."""
-        if self.hasFocus() and self.value() == self.minimum():
-            self.lineEdit().clear()
-
-    def focusInEvent(self, event) -> None:  # noqa: N802 (Qt name)
-        super().focusInEvent(event)
-        self._empty_if_missing()
-
-    def focusOutEvent(self, event) -> None:  # noqa: N802 (Qt name)
-        super().focusOutEvent(event)
-        if self.value() == self.minimum():
-            self.setValue(self.value())  # left empty: say again what will happen
-
-    def textFromValue(self, value: float) -> str:  # noqa: N802 (Qt name)
-        return _fmt_len_short(value, self._unit)
-
-    def valueFromText(self, text: str) -> float:  # noqa: N802
-        value = _parse_length_mm(text, self._unit)
-        return self.value() if value is None else value
-
-    def validate(self, text: str, pos: int) -> object:
-        value = _parse_length_mm(text, self._unit)
-        ok = value is not None and self.minimum() <= value <= self.maximum()
-        return (QValidator.State.Acceptable if ok else QValidator.State.Intermediate, text, pos)
 
 
 def _btn_text(text: str) -> str:
@@ -842,7 +791,7 @@ class BaseDrawingStudioDialog(QDialog):
         dim_vbox = QVBoxLayout(dim_tab)
         thick_form = QFormLayout()
         thick_row = QHBoxLayout()
-        self.spin_thickness = _LengthBox(lambda _unit: "Not on the drawing: type it here", dim_tab)
+        self.spin_thickness = LengthBox(lambda _unit: "Not on the drawing: type it here", dim_tab)
         self.spin_thickness.valueChanged.connect(self._on_thickness_edited)
         self.cmb_unit = QComboBox(dim_tab)
         self.cmb_unit.addItem("mm", Unit.MM.value)
@@ -853,7 +802,7 @@ class BaseDrawingStudioDialog(QDialog):
         thick_row.addWidget(self.cmb_unit)
         thick_form.addRow("Part Thickness:", thick_row)
         self.lbl_notch_depth = QLabel("Notch Depth:", dim_tab)
-        self.spin_notch_depth = _LengthBox(lambda _unit: "Not on the drawing: notches are marked, not cut", dim_tab)
+        self.spin_notch_depth = LengthBox(lambda _unit: "Not on the drawing: notches are marked, not cut", dim_tab)
         self.spin_notch_depth.valueChanged.connect(self._on_notch_depth_edited)
         thick_form.addRow(self.lbl_notch_depth, self.spin_notch_depth)
         dim_vbox.addLayout(thick_form)

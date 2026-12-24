@@ -57,8 +57,7 @@ from cad_core.modeling.features import (
     SketchFeature,
 )
 from cad_core.modeling.hole_ops import hole_centers
-from cad_core.modeling import hole_standards
-from cad_core.modeling.hole_standards import FITS, preset_matches
+from cad_core.modeling.hole_standards import FITS, size_label
 from cad_core.modeling.operations import inspect_edge, inspect_face
 from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.references import FaceRef
@@ -1102,7 +1101,9 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
             self.document.units.display_unit = unit
             self.viewport.set_unit(unit)
             self.inspector.set_document_units(self.document.units)
-            self.feature_tree.refresh(self.document, self._last_build)
+            self.feature_tree.refresh(
+                self.document, self._last_build, hidden_bodies=self.hidden_bodies, hidden_sketches=self.hidden_sketches
+            )
             self._refresh_sizes()
             if self._last_build and self._last_build.metrics:
                 m = self._last_build.metrics
@@ -1187,6 +1188,12 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
     def _export_dialog(self, fmt: str) -> None:
         if self._last_build is None or self._last_build.shape is None:
             QMessageBox.warning(self, "Export", "No solid geometry available to export.")
+            return
+        wrong = {s.feature_id for s in self._last_build.feature_statuses if not s.success and not s.skipped}
+        failed = [f.name for f in self.document.features if f.id in wrong]
+        if failed and QMessageBox.question(
+            self, "Export", f"These steps failed, so what they make is not in the file:\n{', '.join(failed)}\n\nExport anyway?"
+        ) != QMessageBox.StandardButton.Yes:
             return
         slug = self.document.name.lower().replace(" ", "_")
         ext_map = {
@@ -3004,7 +3011,7 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
                 positions=self._hole_positions_text(session),
                 can_place=session.is_new,
                 has_placement=session.placement is not None,
-                custom_note=self._hole_custom_note(f, session),
+                custom_note=self._hole_custom_note(session),
                 note=note,
             )
             return
@@ -3023,7 +3030,7 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         self._pick_model_loaded = True
         self._run2_saved_pick_mode = vp._selection_mode
         try:
-            shape = self._pick_shape(session)
+            shape = session.pick_shape()
             mesh = tessellate_shape(shape)[0] if shape is not None else None
         except Exception:
             log_handled_exception("Pick model tessellation failed")
@@ -3043,27 +3050,12 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
 
     @staticmethod
     def _pickable_edges(session: SolidFeatureSession) -> frozenset[int] | None:
-        """Edges of the pick model a fillet / chamfer can use (slice S3: ``pickable_edge_indices()``; no seams), or
-        None (every edge) when the session cannot tell."""
-        pickable = getattr(session, "pickable_edge_indices", None)
-        if not callable(pickable):
-            return None
+        """Edges of the pick model a fillet / chamfer can use (no seams), or None (every edge) when that fails."""
         try:
-            return frozenset(int(e) for e in pickable())
+            return frozenset(session.pickable_edge_indices())
         except Exception:
             log_handled_exception("Fillet / chamfer: listing the pickable edges failed")
             return None
-
-    @staticmethod
-    def _pick_shape(session: SolidFeatureSession):
-        """The shape the user picks on while the panel is open: the session's ``pick_shape()`` (slice S3: the
-        feature's own body for an edited feature on another body), else ``pick_build().shape``."""
-        ps = getattr(session, "pick_shape", None)
-        if callable(ps):
-            return ps()
-        if ps is not None:
-            return ps
-        return session.pick_build().shape
 
     def _restore_document_model(self) -> None:
         """Put the document's model back after a hole / fillet / chamfer panel (its mesh was kept)."""
@@ -3083,17 +3075,10 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         self._apply_body_visibility()
 
     def _hole_count(self, session: SolidFeatureSession) -> int:
-        if session.placement is not None:
-            return len(session.centers_uv())
-        helper = getattr(session, "hole_count", None)  # slice S3 may add it
-        if callable(helper):
-            try:
-                return int(helper())
-            except Exception:
-                log_handled_exception("Hole: counting the holes failed")
         try:
-            return len(hole_centers(session.sketch_feature())) if session.sketch_id else 0
+            return session.hole_count()
         except Exception:
+            log_handled_exception("Hole: counting the holes failed")
             return 0
 
     @staticmethod
@@ -3114,26 +3099,13 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         return f"{name}: {self._holes_text(self._hole_count(session))}"
 
     @staticmethod
-    def _hole_custom_note(f: HoleFeature, session: SolidFeatureSession | None = None) -> str:
-        """The panel's "Custom" note: "" while the dimensions are exactly the recorded preset's (the session's
-        ``preset_state()`` when it has one: (size, fit) or None for Custom)."""
-        state = getattr(session, "preset_state", None)
-        if callable(state):
-            try:
-                on_preset = state() is not None
-            except Exception:
-                on_preset = bool(f.size and f.fit and preset_matches(f))
-        else:
-            on_preset = bool(f.size and f.fit and preset_matches(f))
-        if on_preset:
+    def _hole_custom_note(session: SolidFeatureSession) -> str:
+        """The panel's "Custom" note: "" while the dimensions are exactly the recorded preset's."""
+        if session.preset_state() is not None:
             return ""
+        f = session.feature
         if f.size and f.fit:
-            label = getattr(hole_standards, "size_label", None)  # S1: "M3 clearance (normal)"
-            try:
-                what = label(f.size, f.fit) if callable(label) else ""
-            except Exception:
-                what = ""
-            what = what or f"{f.size} {FITS.get(f.fit, f.fit).lower()}"
+            what = size_label(f.size, f.fit)
             return f"Custom: the dimensions differ from {what} (choose a size or fit to apply it again)."
         return "Custom dimensions (no preset)."
 
@@ -3156,15 +3128,12 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
 
     @staticmethod
     def _session_missing_input(session: SolidFeatureSession) -> str:
-        """The session's own "missing input" message (slice S3: ``missing_input()``), else ""."""
-        missing = getattr(session, "missing_input", None)
-        if not callable(missing):
-            return ""
+        """What still has to be picked, or ""."""
         try:
-            msg = missing()
+            return session.missing_input()
         except Exception:
+            log_handled_exception("Listing what is still to be picked failed")
             return ""
-        return msg if isinstance(msg, str) else ""
 
     def _run2_prompt(self, session: SolidFeatureSession) -> str:
         if session.kind == "hole":
@@ -3195,7 +3164,7 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         if session.kind == "hole":
             panel.set_positions(self._hole_positions_text(session), has_placement=session.placement is not None)
             panel.set_position_buttons(can_remove=bool(session.centers_uv()))
-            panel.set_custom_note(self._hole_custom_note(session.feature, session))
+            panel.set_custom_note(self._hole_custom_note(session))
             return
         panel.set_edges(session.edge_labels())
         try:
@@ -3220,7 +3189,7 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         session = self.feature_session
         if self.sketch_state != "feature" or session is None or session.kind != "hole" or not session.is_new:
             return False
-        if self._pick_shape(session) is None:
+        if session.pick_shape() is None:
             self._status_label.setText("Hole: there is no solid to put holes on.")
             return False
         self.hole_picking_face = True
@@ -3353,9 +3322,9 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
             session.apply_preset(size, fit)
         except KeyError as exc:
             self._status_label.setText(f"Hole: {exc.args[0] if exc.args else exc}")
-            self.feature_panel.refresh_hole_fields(session.feature, self._hole_custom_note(session.feature, session))
+            self.feature_panel.refresh_hole_fields(session.feature, self._hole_custom_note(session))
             return False
-        self.feature_panel.refresh_hole_fields(session.feature, self._hole_custom_note(session.feature, session))
+        self.feature_panel.refresh_hole_fields(session.feature, self._hole_custom_note(session))
         self.feature_panel.schedule_preview()
         self._status_label.setText(f"Hole: {size} {FITS.get(fit, fit).lower()} applied.")
         return True
@@ -3374,7 +3343,7 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         if vals:
             session.set_fields(**vals)
         session.set_fields(hole_type=hole_type)
-        self.feature_panel.refresh_hole_fields(session.feature, self._hole_custom_note(session.feature, session))
+        self.feature_panel.refresh_hole_fields(session.feature, self._hole_custom_note(session))
         self.feature_panel.schedule_preview()
 
     # -- fillet / chamfer edges --------------------------------------------------------------------------------

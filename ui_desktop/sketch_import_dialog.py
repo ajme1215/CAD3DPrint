@@ -76,6 +76,7 @@ from sketch_ingest.editing import (
     step_allows_hv,
     step_snaps_to_endpoints,
 )
+from ui_desktop.length_box import LengthBox
 
 
 _ACTIVE_THREADS: set[QThread] = set()
@@ -819,12 +820,7 @@ class SketchImportDialog(QDialog):
         self._cmb_unit.addItem("in", Unit.INCH.value)
         cfg_form.addRow("Default Unit:", self._cmb_unit)
 
-        self._spin_depth = QDoubleSpinBox(cfg_box)
-        self._spin_depth.setRange(0.0, 2000.0)
-        self._spin_depth.setDecimals(2)
-        self._spin_depth.setSpecialValueText("Type the thickness")
-        self._spin_depth.setValue(0.0)
-        self._spin_depth.setSuffix(" mm")
+        self._spin_depth = LengthBox(lambda _unit: "Type the thickness", cfg_box)
         cfg_form.addRow("Extrude Depth:", self._spin_depth)
 
         right_vbox.addWidget(cfg_box)
