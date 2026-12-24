@@ -90,10 +90,10 @@ def problem_text(problem: Problem, length: Callable[[float], str]) -> str:
         return f"Fits if turned about {abs(problem.turn_deg):g} degrees{way} on the plate, seen from above."
     if problem.kind in ("lay_down", "too_big"):
         part, bed = (" x ".join(length(v) for v in sizes) for sizes in (problem.part_mm, problem.bed_mm))
-        what = f"The part is {part}, the printer has room for {bed}."
+        what = f"the part is {part}, the printer has room for {bed}."
         if problem.kind == "lay_down":
-            return f"Too big as it stands: {what} Laid on another side it fits."
-        return f"Too big: it does not fit, neither turned nor laid on another side. {what} Make it smaller or in two parts."
+            return f"Too big as it stands: {what} Laid on another side it fits, if need be turned on the plate."
+        return f"Too big, also when turned or laid on another side: {what} It does not fit. Make it smaller or in two parts."
     if problem.kind == "ledge":
         return f"A steep overhang sticks out {size} with nothing under it. {support}"
     if problem.kind == "ceiling":

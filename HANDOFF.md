@@ -7,7 +7,7 @@ state, the code map, known issues and the roadmap.
 
 ## 0. Cold-start checklist
 1. Read `GEMINI.md` (hard rules) and this file.
-2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`9414 passed`** expected (~7.7k of them are the generated click matrix).
+2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`9555 passed`** expected (~7.7k of them are the generated click matrix).
    The generated sets (`test_sketch_click_matrix`, `test_sketch_random_actions`) carry the `slow` marker:
    `-m "not slow"` gives a quick check while iterating (814 tests, 7688 deselected), but the full `pytest -v` is what must pass before a commit.
    In one process the full run takes about 45 minutes, because every window a test leaves open slows the next ones. One process per
@@ -29,9 +29,11 @@ state, the code map, known issues and the roadmap.
    print([(d.kind, d.raw_text, d.provenance) for v in b.views for d in v.dimensions])
    PY
    ```
-4. **Current state (2026-12-24): start here.** The newest branch is **`named-sizes`**, checked out in `.claude/worktrees/overnight`. It sits on
-   `bracket-to-stl` and contains all the branches below. Both are on GitHub as a backup. Nothing is half done: **next is what the owner reports from
-   `docs/CLICK_TESTS.md`**, fixed before anything new. It is **not merged into `main`**; merging needs the owner's OK. The main project folder
+4. **Current state (2026-12-24): start here.** The newest branch is **`print-tools`** (print checks), checked out in `.claude/worktrees/overnight`. It sits on
+   `named-sizes`, which has a review of everything since `main` with its fixes (§1), and that sits on `bracket-to-stl`. **Not pushed:** `print-tools`, and
+   on `named-sizes` everything after `674f6b5`. Nothing is half done: **next is what the owner reports from `docs/CLICK_TESTS.md`** (part D first), fixed before
+   anything new. **Text and threads (`docs/PRINT_TOOLS_PLAN.md` parts 2 and 3) start only after the owner has tested the print checks.** Nothing is
+   **merged into `main`**; merging needs the owner's OK. The main project folder
    is still on the older `holes-and-edges`. The worktree has no venv of its own: run `../../../.venv/bin/python` from there.
    - **Test copy:** the owner runs the app only from `.claude/worktrees/test` (detached; start:
      `cd ~/Projects/CAD3DPrint/.claude/worktrees/test && ../../../.venv/bin/python -m ui_desktop.app`). Move it to a new commit
@@ -85,6 +87,12 @@ state, the code map, known issues and the roadmap.
    **Never commit to `main` or push it without the owner's approval.**
 
 ## 1. Current Status
+- **Print checks (2026-12-24, branch `print-tools`):** Tools > **Check for Printing**. Too big for the printer, steep overhangs, thin walls, round holes too small.
+  Every place is a row in plain words and is marked on the part. Rules, limits, what is not checked, and what two fresh reviewers changed:
+  `docs/PRINT_TOOLS_PLAN.md` part 1. Tests: `tests/test_print_checks.py`, `tests/test_print_check_panel.py`.
+  - **Chosen without asking:** common limits (220 x 220 x 250 mm, 0.8 mm, 45 degrees, 1.5 mm), remembered on the computer and not in the project; export is not
+    blocked; the panel never says "ready to print"; no button on the toolbar, because it pushed the STEP export off it.
+  - **Not tried:** Windows, and a real print to compare with.
 - **Review of everything between `main` and `named-sizes` (2026-12-24, five fresh reviewers; every fix has a test that failed first):**
   - `e6e6bff` drawings, `1eeb4ac` lost work, `a52c6c2` export and Windows, `7ad2e79` geometry, `caabe60` window. The tests: `tests/test_*_review.py`.
   - **The kernel can crash the program** (Shell, and Fillet on some edges). Python cannot catch that. Shell, Fillet and Chamfer now run in a small helper
@@ -320,6 +328,9 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
       then pick, with prompt text), `valid_constraints` / `valid_dimensions` for a selection, hover descriptions.
   - `tessellation.py` (B-Rep → mesh), `sample_parts.py` (built-in mounting bracket).
 - **`print_export/`** — `validation.py` (watertight / manifold / volume checks), `exporters.py` (`.3mf`, `.stl`, `.step`).
+  `print_checks.py`: what is hard to print (numbers in, `Problem`s with their places out, `problem_text` for the words). Shown by
+  `ui_desktop/print_check_panel.py`; the marks are `set_print_marks` / `set_lit_marks` in `viewport.py`; `check_for_printing` in `main_window.py` ties them together
+  and `_forget_print_check` drops an old result.
 - **`sketch_ingest/`** — Phase 2 paper-sketch pipeline: `contracts.py` (dataclasses), `preprocess.py`, `vectorizer.py`,
   `label_ocr.py` (label blobs, crop variants, glyph-shape digit check, batched Tesseract), `ocr_dimensions.py`
   (parsing, read consolidation, placement binding `bind_labels`, `sanity_check_callouts`), `pipeline.py`
@@ -786,5 +797,6 @@ Start: `.\.venv\Scripts\python.exe -m ui_desktop.app`.
     to bind to (§5 item 6).
   - **Decide on removing `pytesseract` from `pyproject.toml`** — no longer imported (Tesseract runs as a batched
     subprocess from `sketch_ingest/label_ocr.py`).
-- **Phase 3C — print tools:** 3D-printing–oriented tooling on top of `print_export/` (scope to be agreed with the owner).
+- **Phase 3C — print tools** (stage 4, `docs/PRINT_TOOLS_PLAN.md`): print checks are built on `print-tools`, awaiting the click test. Then raised and cut text, then
+  printable threads.
 - **Phase 3D — polish:** overall UX / visual polish and robustness (scope to be agreed with the owner).

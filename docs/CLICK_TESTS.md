@@ -1,8 +1,10 @@
 # Open click tests (start here)
 
-Last updated 2026-12-24. All of them can be done in the test copy, which is at `aa8c2ef` on `named-sizes`:
+Last updated 2026-12-24. Start with part D. The newest version (`print-tools`) has everything for A to E:
 
-    cd ~/Projects/CAD3DPrint/.claude/worktrees/test && ../../../.venv/bin/python -m ui_desktop.app
+    cd ~/Projects/CAD3DPrint/.claude/worktrees/overnight && ../../../.venv/bin/python -m ui_desktop.app
+
+The test copy is still at `aa8c2ef` on `named-sizes`: it has no D and E. Say when the app is closed, then it can be moved.
 
 Report what is wrong by its letter and step, for example "B3: ...". Older hand tests (parts A to E there) are still open in `docs/OVERNIGHT.md`.
 
@@ -27,3 +29,21 @@ Report what is wrong by its letter and step, for example "B3: ...". Older hand t
 4. Open the panel of the hole with `bore * 2` and type a plain number for its diameter. The Sizes tab should say "was bore * 2", and
    **Follow the Formula Again** should bring it back.
 5. Press Ctrl+Z a few times, then save and open the project again. Names and formulas should still be there.
+
+## D. Check for Printing (new, about 5 minutes)
+1. File > Load Sample: Mounting Bracket, then **Tools > Check for Printing**. The Printing tab opens on the right with two rows about ceilings, one of
+   18.1 mm and one of 12.6 mm. The top of the big stepped hole in the upright leg is red, in both widths.
+2. Click a row. Its place turns yellow, also when you look from the other side.
+3. Change a size in the **Sizes** tab. The rows and the red places go away, and the Printing tab asks you to check again.
+4. New part: a box of 40 x 30 x 20. Shell it with 0.6 mm and the top open. Check: one row, "only about 0.6 mm thick", with red dots on the walls.
+5. Under "Your printer" set Thinnest wall to 0.5. The row goes away and the panel says "Nothing found by these 4 checks". Click **Use Common Limits**: it is back.
+6. New part: a plate of 300 x 300. Check: "Too big". Click the row: a yellow frame shows the room in the printer.
+7. Put a hole of 1 mm in any part. Check: "A round hole only 1 mm wide".
+8. Switch the units to inches and back. The rows change their numbers and stay.
+9. Type the real size of your printer. Close the program and open it again: it is still there.
+10. Check a part you know well. Is something missing, or listed although it prints fine? That is the most useful thing to report.
+
+## E. Changed by the review
+1. Zoom in close on a part with fillets and click an edge. The right one should be picked.
+2. Give the edge of a 10 mm thick plate a fillet of 5 mm on both sides (a full round). It should work.
+3. Make a part with two bodies and export it. The program says which body is left out.

@@ -328,7 +328,7 @@ def test_both_other_sides_are_tried(size):
 
 def test_a_tall_part_fits_lying_down():
     (found,) = _big(20, 20, 260)
-    assert not found.is_note and "another side" in _text(found) and "260" in _text(found)
+    assert not found.is_note and "another side it fits, if need be turned" in _text(found) and "260" in _text(found)
 
 
 def test_a_part_that_fits_in_no_way_says_the_sizes_and_shows_the_printer():
