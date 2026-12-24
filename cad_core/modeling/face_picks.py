@@ -8,7 +8,7 @@ reported as missing; another face is never taken instead.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Mapping
 
 import numpy as np
@@ -18,6 +18,7 @@ from OCP.TopoDS import TopoDS_Face, TopoDS_Shape
 from OCP.gp import gp_Pnt
 
 from cad_core.modeling.edge_refs import same_face
+from cad_core.modeling.placement import Placement, Places, Put, carry
 from cad_core.modeling.references import FaceRef, _face_sample_points
 
 Vec3 = tuple[float, float, float]
@@ -38,15 +39,21 @@ class FacePick:
     normal: Vec3 | None = None
     radius_mm: float | None = None
     ref: FaceRef | None = None
+    #: Where it had been moved to when it was picked (None: it was not)
+    put: Put | None = None
+
+    def moved(self, move: Placement) -> FacePick:
+        return replace(self, point_mm=move.point(self.point_mm), normal=None if self.normal is None else move.direction(self.normal))
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "surface": self.surface,
             "point_mm": list(self.point_mm),
             "normal": list(self.normal) if self.normal is not None else None,
             "radius_mm": self.radius_mm,
             "ref": self.ref.to_dict() if self.ref is not None else None,
         }
+        return data if self.put is None else {**data, "put": self.put.to_dict()}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> FacePick:
@@ -57,12 +64,13 @@ class FacePick:
             normal=tuple(float(v) for v in normal) if normal is not None else None,  # type: ignore[arg-type]
             radius_mm=float(radius) if radius is not None else None,
             ref=FaceRef.from_dict(ref) if ref is not None else None,
+            put=Put.from_dict(data.get("put")),
         )
 
 
-def face_pick(shape: TopoDS_Shape, face_index: int, face_refs: Mapping[int, FaceRef]) -> FacePick:
+def face_pick(shape: TopoDS_Shape, face_index: int, face_refs: Mapping[int, FaceRef], put: Put | None = None) -> FacePick:
     """The pick of face ``face_index`` (``get_indexed_faces`` order, as the viewport picks it). ``IndexError`` for a
-    bad index."""
+    bad index. ``put``: of the body, for a face without a link."""
     from cad_core.modeling.operations import get_indexed_faces, inspect_face  # local: operations imports features
 
     info = inspect_face(shape, face_index)
@@ -71,12 +79,14 @@ def face_pick(shape: TopoDS_Shape, face_index: int, face_refs: Mapping[int, Face
     if len(points):  # a centroid may lie off the face (a ring, a curved face)
         point = points[int(np.argmin(np.linalg.norm(points - point[None, :], axis=1)))]
     ref = face_refs.get(face_index)
+    linked = ref is not None and ref.is_linked
     return FacePick(
         surface=info.surface_type,
         point_mm=(float(point[0]), float(point[1]), float(point[2])),
         normal=info.normal,
         radius_mm=info.radius_mm,
-        ref=ref if ref is not None and ref.is_linked else None,
+        ref=ref if linked else None,
+        put=ref.put if linked else put,
     )
 
 
@@ -95,8 +105,17 @@ def _nearest(faces: list[TopoDS_Face], candidates: list[int], point: Vec3, limit
     return ranked[0][1]
 
 
-def find_face(shape: TopoDS_Shape, pick: FacePick, face_refs: Mapping[int, FaceRef]) -> int | None:
-    """Index of the picked face on ``shape``, or None when it is not there any more (or not clear which one it is)."""
+def find_face(
+    shape: TopoDS_Shape, pick: FacePick, face_refs: Mapping[int, FaceRef], places: Places | None = None,
+) -> int | None:
+    """Index of the picked face on ``shape``, or None when it is not there any more (or not clear which one it is). ``places``: what
+    was moved. A face that did not go along with the body is one of something added after the Move."""
+    here = carry(pick, places or {})
+    found = _find_face(shape, here, face_refs)
+    return _find_face(shape, pick, face_refs) if found is None and here is not pick else found
+
+
+def _find_face(shape: TopoDS_Shape, pick: FacePick, face_refs: Mapping[int, FaceRef]) -> int | None:
     from cad_core.modeling.operations import get_indexed_faces, inspect_face  # local: operations imports features
 
     faces = get_indexed_faces(shape)

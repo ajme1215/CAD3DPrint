@@ -54,7 +54,7 @@ Details of the rules:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -69,6 +69,7 @@ from OCP.TopoDS import TopoDS, TopoDS_Edge, TopoDS_Face, TopoDS_Shape
 from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape, TopTools_IndexedMapOfShape
 from OCP.gp import gp_Pnt
 
+from cad_core.modeling.placement import Placement, Places, Put, carry
 from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.errors import FeatureError
 from cad_core.modeling.references import FaceMatcher, FaceRef, _rotate, _signed_angle, find_matcher
@@ -102,17 +103,22 @@ class EdgeRef:
     radius_mm: float | None = None
     outer: bool | None = None
     raised: bool | None = None
+    #: Where it had been moved to when it was picked (None: it was not); each of ``faces`` has its own
+    put: Put | None = None
 
     def __post_init__(self) -> None:
         if self.curve not in EDGE_CURVES:
             raise ValueError(f"Unknown edge curve {self.curve!r} (expected one of {EDGE_CURVES})")
+
+    def moved(self, move: Placement) -> EdgeRef:
+        return replace(self, start_mm=move.point(self.start_mm), mid_mm=move.point(self.mid_mm), end_mm=move.point(self.end_mm))
 
     @property
     def linked_faces(self) -> list[FaceRef]:
         return [f for f in self.faces if f is not None and f.is_linked]
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "faces": [f.to_dict() if f is not None else None for f in self.faces],
             "curve": self.curve,
             "start_mm": list(self.start_mm),
@@ -122,6 +128,7 @@ class EdgeRef:
             "outer": self.outer,
             "raised": self.raised,
         }
+        return data if self.put is None else {**data, "put": self.put.to_dict()}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> EdgeRef:
@@ -138,6 +145,7 @@ class EdgeRef:
             radius_mm=float(r) if r is not None else None,
             outer=bool(data["outer"]) if data.get("outer") is not None else None,
             raised=bool(data["raised"]) if data.get("raised") is not None else None,
+            put=Put.from_dict(data.get("put")),
         )
 
 
@@ -282,12 +290,13 @@ class _Topology:
 # ----------------------------------------------------------------------------------------------------------------------
 
 
-def edge_ref_from_pick(shape: TopoDS_Shape, edge_index: int, face_refs: Mapping[int, FaceRef]) -> EdgeRef:
+def edge_ref_from_pick(shape: TopoDS_Shape, edge_index: int, face_refs: Mapping[int, FaceRef], put: Put | None = None) -> EdgeRef:
     """The reference of edge ``edge_index`` of ``shape`` (``get_indexed_edges`` order, as the viewport picks it).
 
     ``face_refs``: face index -> linked reference of the same shape (``BuildResult.face_refs``). Raises
     ``IndexError`` for an index out of range and ``FeatureError`` (a ``ValueError``, plain words) for an edge a
-    fillet / chamfer cannot use (not in ``pickable_edge_indices``: a seam or a degenerated edge).
+    fillet / chamfer cannot use (not in ``pickable_edge_indices``: a seam or a degenerated edge). ``put``: of the body, for an
+    edge without a linked face.
     """
     topo = _Topology(shape)
     if not 0 <= edge_index < len(topo.edges):
@@ -316,6 +325,7 @@ def edge_ref_from_pick(shape: TopoDS_Shape, edge_index: int, face_refs: Mapping[
         radius_mm=g.radius,
         outer=outer,
         raised=raised,
+        put=refs[0].put if refs[0] is not None and refs[0].is_linked else put,
     )
 
 
@@ -397,7 +407,8 @@ def _mappings(
     m = find_matcher(matchers.get(face.feature_id, []), face.role, face.entity_id)
     if m is None:
         return None
-    before = face.fallback_plane
+    move = m.since(face)
+    before, points = move.plane(face.fallback_plane), move.points(points)
     try:
         now = m.resolve(before)
     except Exception:  # a degenerate plane: no move, the caller falls back to the next rule
@@ -689,12 +700,13 @@ def resolve_edge_refs(
     refs: Sequence[EdgeRef],
     face_refs: Mapping[int, FaceRef],
     matchers: Mapping[str, Sequence[FaceMatcher]],
+    places: Places | None = None,
 ) -> EdgeResolution:
     """Find each reference's edge(s) on ``shape`` (see the module docstring for the rules).
 
     ``face_refs``: face index -> linked reference on ``shape`` (``identify_faces``); ``matchers``: feature id -> the
     face matchers of that feature as built for ``shape`` (to move pick-time positions with a linked face). A
-    reference whose edge is ambiguous (two candidate edges, see ``_mappings``) is reported missing.
+    reference whose edge is ambiguous (two candidate edges, see ``_mappings``) is reported missing. ``places``: what was moved.
     """
     res = EdgeResolution()
     if not refs:
@@ -714,7 +726,10 @@ def resolve_edge_refs(
         if not hits and not ambiguous:
             hits, ambiguous = _rule_one_face(topo, ref, want, groups, matchers)
         if not hits and not ambiguous:
-            hits = _rule_geometry(topo, ref, want, face_keys)
+            here = carry(ref, places or {})
+            now = np.array([here.start_mm, here.mid_mm, here.end_mm], dtype=np.float64)
+            # it went along with the body, or it is of something added after the Move, which did not
+            hits = _rule_geometry(topo, ref, now, face_keys) or _rule_geometry(topo, ref, want, face_keys)
         if not hits:
             res.missing.append(ri)
             continue

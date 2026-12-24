@@ -30,7 +30,7 @@ EDITABLE_KINDS = ("extrude", "revolve", "hole", "fillet", "chamfer", *TOOL_KINDS
 #: Tree prefix of the stage 2 tools
 TOOL_PREFIXES = {
     "measure": "[Measure]", "mirror": "[Mirror]", "linear_pattern": "[Pattern]", "circular_pattern": "[Pattern]",
-    "shell": "[Shell]", "plane": "[Plane]", "text": "[Text]", "thread": "[Thread]",
+    "shell": "[Shell]", "plane": "[Plane]", "text": "[Text]", "thread": "[Thread]", "move": "[Move]",
 }
 
 

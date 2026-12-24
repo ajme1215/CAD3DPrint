@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from cad_core.modeling.edge_refs import EdgeRef
 from cad_core.modeling.face_picks import FacePick
+from cad_core.modeling.placement import Placement, Put
 from cad_core.modeling.references import FaceRef
 from cad_core.units import Angle, Length
 
@@ -328,20 +329,29 @@ class RoundPick:
     sketch_id: str | None = None
     point_id: str | None = None
     along_mm: float = 0.0
+    #: Where its body had been moved to when it was picked (None: it was not)
+    put: Put | None = None
+    #: The feature that used the sketch, when that was moved after it: the sketch itself stays where it is
+    made_by: str | None = None
+
+    def moved(self, move: Placement) -> RoundPick:
+        return replace(self, point_mm=move.point(self.point_mm), axis=move.direction(self.axis))
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "point_mm": list(self.point_mm), "axis": list(self.axis), "radius_mm": self.radius_mm, "inside": self.inside,
             "place": self.place, "places": self.places, "sketch_id": self.sketch_id, "point_id": self.point_id,
             "along_mm": self.along_mm,
         }
+        return data if self.put is None else {**data, "put": self.put.to_dict(), "made_by": self.made_by}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> RoundPick:
         point, axis = (tuple(float(v) for v in data[key]) for key in ("point_mm", "axis"))
         return cls(  # type: ignore[arg-type]
             point, axis, float(data["radius_mm"]), bool(data["inside"]), int(data.get("place", 0)), int(data.get("places", 0)),
-            data.get("sketch_id"), data.get("point_id"), float(data.get("along_mm", 0.0)),
+            data.get("sketch_id"), data.get("point_id"), float(data.get("along_mm", 0.0)), Put.from_dict(data.get("put")),
+            data.get("made_by"),
         )
 
 
@@ -394,4 +404,57 @@ class ThreadFeature:
             face=RoundPick.from_dict(face) if face else None,
             body_name=data.get("body_name", "Main"),
             suppressed=bool(data.get("suppressed", False)),
+        )
+
+
+#: What a Move turns the body about
+TURN_ABOUT = ("middle", "origin")
+
+
+def _no_turn() -> Angle:
+    return Angle.from_degrees(0.0)
+
+
+@dataclass(slots=True)
+class MoveFeature:
+    """Moves the whole body: turned by ``rx``, then ``ry``, then ``rz`` about lines along X, Y and Z through its ``middle`` or the
+    ``origin`` (``about``), against the clock when looking at the tip of the arrow; then shifted by ``dx``, ``dy``, ``dz``."""
+
+    id: str
+    name: str
+    dx: Length = field(default_factory=lambda: Length.from_mm(0.0))
+    dy: Length = field(default_factory=lambda: Length.from_mm(0.0))
+    dz: Length = field(default_factory=lambda: Length.from_mm(0.0))
+    rx: Angle = field(default_factory=_no_turn)
+    ry: Angle = field(default_factory=_no_turn)
+    rz: Angle = field(default_factory=_no_turn)
+    about: str = "middle"
+    body_name: str = "Main"
+    suppressed: bool = False
+
+    def __post_init__(self) -> None:
+        if self.about not in TURN_ABOUT:
+            raise ValueError(f"Unknown middle of a turn {self.about!r} (expected one of {TURN_ABOUT})")
+
+    @property
+    def shift_mm(self) -> tuple[float, float, float]:
+        return self.dx.mm, self.dy.mm, self.dz.mm
+
+    @property
+    def turn_deg(self) -> tuple[float, float, float]:
+        return self.rx.degrees, self.ry.degrees, self.rz.degrees
+
+    def to_dict(self) -> dict[str, Any]:
+        numbers = {key: getattr(self, key).to_dict() for key in ("dx", "dy", "dz", "rx", "ry", "rz")}
+        return {
+            "type": "move", "id": self.id, "name": self.name, **numbers, "about": self.about, "body_name": self.body_name,
+            "suppressed": self.suppressed,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> MoveFeature:
+        return cls(
+            data["id"], data["name"], *(Length.from_dict(data[key]) for key in ("dx", "dy", "dz")),
+            *(Angle.from_dict(data[key]) for key in ("rx", "ry", "rz")), about=str(data.get("about", "middle")),
+            body_name=data.get("body_name", "Main"), suppressed=bool(data.get("suppressed", False)),
         )

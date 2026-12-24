@@ -53,8 +53,9 @@ from cad_core.modeling.operations import (
     get_indexed_faces,
     touching_edges,
 )
+from cad_core.modeling.placement import Placement, Places, Put, carry
 from cad_core.modeling.planes import outward_normal
-from cad_core.modeling.features import SketchFeature
+from cad_core.modeling.features import Feature, SketchFeature
 from cad_core.modeling.remember import Remembered, fresh_copy
 from cad_core.modeling.tool_features import RoundPick, ThreadFeature
 from cad_core.sketch.entities import SketchCircle
@@ -244,21 +245,38 @@ def _along(frame: gp_Ax2, point: gp_Pnt) -> tuple[float, float]:
     return along, math.sqrt(max(0.0, sum(c * c for c in v) - along * along))
 
 
-def round_pick(shape: TopoDS_Shape, index: int, sketches: Iterable[SketchFeature] = ()) -> RoundPick:
-    """What to remember of a clicked rod or hole. ``FeatureError`` for any other face. ``sketches``: those the part is made
-    of; a circle or point of theirs on the axis is remembered too, so the thread moves along when it is moved."""
+def _drawn(features: Iterable[Feature], places: Places) -> list[tuple[str | None, SketchFeature]]:
+    """The sketches where the part shows them. One whose feature was moved after it is there with that feature (its id), and as it
+    was drawn only if something else uses it too."""
+    features, out = list(features), []
+    for sketch in features:
+        if not isinstance(sketch, SketchFeature):
+            continue
+        users = [f.id for f in features if getattr(f, "sketch_id", None) == sketch.id]
+        if not users or any(fid not in places for fid in users):
+            out.append((None, sketch))
+        out += [(fid, replace(sketch, plane=places[fid].plane(sketch.plane))) for fid in users if fid in places]
+    return out
+
+
+def round_pick(
+    shape: TopoDS_Shape, index: int, features: Iterable[Feature] = (), places: Places | None = None, put: Put | None = None,
+) -> RoundPick:
+    """What to remember of a clicked rod or hole. ``FeatureError`` for any other face. ``features``: those the part is made
+    of; a circle or point of their sketches on the axis is remembered too, so the thread moves along when it is moved.
+    ``places``: what was moved; ``put``: where the body was moved to."""
     found = _read_round(get_indexed_faces(shape)[index])
     if found is None:
         raise FeatureError("that face is not round: click the side of a rod or the wall of a hole")
     middle = found.frame.Location().Translated(_vec(found.frame, (found.low + found.high) / 2))
     d = found.frame.Direction()
-    pick = RoundPick((middle.X(), middle.Y(), middle.Z()), (d.X(), d.Y(), d.Z()), found.radius, found.inside)
-    link = _center_on_axis(pick, list(sketches))
+    pick = RoundPick((middle.X(), middle.Y(), middle.Z()), (d.X(), d.Y(), d.Z()), found.radius, found.inside, put=put)
+    link = _center_on_axis(pick, _drawn(features, places or {}))
     if link is not None:
-        sketch, point_id = link
+        made_by, sketch, point_id = link
         origin, normal = _center(sketch, point_id)
         along = float((np.asarray(pick.point_mm) - origin) @ normal)
-        pick = replace(pick, axis=tuple(normal.tolist()), sketch_id=sketch.id, point_id=point_id, along_mm=along)
+        pick = replace(pick, axis=tuple(normal.tolist()), sketch_id=sketch.id, point_id=point_id, along_mm=along, made_by=made_by)
     places = _places(shape, pick)
     at = next(i for i, (one, _face) in enumerate(places) if _same_round(one, found))
     return replace(pick, place=at, places=len(places))
@@ -270,10 +288,10 @@ def _center(sketch: SketchFeature, point_id: str) -> tuple[np.ndarray, np.ndarra
     return np.asarray(sketch.plane.to_world([[p.x, p.y]])[0], dtype=float), np.asarray(sketch.plane.normal, dtype=float)
 
 
-def _center_on_axis(pick: RoundPick, sketches: list[SketchFeature]) -> tuple[SketchFeature, str] | None:
+def _center_on_axis(pick: RoundPick, drawn: list[tuple[str | None, SketchFeature]]) -> tuple[str | None, SketchFeature, str] | None:
     """The circle this rod or hole was drawn with, else a point on its axis (a hole is placed by a point)."""
     circles, points = [], []
-    for sketch in reversed(sketches):
+    for made_by, sketch in reversed(drawn):
         if abs(float(np.dot(sketch.plane.normal, pick.axis))) < 1 - 1e-9:
             continue
         same = {
@@ -283,16 +301,19 @@ def _center_on_axis(pick: RoundPick, sketches: list[SketchFeature]) -> tuple[Ske
         for point_id in sketch.sketch.points:
             origin, normal = _center(sketch, point_id)
             if np.linalg.norm(np.cross(np.asarray(pick.point_mm) - origin, normal)) < _AXIS_MM:
-                (circles if point_id in same else points).append((sketch, point_id))
+                (circles if point_id in same else points).append((made_by, sketch, point_id))
     return next(iter(circles + points), None)
 
 
-def follow_sketch(pick: RoundPick, sketches: Mapping[str, SketchFeature]) -> RoundPick:
-    """``pick`` where its sketch has it now."""
+def follow_sketch(pick: RoundPick, sketches: Mapping[str, SketchFeature], places: Places | None = None) -> RoundPick:
+    """``pick`` where its sketch, and what was moved since (``places``), have it now."""
+    places = places or {}
     sketch = sketches.get(pick.sketch_id or "")
     if sketch is None or pick.point_id not in sketch.sketch.points:
-        return pick
+        return carry(pick, places)
     origin, normal = _center(sketch, pick.point_id)
+    move = places.get(pick.made_by or "", Placement())
+    origin, normal = move.points(origin), move.directions(normal)
     return replace(pick, point_mm=tuple((origin + pick.along_mm * normal).tolist()), axis=tuple(normal.tolist()))
 
 

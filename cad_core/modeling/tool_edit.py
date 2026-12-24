@@ -7,6 +7,7 @@ of ``pick_shape()`` (the body as it is just before the feature); what a click me
 
 from __future__ import annotations
 
+import dataclasses
 from typing import Any, Sequence
 
 import numpy as np
@@ -31,10 +32,10 @@ from cad_core.modeling.features import (
     LinearPatternFeature,
     MeasureFeature,
     MirrorFeature,
+    MoveFeature,
     PlaneFeature,
     RevolveFeature,
     ShellFeature,
-    SketchFeature,
     TextFeature,
     ThreadFeature,
 )
@@ -47,7 +48,7 @@ from cad_core.modeling.text_ops import face_middle, face_under
 from cad_core.modeling.thread_ops import round_pick, suggest_size
 from cad_core.units import Angle, Length
 
-TOOL_KINDS = ("measure", "mirror", "linear_pattern", "circular_pattern", "shell", "plane", "text", "thread")
+TOOL_KINDS = ("measure", "mirror", "linear_pattern", "circular_pattern", "shell", "plane", "text", "thread", "move")
 #: Tools that copy features or the whole body
 COPY_KINDS = ("mirror", "linear_pattern", "circular_pattern")
 #: Tools that run along / about an axis
@@ -72,8 +73,10 @@ MSG_TOOL_INPUT = {
     "shell": "Click the face(s) to leave open, for example the top",
     "text": "Click the flat face for the text",
     "thread": "Click the side of a rod or the wall of a hole",
+    "move": "Type a distance or an angle",
 }
 MSG_TYPE_TEXT = "Type the text"
+MSG_TYPE_MOVE = "the whole part moves: there is nothing to pick, type the distances and angles"
 
 
 def can_be_copied(feat: Feature | None) -> bool:
@@ -181,6 +184,8 @@ class ToolSession(SolidFeatureSession):
             )
         if self.kind == "thread":
             return ThreadFeature(fid, name, "M8", Length.from_mm(DEFAULT_GAP_MM), Length.from_mm(DEFAULT_THREAD_MM))
+        if self.kind == "move":
+            return MoveFeature(fid, name)
         return MeasureFeature(fid, name)
 
     # -- what the panel shows ---------------------------------------------------------------------------------------
@@ -199,6 +204,9 @@ class ToolSession(SolidFeatureSession):
             return "" if clean_text(self.feature.text) else MSG_TYPE_TEXT
         if self.kind == "thread" and self.feature.face is not None:
             return ""
+        if self.kind == "move":
+            f = self.feature
+            return MSG_TOOL_INPUT["move"] if self.is_new and not any((*f.shift_mm, *f.turn_deg)) else ""
         return MSG_TOOL_INPUT[self.kind] if self.kind in MSG_TOOL_INPUT and not self._picks() else ""
 
     def measurement(self) -> Measurement | None:
@@ -253,7 +261,7 @@ class ToolSession(SolidFeatureSession):
         except ValueError:
             raise FeatureError("that face is not flat: click a flat face") from None
         ref = self.pick_face_refs().get(index)
-        return FaceRef.fixed(plane) if ref is None else FaceRef(ref.feature_id, ref.role, plane, ref.entity_id)
+        return FaceRef.fixed(plane, self.pick_put()) if ref is None else dataclasses.replace(ref, fallback_plane=plane)
 
     def used_plane(self) -> SketchPlane | None:
         """The plane the last ``update`` used (mirror, text) or made (offset plane)."""
@@ -309,7 +317,7 @@ class ToolSession(SolidFeatureSession):
         if isinstance(pick, EdgeRef):
             return "edge", self._ref_edge_indices(pick)
         shape = self.pick_shape()
-        index = find_face(shape, pick, self.pick_face_refs()) if shape is not None else None
+        index = find_face(shape, pick, self.pick_face_refs(), self.pick_build().places) if shape is not None else None
         return "face", [] if index is None else [index]
 
     def _toggle_pick(self, kind: str, index: int, pick: Any, limit: int | None = None) -> bool:
@@ -329,11 +337,13 @@ class ToolSession(SolidFeatureSession):
         shape = self.pick_shape()
         if shape is None:
             raise IndexError("There is no model to pick on")
-        return face_pick(shape, index, self.pick_face_refs())
+        return face_pick(shape, index, self.pick_face_refs(), self.pick_put())
 
     def click_edge(self, index: int) -> bool:
         """A click on edge ``index`` of the pick model. True: added / used; False: taken away.
         ``FeatureError`` (plain words) for an edge the tool cannot use."""
+        if self.kind == "move":
+            raise FeatureError(MSG_TYPE_MOVE)
         ref = self._ref_from_index(index)
         if ref is None:
             raise FeatureError("that is the seam of a round face, not a real edge")
@@ -347,16 +357,18 @@ class ToolSession(SolidFeatureSession):
             raise FeatureError("click a face, not an edge")
         return self._toggle_pick("edge", index, ref, limit=2)
 
-    def _sketches_before(self) -> list[SketchFeature]:
-        return [f for f in PartDocument.from_dict(self._base).features[: self.index] if isinstance(f, SketchFeature)]
+    def _features_before(self) -> list[Feature]:
+        return PartDocument.from_dict(self._base).features[: self.index]
 
     def click_face(self, index: int, point: Any = None) -> bool:
         """A click on face ``index`` of the pick model (see ``click_edge``), at ``point`` (world mm) when known."""
+        if self.kind == "move":
+            raise FeatureError(MSG_TYPE_MOVE)
         if self.kind == "text":
             self._put_text(index, point)
             return True
         if self.kind == "thread":
-            pick = round_pick(self.pick_shape(), index, self._sketches_before())
+            pick = round_pick(self.pick_shape(), index, self._features_before(), self.pick_build().places, self.pick_put())
             if pick != self.feature.face:  # the same one again keeps the size that was chosen
                 self.feature.face, self.feature.size = pick, suggest_size(pick)
             return True
@@ -397,15 +409,16 @@ class ToolSession(SolidFeatureSession):
 
     # -- fields -----------------------------------------------------------------------------------------------------
 
-    _MM_FIELDS = ("spacing", "thickness", "offset", "height", "depth", "x", "y", "gap", "length")
+    _MM_FIELDS = ("spacing", "thickness", "offset", "height", "depth", "x", "y", "gap", "length", "dx", "dy", "dz")
+    _ANGLE_FIELDS = ("angle", "rx", "ry", "rz")
     _FIELDS = (
-        "name", "suppressed", "sources", "plane", "base", "axis", "reverse", "count", "angle", "text", "cut",
-        "size", "whole", "other_end", "metal", *_MM_FIELDS
+        "name", "suppressed", "sources", "plane", "base", "axis", "reverse", "count", "text", "cut",
+        "size", "whole", "other_end", "metal", "about", *_ANGLE_FIELDS, *_MM_FIELDS
     )
 
     def set_fields(self, **fields: Any) -> None:
         """Change fields without rebuilding: ``sources`` (feature ids), ``plane`` / ``base`` (FaceRef), ``axis``, ``reverse``,
-        ``count``, ``angle`` (degrees), ``text``, ``cut``, ``size``, ``whole``, ``other_end``, ``metal`` and lengths in mm (a value equal to the stored one up to round-off is the stored one)."""
+        ``count``, angles (degrees), ``text``, ``cut``, ``size``, ``whole``, ``other_end``, ``metal``, ``about`` and lengths in mm (a value equal to the stored one up to round-off is the stored one)."""
         for key, value in fields.items():
             if key not in self._FIELDS or not hasattr(self.feature, key):
                 raise AttributeError(f"{type(self.feature).__name__} has no editable field {key!r}")
@@ -413,6 +426,6 @@ class ToolSession(SolidFeatureSession):
                 value = list(value)
             elif key in self._MM_FIELDS:
                 value = self._keep_stored(key, Length.from_mm(float(value)))
-            elif key == "angle":
+            elif key in self._ANGLE_FIELDS:
                 value = self._keep_stored(key, Angle.from_degrees(float(value)))
             setattr(self.feature, key, value)

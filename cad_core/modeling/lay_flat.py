@@ -7,16 +7,17 @@ is gone, or something reaches lower than it, that is said; another face is never
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
-from OCP.Bnd import Bnd_Box
 from OCP.TopoDS import TopoDS_Shape
 
 from cad_core.modeling.document import BuildResult
 from cad_core.modeling.edge_refs import same_face
 from cad_core.modeling.errors import FeatureError
 from cad_core.modeling.face_picks import FACE_POINT_TOL_MM, FacePick
-from cad_core.modeling.operations import add_exact_box, get_indexed_faces, inspect_face
-from cad_core.modeling.placement import Placement
+from cad_core.modeling.operations import exact_box, get_indexed_faces, inspect_face
+from cad_core.modeling.placement import Placement, Put, body_key, carry
 
 #: What reaches less than this below the face is pressed flat by the first layer
 STICKS_OUT_MM = 0.01
@@ -25,13 +26,6 @@ _SAME_WAY = 1.0 - 1e-6
 NOT_FLAT = "The part can only stand on a flat face"
 REACHES_LOWER = "The part cannot stand on that face: another place of it reaches lower"
 GONE = "The face the part stood on is not there any more"
-
-
-def _box(shape: TopoDS_Shape) -> np.ndarray:
-    """(lowest corner, highest corner)"""
-    box = Bnd_Box()
-    add_exact_box(shape, box, False)
-    return np.array(box.Get()).reshape(2, 3)
 
 
 def _turn_down(normal: np.ndarray) -> np.ndarray:
@@ -52,8 +46,8 @@ def stand_on(shape: TopoDS_Shape, face_index: int) -> Placement:
     if info.surface_type != "Plane" or info.normal is None:
         raise FeatureError(NOT_FLAT)
     turn = _turn_down(np.array(info.normal))
-    before = _box(shape)
-    after = _box(Placement.of(turn, np.zeros(3)).shape(shape))
+    before = exact_box(shape)
+    after = exact_box(Placement.of(turn, np.zeros(3)).shape(shape))
     plate = float(turn[2] @ np.array(info.centroid_mm))
     if after[0, 2] < plate - STICKS_OUT_MM:
         raise FeatureError(REACHES_LOWER)
@@ -87,7 +81,10 @@ def standing(build: BuildResult, pick: FacePick | None) -> Placement:
     be used any more."""
     if pick is None or build.shape is None:
         return Placement()
-    face = _find(build, pick)
+    if pick.put is None:  # there was no Move when it was chosen
+        of = pick.ref.feature_id if pick.ref is not None else body_key(build.body_name)
+        pick = replace(pick, put=Put(of, Placement()))
+    face = _find(build, carry(pick, build.places))
     if face is None:
         raise FeatureError(GONE)
     return stand_on(build.shape, face)

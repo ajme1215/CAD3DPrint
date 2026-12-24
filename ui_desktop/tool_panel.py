@@ -141,6 +141,21 @@ class ToolPanel(QWidget):
         self.spin_count.valueChanged.connect(lambda *_: self._touch("count"))
         self._add_row("count", "Count:", self.spin_count)
         self.spins: dict[str, QDoubleSpinBox] = {}
+        self._angles: dict[str, QDoubleSpinBox] = {}
+        for axis in "XYZ":
+            self._add_length(f"d{axis.lower()}", f"Move {axis}:", f"Along {axis}; a negative number goes the other way")
+        for axis in "XYZ":
+            self._add_angle(
+                f"r{axis.lower()}", f"Turn {axis}:",
+                "Against the clock when the arrow of that axis points at you; a negative number turns the other way. "
+                "First about X, then Y, then Z",
+            )
+        self.cmb_about = QComboBox(self)
+        self.cmb_about.addItem("The middle of the part", "middle")
+        self.cmb_about.addItem("The origin (0, 0, 0)", "origin")
+        self.cmb_about.setToolTip("The point that stays where it is when the part turns")
+        self.cmb_about.currentIndexChanged.connect(lambda *_: self._touch("about"))
+        self._add_row("about", "Turns around:", self.cmb_about)
         self._add_length("spacing", "Spacing:", "From one to the next")
         self._add_length("thickness", "Wall thickness:", "Measured to the inside: the outside stays as it is")
         self._add_length("offset", "Offset:", "Away from the face or plane; a negative number goes the other way")
@@ -173,14 +188,7 @@ class ToolPanel(QWidget):
         self.chk_other_end = QCheckBox("Start at the other end", self)
         self.chk_other_end.toggled.connect(lambda *_: self._touch("other_end"))
         self._add_row("other_end", "", self.chk_other_end)
-        self.spin_turn = QDoubleSpinBox(self)
-        self.spin_turn.setDecimals(2)
-        self.spin_turn.setRange(-360.0, 360.0)
-        self.spin_turn.setSingleStep(15.0)
-        self.spin_turn.setSuffix(" deg")
-        self.spin_turn.setToolTip("Turns the text about its middle, against the clock")
-        self.spin_turn.valueChanged.connect(lambda *_: self._touch("turn"))
-        self._add_row("turn", "Turned by:", self.spin_turn)
+        self.spin_turn = self._add_angle("turn", "Turned by:", "Turns the text about its middle, against the clock")
         self.spin_angle = QDoubleSpinBox(self)
         self.spin_angle.setDecimals(2)
         self.spin_angle.setRange(0.01, 360.0)
@@ -217,6 +225,18 @@ class ToolPanel(QWidget):
         spin.valueChanged.connect(lambda *_: self._touch(key))
         self.spins[key] = spin
         self._add_row(key, label, spin)
+
+    def _add_angle(self, key: str, label: str, tip: str) -> QDoubleSpinBox:
+        spin = QDoubleSpinBox(self)
+        spin.setDecimals(2)
+        spin.setRange(-360.0, 360.0)
+        spin.setSingleStep(15.0)
+        spin.setSuffix(" deg")
+        spin.setToolTip(tip)
+        spin.valueChanged.connect(lambda *_: self._touch(key))
+        self._angles[key] = spin
+        self._add_row(key, label, spin)
+        return spin
 
     def _load_length(self, key: str, value: Length, *, lowest_mm: float = 0.01) -> None:
         units, spin = self._units, self.spins[key]
@@ -331,6 +351,15 @@ class ToolPanel(QWidget):
         self.chk_other_end.setChecked(f.other_end)
         self.chk_whole.setChecked(f.whole)
         self._on_whole_ticked()
+
+    def _load_move(self, session: ToolSession) -> None:
+        f = session.feature
+        self._show_rows("dx", "dy", "dz", "rx", "ry", "rz", "about")
+        for key in ("dx", "dy", "dz"):
+            self._load_length(key, getattr(f, key), lowest_mm=-100000.0)
+        for key in ("rx", "ry", "rz"):
+            self._angles[key].setValue(getattr(f, key).degrees)
+        self.cmb_about.setCurrentIndex(self.cmb_about.findData(f.about))
 
     def show_size(self, session: ToolSession) -> None:
         """The size (after a click on a rod or hole, which chooses one)."""
@@ -476,8 +505,11 @@ class ToolPanel(QWidget):
             out["metal"] = self.chk_metal.isChecked()
         if "other_end" in self._touched:
             out["other_end"] = self.chk_other_end.isChecked()
-        if "turn" in self._touched:
-            out["angle"] = self.spin_turn.value()
+        if "about" in self._touched:
+            out["about"] = self.cmb_about.currentData()
+        for key, spin in self._angles.items():
+            if key in self._touched:
+                out["angle" if key == "turn" else key] = spin.value()
         for key, spin in self.spins.items():
             if key in self._touched:
                 out[key] = Length.from_value(spin.value(), self._units.display_unit).mm
@@ -499,14 +531,15 @@ class ToolPanel(QWidget):
     def focus_value(self) -> None:
         """The tool's main number (or the text) takes the focus, selected."""
         spin = {"linear_pattern": self.spin_count, "circular_pattern": self.spin_count,
-                "shell": self.spins["thickness"], "plane": self.spins["offset"], "text": self.edit_text, "thread": self.spins["gap"]}.get(self.kind)
+                "shell": self.spins["thickness"], "plane": self.spins["offset"], "text": self.edit_text, "thread": self.spins["gap"],
+                "move": self.spins["dx"]}.get(self.kind)
         if spin is not None:
             spin.setFocus(Qt.FocusReason.OtherFocusReason)
             spin.selectAll()
 
     def flush_edits(self) -> None:
         """Read text still being typed in the number fields (Enter = OK reads the typed value)."""
-        for spin in (self.spin_count, self.spin_angle, self.spin_turn, *self.spins.values()):
+        for spin in (self.spin_count, self.spin_angle, *self._angles.values(), *self.spins.values()):
             spin.interpretText()
 
     @property

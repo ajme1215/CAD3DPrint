@@ -27,9 +27,10 @@ from OCP.gp import gp_Ax1, gp_Ax2, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
 
 from cad_core.modeling.edge_refs import EdgeRef
 from cad_core.modeling.errors import FeatureError
-from cad_core.modeling.operations import _parts, _run_boolean, _volume
+from cad_core.modeling.operations import _parts, _run_boolean, _volume, exact_box
+from cad_core.modeling.placement import Placement
 from cad_core.modeling.planes import SketchPlane
-from cad_core.modeling.tool_features import MAX_COPIES, MIN_COPIES
+from cad_core.modeling.tool_features import MAX_COPIES, MIN_COPIES, MoveFeature
 
 Vec3 = tuple[float, float, float]
 _log = logging.getLogger(__name__)
@@ -138,6 +139,29 @@ def axis_of(axis: str, edge: TopoDS_Edge | None, picked: EdgeRef | None, *, roun
 
 def moved(shape: TopoDS_Shape, move: gp_Trsf) -> TopoDS_Shape:
     return BRepBuilderAPI_Transform(shape, move, True).Shape()
+
+
+def moved_step(step: ToolStep, move: Placement) -> ToolStep:
+    """``step`` after the body it belongs to was moved."""
+    long = step.long_shape
+    return ToolStep(
+        step.cut, move.shape(step.shape), None if long is None else lambda: move.shape(long()), _moved_fit(step.fit, move.trsf()),
+    )
+
+
+def move_of(feat: MoveFeature, body: TopoDS_Shape) -> Placement:
+    """What a Move does to ``body``."""
+    turn = np.eye(3)
+    for axis, degrees in enumerate(feat.turn_deg):
+        a, (i, j) = math.radians(degrees), ((axis + 1) % 3, (axis + 2) % 3)
+        one = np.eye(3)
+        one[i, i] = one[j, j] = math.cos(a)
+        one[i, j], one[j, i] = -math.sin(a), math.sin(a)
+        turn = one @ turn
+    middle = np.zeros(3)
+    if feat.about == "middle" and any(feat.turn_deg):
+        middle = np.round(exact_box(body).mean(axis=0), 6)
+    return Placement.of(turn, middle - turn @ middle + np.array(feat.shift_mm))
 
 
 def solid_count(shape: TopoDS_Shape) -> int:

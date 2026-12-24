@@ -9,6 +9,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any, Callable, Sequence
 
+import numpy as np
 from OCP.Bnd import Bnd_Box
 from OCP.BRep import BRep_Builder, BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
@@ -498,6 +499,13 @@ def add_exact_box(shape: TopoDS_Shape, box: Bnd_Box, use_tolerance: bool) -> Non
     for quick, face in outside:
         if _sticks_out(quick, box) > 0.0:
             BRepBndLib.AddOptimal_s(face, box, False, use_tolerance)
+
+
+def exact_box(shape: TopoDS_Shape) -> np.ndarray:
+    """(lowest corner, highest corner) in mm."""
+    box = Bnd_Box()
+    add_exact_box(shape, box, False)
+    return np.array(box.Get()).reshape(2, 3)
 
 
 def _sticks_out(inner: Bnd_Box, outer: Bnd_Box) -> float:

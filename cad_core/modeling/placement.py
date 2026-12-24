@@ -1,14 +1,21 @@
-"""Where a body was put: turned, then shifted. Never stretched or mirrored."""
+"""Where a body was put: turned, then shifted. Never stretched or mirrored.
+
+What is picked on a body that has been moved (a face for a sketch, an edge for a fillet) keeps a ``Put``: where it had been moved to
+by then. When the moves change later, ``carry`` takes the pick along, so it stays on the same place of the part.
+"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
+from typing import Any, TypeVar
 
 import numpy as np
 from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import TopoDS_Shape
 from OCP.gp import gp_Trsf
 
+from cad_core.modeling.planes import SketchPlane
 from cad_core.tessellation import DisplayMesh, PrintMesh
 
 Vec3 = tuple[float, float, float]
@@ -52,6 +59,22 @@ class Placement:
         """``points``: (..., 3) mm."""
         return self.directions(points) + np.array(self.shift)
 
+    def point(self, point: Vec3) -> Vec3:
+        return tuple(self.points(np.array(point)).tolist())  # type: ignore[return-value]
+
+    def direction(self, vector: Vec3) -> Vec3:
+        return tuple(self.directions(np.array(vector)).tolist())  # type: ignore[return-value]
+
+    def plane(self, plane: SketchPlane) -> SketchPlane:
+        if self.stays:
+            return plane
+        return SketchPlane(self.point(plane.origin_mm), self.direction(plane.normal), self.direction(plane.x_dir), plane.name)
+
+    def then(self, after: Placement) -> Placement:
+        """This move, and ``after`` that one."""
+        turn = np.array(after.turn)
+        return Placement.of(turn @ np.array(self.turn), turn @ np.array(self.shift) + np.array(after.shift))
+
     def inverse(self) -> Placement:
         back = np.array(self.turn).T
         return Placement.of(back, -back @ np.array(self.shift))
@@ -77,3 +100,53 @@ class Placement:
             ),
             PrintMesh(self.points(mesh.vertices), mesh.triangles),
         )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"turn": [list(row) for row in self.turn], "shift": list(self.shift)}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Placement:
+        return cls.of(np.array(data["turn"], dtype=np.float64).reshape(3, 3), np.array(data["shift"], dtype=np.float64).reshape(3))
+
+
+@dataclass(frozen=True, slots=True)
+class Put:
+    """Where something had been moved to when it was picked. ``of``: the feature that made it, whose moves it goes along with, or,
+    when that is not known, its body (``body_key``)."""
+
+    of: str
+    place: Placement
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"of": self.of, **self.place.to_dict()}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> Put | None:
+        return cls(str(data["of"]), Placement.from_dict(data)) if data else None
+
+
+#: What was moved so far, and where to: feature ids and ``body_key`` s. It has everything a Move step came after, also one that is
+#: switched off; what is not in it was made after the last Move
+Places = Mapping[str, Placement]
+
+
+def body_key(body_name: str) -> str:
+    return f"body:{body_name}"
+
+
+def put_of(key: str, places: Places) -> Put | None:
+    return Put(key, places[key]) if key in places else None
+
+
+P = TypeVar("P")
+
+
+def carry(pick: P, places: Places) -> P:
+    """``pick`` (anything with a ``put`` and a ``moved``) on the same place of its body now."""
+    put = getattr(pick, "put", None)
+    if put is None:
+        return pick
+    now = places.get(put.of, Placement())
+    if now == put.place:
+        return pick
+    return replace(pick.moved(put.place.inverse().then(now)), put=Put(put.of, now))  # type: ignore[attr-defined,type-var]

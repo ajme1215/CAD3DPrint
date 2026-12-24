@@ -18,6 +18,7 @@ from cad_core.modeling.tool_features import (
     ShellFeature,
     TextFeature,
     ThreadFeature,
+    MoveFeature,
 )
 from cad_core.sketch.solver import Sketch
 from cad_core.units import Angle, Length
@@ -444,6 +445,7 @@ Feature = (
     | PlaneFeature
     | TextFeature
     | ThreadFeature
+    | MoveFeature
 )
 
 
@@ -479,4 +481,6 @@ def feature_from_dict(data: dict[str, Any]) -> Feature:
         return TextFeature.from_dict(data)
     if ftype == "thread":
         return ThreadFeature.from_dict(data)
+    if ftype == "move":
+        return MoveFeature.from_dict(data)
     raise ValueError(f"Unknown feature type: {ftype!r}")

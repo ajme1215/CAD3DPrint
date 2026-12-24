@@ -34,6 +34,7 @@ from cad_core.modeling.features import (
     ShellFeature,
     SketchFeature,
     TextFeature,
+    MoveFeature,
     ThreadFeature,
     feature_from_dict,
 )
@@ -58,6 +59,9 @@ from cad_core.modeling.copy_ops import (
     copy_steps,
     linear_moves,
     mirror_move,
+    move_of,
+    moved,
+    moved_step,
     reach_box,
     reach_mm,
 )
@@ -66,6 +70,7 @@ from cad_core.modeling.errors import FeatureError
 from cad_core.modeling.face_picks import FacePick, find_face
 from cad_core.modeling.hole_ops import build_hole, copied_misfits
 from cad_core.modeling.measure import Measurement, measure
+from cad_core.modeling.placement import Placement, Places, Put, body_key, carry, put_of
 from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.references import (
     FaceMatcher,
@@ -80,7 +85,7 @@ from cad_core.modeling.shell_ops import apply_shell
 from cad_core.modeling.size_links import SizeLinks
 from cad_core.modeling.solid_ops import extrude_profile, revolve_profile
 from cad_core.modeling.text_ops import apply_text
-from cad_core.modeling.thread_ops import apply_thread, beside_thread, follow_sketch
+from cad_core.modeling.thread_ops import apply_thread, beside_thread, find_round, follow_sketch
 from cad_core.sketch.entities import SketchLine
 from cad_core.sketch.wire_builder import sketch_to_faces
 from cad_core.units import Angle, DocumentUnits, Length
@@ -99,6 +104,7 @@ _FEATURE_KINDS: dict[type, str] = {
     BooleanFeature: "boolean",
     HoleFeature: "hole",
     MeasureFeature: "measurement",
+    MoveFeature: "move",
     MirrorFeature: "mirror",
     LinearPatternFeature: "linear pattern",
     CircularPatternFeature: "circular pattern",
@@ -163,6 +169,10 @@ class BuildResult:
     tool_planes: dict[str, SketchPlane] = field(default_factory=dict, repr=False, compare=False)
     # Stage 2: pattern id -> (point, unit direction) of its axis
     tool_axes: dict[str, tuple[Any, Any]] = field(default_factory=dict, repr=False, compare=False)
+    #: What the Move steps moved, and where to
+    places: Places = field(default_factory=dict, repr=False, compare=False)
+    #: The body that ``shape`` is
+    body_name: str = "Main"
     _face_refs: dict[int, FaceRef] | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self, face_refs: dict[int, FaceRef] | None) -> None:
@@ -187,6 +197,11 @@ class BuildResult:
     def face_ref(self, face_index: int) -> FaceRef | None:
         """The linked reference of face ``face_index`` of ``shape``, or None when it is not identified."""
         return self.face_refs.get(face_index)
+
+    @property
+    def put(self) -> Put | None:
+        """What to remember with something picked on ``shape`` that no feature is known to have made."""
+        return put_of(body_key(self.body_name), self.places)
 
     @property
     def success(self) -> bool:
@@ -265,9 +280,14 @@ class PartDocument:
         tool_axes: dict[str, tuple[Any, Any]] = {}
         # what each feature that built added / cut, for mirrors and patterns of it
         steps: dict[str, list[ToolStep]] = {}
+        # body -> the features it is made of so far; what the Move steps moved, and where to
+        made: dict[str, list[str]] = {}
+        places: dict[str, Placement] = {}
 
         for idx, feat in enumerate(self.features):
             ft0 = time.perf_counter()
+            if isinstance(feat, MoveFeature):  # also when it is switched off or fails: what is picked later then knows of it
+                self._note_move(feat.body_name, Placement(), made, places, descriptors, steps)
             if feat.suppressed:
                 statuses.append(
                     FeatureBuildStatus(
@@ -288,10 +308,10 @@ class PartDocument:
                         # unresolvable: keep the last resolved plane (``feat.plane``; the pick-time plane in a file
                         # that never resolved)
                         feat.plane, warning = self._follow_face_ref(
-                            feat.face_ref, idx, index_of, built_ok, descriptors, feat.plane, "the last known plane"
+                            feat.face_ref, idx, index_of, built_ok, descriptors, places, feat.plane, "the last known plane"
                         )
                     if feat.origin_ref is not None:
-                        feat.plane, note = self._measured_from(feat, last_origin, idx, index_of, built_ok, descriptors)
+                        feat.plane, note = self._measured_from(feat, last_origin, idx, index_of, built_ok, descriptors, places)
                         warning = "; ".join(w for w in (warning, note) if w)
                     solve_res = feat.sketch.solve()
                     if not solve_res.is_valid:
@@ -312,6 +332,7 @@ class PartDocument:
                             index_of,
                             built_ok,
                             descriptors,
+                            places,
                             feat.up_to_face.fallback_plane,
                             "the plane it was picked on",
                         )
@@ -395,7 +416,7 @@ class PartDocument:
                     target = bodies.get(feat.body_name)
                     if target is None:
                         raise FeatureError(f"Body '{feat.body_name}' not found")
-                    edges, warning, labels = self._feature_edges(feat, target, descriptors)
+                    edges, warning, labels = self._feature_edges(feat, target, descriptors, places)
                     self._refuse_thread_edges(target, edges)
                     bodies[feat.body_name] = apply_fillet(target, edges, feat.radius.mm, labels)
                     active_body_name = feat.body_name
@@ -405,7 +426,7 @@ class PartDocument:
                     target = bodies.get(feat.body_name)
                     if target is None:
                         raise FeatureError(f"Body '{feat.body_name}' not found")
-                    edges, warning, labels = self._feature_edges(feat, target, descriptors)
+                    edges, warning, labels = self._feature_edges(feat, target, descriptors, places)
                     self._refuse_thread_edges(target, edges)
                     bodies[feat.body_name] = apply_chamfer(target, edges, feat.distance.mm, labels)
                     active_body_name = feat.body_name
@@ -455,14 +476,14 @@ class PartDocument:
                     if not feat.picks:
                         raise FeatureError("Nothing picked: click one or two edges / faces to measure")
                     face_refs = self._face_refs_on(target, descriptors, feat)
-                    result = measure([self._find_pick(p, target, face_refs, descriptors) for p in feat.picks])
+                    result = measure([self._find_pick(p, target, face_refs, descriptors, places) for p in feat.picks])
                     measurements[feat.id] = result
                     msg = result.format(self.units)
 
                 elif isinstance(feat, MirrorFeature):
                     target = self._tool_body(feat, bodies)
                     plane, warning = self._follow_face_ref(
-                        feat.plane, idx, index_of, built_ok, descriptors, feat.plane.fallback_plane,
+                        feat.plane, idx, index_of, built_ok, descriptors, places, feat.plane.fallback_plane,
                         "the place it was picked at",
                     )
                     tool_planes[feat.id] = plane
@@ -478,7 +499,7 @@ class PartDocument:
 
                 elif isinstance(feat, LinearPatternFeature):
                     target = self._tool_body(feat, bodies)
-                    point, way = self._pattern_axis(feat, target, descriptors, round_ok=False)
+                    point, way = self._pattern_axis(feat, target, descriptors, places, round_ok=False)
                     tool_axes[feat.id] = (point, way)
                     copied = self._copy(feat, target, linear_moves(way, feat.spacing.mm, feat.count), steps)
                     bodies[feat.body_name] = copied.shape
@@ -488,7 +509,7 @@ class PartDocument:
 
                 elif isinstance(feat, CircularPatternFeature):
                     target = self._tool_body(feat, bodies)
-                    point, way = self._pattern_axis(feat, target, descriptors, round_ok=True)
+                    point, way = self._pattern_axis(feat, target, descriptors, places, round_ok=True)
                     tool_axes[feat.id] = (point, way)
                     copied = self._copy(
                         feat, target, circular_moves(point, way, feat.angle.degrees, feat.count), steps
@@ -513,7 +534,7 @@ class PartDocument:
                             f"A part with text or a thread cannot be hollowed: Cancel, delete {', '.join(details)} in Feature History, "
                             f"add the Shell, then add {them} again"
                         )
-                    open_faces = [self._find_pick(p, target, face_refs, descriptors) for p in feat.picks]
+                    open_faces = [self._find_pick(p, target, face_refs, descriptors, places) for p in feat.picks]
                     rounded_by = [
                         f.name for f in self.features[:idx]
                         if isinstance(f, (FilletFeature, ChamferFeature)) and f.id in built_ok
@@ -527,7 +548,7 @@ class PartDocument:
 
                 elif isinstance(feat, PlaneFeature):
                     base, warning = self._follow_face_ref(
-                        feat.base, idx, index_of, built_ok, descriptors, feat.base.fallback_plane,
+                        feat.base, idx, index_of, built_ok, descriptors, places, feat.base.fallback_plane,
                         "the place it was picked at",
                     )
                     tool_planes[feat.id] = base.offset(feat.offset, name=feat.name)
@@ -539,7 +560,7 @@ class PartDocument:
                     if feat.face is None:
                         raise FeatureError("Click the flat face for the text")
                     plane, warning = self._follow_face_ref(
-                        feat.face, idx, index_of, built_ok, descriptors, feat.face.fallback_plane,
+                        feat.face, idx, index_of, built_ok, descriptors, places, feat.face.fallback_plane,
                         "the place it was picked at",
                     )
                     tool_planes[feat.id] = plane
@@ -552,7 +573,9 @@ class PartDocument:
 
                 elif isinstance(feat, ThreadFeature):
                     target = self._tool_body(feat, bodies)
-                    place = follow_sketch(feat.face, sketches) if feat.face is not None else None
+                    place = follow_sketch(feat.face, sketches, places) if feat.face is not None else None
+                    if place is not None and place.sketch_id is None and find_round(target, place)[0] is None:
+                        place = feat.face  # one of something added after the Move, which did not go along
                     threaded = apply_thread(target, dataclasses.replace(feat, face=place))
                     bodies[feat.body_name] = threaded.shape
                     active_body_name = feat.body_name
@@ -561,10 +584,20 @@ class PartDocument:
                     where = "in a hole" if threaded.inside else "on a rod"
                     msg = f"{feat.size} thread {where}, {threaded.length_mm:.3f} mm long, gap {feat.gap.mm:.3f} mm"
 
+                elif isinstance(feat, MoveFeature):
+                    target = self._tool_body(feat, bodies)
+                    move = move_of(feat, target)
+                    if not move.stays:
+                        bodies[feat.body_name] = moved(target, move.trsf())
+                        self._note_move(feat.body_name, move, made, places, descriptors, steps)
+                    active_body_name = feat.body_name
+                    msg = self._move_text(feat)
+
                 else:
                     raise TypeError(f"Unsupported feature type: {type(feat)}")
 
                 built_ok.add(feat.id)
+                self._note_made(feat, made, places)
                 statuses.append(
                     FeatureBuildStatus(
                         feature_id=feat.id,
@@ -637,6 +670,8 @@ class PartDocument:
             measurements=measurements,
             tool_planes=tool_planes,
             tool_axes=tool_axes,
+            places=places,
+            body_name=active_body_name or "Main",
         )
         self.last_build = result
         return result
@@ -685,7 +720,7 @@ class PartDocument:
         return (p0.x, p0.y), (dx, dy)
 
     def _feature_edges(
-        self, feat: FilletFeature | ChamferFeature, target: TopoDS_Shape, descriptors: dict[str, list[FaceMatcher]]
+        self, feat: FilletFeature | ChamferFeature, target: TopoDS_Shape, descriptors: dict[str, list[FaceMatcher]], places: Places
     ) -> tuple[list[Any], str, list[str] | None]:
         """(edges of ``target``, warning, edge labels) a fillet / chamfer works on.
 
@@ -707,7 +742,7 @@ class PartDocument:
         if not feat.edge_refs:
             raise FeatureError("No edges picked: click the edges to round / chamfer")
         face_refs = self._face_refs_on(target, descriptors, feat)
-        res = resolve_edge_refs(target, feat.edge_refs, face_refs, descriptors)
+        res = resolve_edge_refs(target, feat.edge_refs, face_refs, descriptors, places)
         total = len(feat.edge_refs)
         if not res.edges:
             what = "The picked edge no longer exists" if total == 1 else f"None of the {total} picked edges exist anymore"
@@ -732,6 +767,46 @@ class PartDocument:
         except Exception:  # provenance must never break a rebuild: rule 3 (geometry) still works
             _log.warning("Rebuild: face provenance failed for '%s' (%s)", feat.name, feat.id, exc_info=True)
             return {}
+
+    # -- moves ------------------------------------------------------------------------------------------------
+
+    @staticmethod
+    def _note_made(feat: Feature, made: dict[str, list[str]], places: dict[str, Placement]) -> None:
+        """Remember which body ``feat`` became a part of."""
+        if isinstance(feat, BooleanFeature):
+            made.setdefault(feat.target_body, []).extend(made.get(feat.tool_body, []))
+            if not feat.keep_tool and feat.tool_body != feat.target_body:
+                made.pop(feat.tool_body, None)
+                places.pop(body_key(feat.tool_body), None)
+            return
+        name = getattr(feat, "body_name", None)
+        if name is None:
+            return
+        if getattr(feat, "operation", None) == OperationType.NEW_BODY:  # it takes the place of the old one
+            made[name] = []
+            places.pop(body_key(name), None)
+        made.setdefault(name, []).append(feat.id)
+
+    @staticmethod
+    def _note_move(
+        name: str, move: Placement, made: dict[str, list[str]], places: dict[str, Placement],
+        descriptors: dict[str, list[FaceMatcher]], steps: dict[str, list[ToolStep]],
+    ) -> None:
+        """Take everything that is known of a body along with it."""
+        for key in [body_key(name), *dict.fromkeys(made.get(name, []))]:
+            place = places[key] = places.get(key, Placement()).then(move)
+            if key in descriptors:
+                descriptors[key] = [m.moved(move, place) for m in descriptors[key]]
+            if key in steps and not move.stays:
+                steps[key] = [moved_step(s, move) for s in steps[key]]
+
+    @staticmethod
+    def _move_text(feat: MoveFeature) -> str:
+        shift = [f"{axis} {mm:.3f} mm" for axis, mm in zip("XYZ", feat.shift_mm) if mm]
+        turn = [f"{degrees:g} deg about {axis}" for axis, degrees in zip("XYZ", feat.turn_deg) if degrees]
+        parts = (["Moved " + ", ".join(shift)] if shift else []) + (["turned " + ", ".join(turn)] if turn else [])
+        text = "; ".join(parts) or "Not moved: every number is 0"
+        return text[0].upper() + text[1:]
 
     # -- stage 2 tools ----------------------------------------------------------------------------------------
 
@@ -777,13 +852,13 @@ class PartDocument:
         return ToolStep(True, tool, lambda: build_hole(sketch, long, target, check_fit=False).tool, fit)
 
     def _pattern_axis(
-        self, feat: Any, target: TopoDS_Shape, descriptors: dict[str, list[FaceMatcher]], *, round_ok: bool
+        self, feat: Any, target: TopoDS_Shape, descriptors: dict[str, list[FaceMatcher]], places: Places, *, round_ok: bool
     ) -> tuple[Any, Any]:
         """(point, unit direction) a pattern runs along / turns about, turned round when ``feat.reverse``."""
         edge = None
         if feat.axis == "edge" and feat.edge is not None:
-            edge = self._find_pick(feat.edge, target, self._face_refs_on(target, descriptors, feat), descriptors)
-        point, way = axis_of(feat.axis, edge, feat.edge, round_ok=round_ok)
+            edge = self._find_pick(feat.edge, target, self._face_refs_on(target, descriptors, feat), descriptors, places)
+        point, way = axis_of(feat.axis, edge, carry(feat.edge, places), round_ok=round_ok)
         return point, tuple(-c for c in way) if feat.reverse else way
 
     def _sources_text(self, sources: list[str]) -> str:
@@ -843,14 +918,15 @@ class PartDocument:
         target: TopoDS_Shape,
         face_refs: dict[int, FaceRef],
         descriptors: dict[str, list[FaceMatcher]],
+        places: Places,
     ) -> TopoDS_Shape:
         """The one edge / face of ``target`` a pick names; a ``FeatureError`` when it is gone or in several pieces."""
         if isinstance(pick, FacePick):
-            index = find_face(target, pick, face_refs)
+            index = find_face(target, pick, face_refs, places)
             if index is None:
                 raise FeatureError("A picked face is not there any more: edit the feature and pick again")
             return get_indexed_faces(target)[index]
-        edges = resolve_edge_refs(target, [pick], face_refs, descriptors).edges
+        edges = resolve_edge_refs(target, [pick], face_refs, descriptors, places).edges
         if len(edges) != 1:
             what = f"is in {len(edges)} pieces now" if edges else "is not there any more"
             raise FeatureError(f"A picked edge {what}: edit the feature and pick again")
@@ -872,13 +948,14 @@ class PartDocument:
         index_of: dict[str, int],
         built_ok: set[str],
         descriptors: dict[str, list[FaceMatcher]],
+        places: Places,
         unresolved_plane: SketchPlane,
         unresolved_name: str,
     ) -> tuple[SketchPlane, str]:
         """``_resolve_face_ref`` with unexpected failures turned into a plain ``FeatureError`` (and logged)."""
         try:
             return self._resolve_face_ref(
-                ref, idx, index_of, built_ok, descriptors, unresolved_plane, unresolved_name
+                ref, idx, index_of, built_ok, descriptors, places, unresolved_plane, unresolved_name
             )
         except FeatureError:
             raise
@@ -889,7 +966,7 @@ class PartDocument:
 
     def _measured_from(
         self, feat: SketchFeature, last_origin: tuple[float, float, float], idx: int, index_of: dict[str, int],
-        built_ok: set[str], descriptors: dict[str, list[FaceMatcher]],
+        built_ok: set[str], descriptors: dict[str, list[FaceMatcher]], places: Places,
     ) -> tuple[SketchPlane, str]:
         """(plane, warning): the plane of ``feat`` with its origin moved, in the plane, onto the face of ``origin_ref``.
 
@@ -897,7 +974,7 @@ class PartDocument:
         assert feat.origin_ref is not None
         last_place = dataclasses.replace(feat.origin_ref.fallback_plane, origin_mm=last_origin)
         face, warning = self._follow_face_ref(
-            feat.origin_ref, idx, index_of, built_ok, descriptors, last_place, "its last known place",
+            feat.origin_ref, idx, index_of, built_ok, descriptors, places, last_place, "its last known place",
         )
         plane = feat.plane
         across = sum(a * b for a, b in zip(face.normal, plane.normal))
@@ -916,6 +993,7 @@ class PartDocument:
         index_of: dict[str, int],
         built_ok: set[str],
         descriptors: dict[str, list[FaceMatcher]],
+        places: Places,
         unresolved_plane: SketchPlane | None = None,
         unresolved_name: str = "the last known plane",
     ) -> tuple[SketchPlane, str]:
@@ -924,10 +1002,11 @@ class PartDocument:
         Linked: the face where the producer's current parameters put it (``FaceMatcher.resolve``: the pick-time
         ``fallback_plane`` moved rigidly with the face); the producer must come earlier in the tree and have built.
         A linked reference that cannot be followed gives ``unresolved_plane`` (default ``fallback_plane``) and a
-        warning naming it ``unresolved_name``. ``FaceRef.fixed``: always ``fallback_plane``, no warning.
+        warning naming it ``unresolved_name``. ``FaceRef.fixed``: always ``fallback_plane``, no warning
+        (on a body that was moved: that place on it).
         """
         if not ref.is_linked:
-            return ref.fallback_plane, ""
+            return carry(ref, places).fallback_plane, ""
         producer = self.get_feature(ref.feature_id)
         if producer is None:
             reason = f"the feature that made it ('{ref.feature_id}') was deleted"
@@ -940,7 +1019,7 @@ class PartDocument:
         else:
             matcher = find_matcher(descriptors.get(producer.id, []), ref.role, ref.entity_id)
             if matcher is not None:
-                return matcher.resolve(ref.fallback_plane), ""
+                return matcher.follow(ref), ""
             reason = f"{producer.name} no longer has that face"
         plane = unresolved_plane if unresolved_plane is not None else ref.fallback_plane
         return plane, f"Not following its face: {reason} - using {unresolved_name}"

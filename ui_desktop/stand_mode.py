@@ -124,7 +124,7 @@ class StandModeMixin:
             self.viewport.clear_selection()
             self._status_label.setText(f"Lay Flat: {exc}. Click another face (Esc cancels).")
             return False
-        pick = face_pick(build.shape, face_index, build.face_refs)
+        pick = face_pick(build.shape, face_index, build.face_refs, build.put)
         self.cancel_lay_flat()
         self._stand(pick, "Lay Flat")
         self._status_label.setText("Lay Flat: the part stands on that face for printing. The design has not moved.")

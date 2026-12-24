@@ -27,6 +27,7 @@ from cad_core.modeling.features import (
     HoleFeature,
     HoleType,
     LinearPatternFeature,
+    MoveFeature,
     PlaneFeature,
     ShellFeature,
     SketchFeature,
@@ -41,7 +42,7 @@ from cad_core.units import Length
 DIM = "dim:"
 _FIELDS = (
     "distance", "radius", "z_plane", "diameter", "depth", "cbore_diameter", "cbore_depth", "csk_diameter", "spacing", "thickness", "offset",
-    "height", "x", "y", "gap", "length",
+    "height", "x", "y", "gap", "length", "dx", "dy", "dz",
 )
 #: What a length is called while its feature does not use it
 _LABELS = {
@@ -55,7 +56,7 @@ MAX_MM = 10_000.0
 
 @dataclass(frozen=True, slots=True)
 class SizeRow:
-    """One length of the part. ``mm`` is what the owner sees: always positive, but for the offset of a plane and the place of a text."""
+    """One length of the part. ``mm`` is what the owner sees: always positive, but for the offset of a plane, the place of a text and a Move."""
 
     ref: SizeRef
     where: str
@@ -102,6 +103,8 @@ def _keys(feature: Feature) -> list[tuple[str, str]]:
         return [("height", "Letter height"), ("depth", "Depth" if feature.cut else "Stands out"), ("x", "Position X"), ("y", "Position Y")]
     if isinstance(feature, ThreadFeature):
         return [("gap", "Gap")] + ([] if feature.whole else [("length", "Thread length")])
+    if isinstance(feature, MoveFeature):
+        return [("dx", "Move X"), ("dy", "Move Y"), ("dz", "Move Z")]
     return []
 
 
@@ -128,8 +131,9 @@ def _by_height(feature: FilletFeature | ChamferFeature) -> bool:
 
 
 def _any_sign(key: str) -> bool:
-    """A plane may lie on either side of its base, edges may be at any height, and a text on either side of the origin."""
-    return key in ("offset", "z_plane", "x", "y")
+    """A plane may lie on either side of its base, edges may be at any height, a text on either side of the origin, and a part may be
+    moved either way."""
+    return key in ("offset", "z_plane", "x", "y", "dx", "dy", "dz")
 
 
 def get_size(doc: PartDocument, ref: SizeRef) -> float | None:

@@ -30,12 +30,13 @@ TOOL_MENU: dict[str, tuple[str, str]] = {
     "plane": ("Offset Plane...", "Choose a plane or click a flat face, and type the offset"),
     "text": ("Text...", "Click a flat face and type the text: raised letters, or cut into the part"),
     "thread": ("Thread...", "Click the side of a rod or the wall of a hole: a metric thread that can be printed"),
+    "move": ("Move / Rotate...", "Type how far the part moves along X, Y and Z, and how far it turns"),
 }
 #: What a tool picks on the model: "auto" (edges and faces), "face" or "edge"
 PICK_MODES = {"measure": "auto", "mirror": "face", "linear_pattern": "edge", "circular_pattern": "edge", "shell": "face", "plane": "face",
-              "text": "face", "thread": "face"}
+              "text": "face", "thread": "face", "move": "face"}
 #: Tools that need a body to start
-NEED_BODY = ("measure", "mirror", "linear_pattern", "circular_pattern", "shell", "text", "thread")
+NEED_BODY = ("measure", "mirror", "linear_pattern", "circular_pattern", "shell", "text", "thread", "move")
 
 
 class ToolModeMixin:

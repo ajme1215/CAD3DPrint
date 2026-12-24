@@ -69,3 +69,10 @@ Report what is wrong by its letter and step, for example "B3: ...". Older hand t
 3. **Tools > Lay Flat...**, then click another flat side: the part stands on that one. **Stand as Drawn** in the Printing tab takes it back.
 4. Lay it on the top of the wide plate, export an STL and a STEP, save, and open the project again. In the slicer the STL stands on that side; the STEP file is as drawn.
 5. In Feature History, suppress the wide plate. The program says that the face is not there any more, and does not take another one. Ctrl+Z brings it back.
+
+## I. Move / Rotate (new, about 3 minutes)
+1. Open a part with a hole or a boss. Solid > **Move / Rotate...**: type 20 for Move Z and 30 for Turn Y. The part must move while you type. Press Enter.
+2. Sketch a circle on a slanted face of the moved part and extrude it 5 mm.
+3. Double-click **Move 1** in Feature History and set Turn Y to 0 and Turn Z to 45, then Enter. The new boss must still sit on the same face.
+4. Press Ctrl+Z twice and Ctrl+Y twice: the part must jump back and forth. Untick or suppress **Move 1**: the part is back where it was drawn, boss included.
+5. Save, close, open again: everything is as you left it, and Move X / Y / Z are in the Sizes list.

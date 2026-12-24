@@ -18,7 +18,7 @@ sample point of the face inside the feature's profile footprint; the most recent
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Sequence
 
 import numpy as np
@@ -33,9 +33,10 @@ from OCP.BRepTools import BRepTools
 from OCP.GeomAbs import GeomAbs_Plane
 from OCP.GProp import GProp_GProps
 from OCP.TopAbs import TopAbs_IN, TopAbs_ON
-from OCP.TopoDS import TopoDS_Face, TopoDS_Shape
+from OCP.TopoDS import TopoDS, TopoDS_Face, TopoDS_Shape
 from OCP.gp import gp_Pnt, gp_Pnt2d
 
+from cad_core.modeling.placement import Placement, Put
 from cad_core.modeling.planes import SketchPlane
 
 #: Extrude end cap (far side), extrude start cap (on the sketch plane side), extrude side face made from a sketch
@@ -50,27 +51,34 @@ class FaceRef:
     role: str
     fallback_plane: SketchPlane
     entity_id: str | None = None
+    #: Where the face had been moved to when it was picked (None: it was not)
+    put: Put | None = None
 
     def __post_init__(self) -> None:
         if self.role not in FACE_ROLES:
             raise ValueError(f"Unknown face role {self.role!r} (expected one of {FACE_ROLES})")
 
     @classmethod
-    def fixed(cls, plane: SketchPlane) -> FaceRef:
-        """An unlinked reference: always this plane."""
-        return cls(feature_id="", role="fixed", fallback_plane=plane)
+    def fixed(cls, plane: SketchPlane, put: Put | None = None) -> FaceRef:
+        """An unlinked reference: always this plane (with ``put``: this place on that body)."""
+        return cls(feature_id="", role="fixed", fallback_plane=plane, put=put)
+
+    def moved(self, move: Placement) -> FaceRef:
+        """An unlinked reference after its body was moved."""
+        return replace(self, fallback_plane=move.plane(self.fallback_plane))
 
     @property
     def is_linked(self) -> bool:
         return self.role != "fixed"
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "feature_id": self.feature_id,
             "role": self.role,
             "entity_id": self.entity_id,
             "fallback_plane": self.fallback_plane.to_dict(),
         }
+        return data if self.put is None else {**data, "put": self.put.to_dict()}
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> FaceRef:
@@ -80,6 +88,7 @@ class FaceRef:
             role=str(data.get("role", "fixed")),
             fallback_plane=SketchPlane.from_dict(data["fallback_plane"]),
             entity_id=str(ent) if ent is not None else None,
+            put=Put.from_dict(data.get("put")),
         )
 
 
@@ -186,7 +195,24 @@ class FaceMatcher:
     face_sign: float = 1.0
     profile_center: tuple[float, float, float] | None = None
     tip_mm: tuple[float, float, float] | None = None
+    #: Where the Move steps since it was made have put it; None: there were none
+    place: Placement | None = None
     _boxes: list[Bnd_Box] | None = None
+
+    def moved(self, move: Placement, place: Placement) -> FaceMatcher:
+        """The same face after its body was moved, to ``place`` in all."""
+        if move.stays:
+            return replace(self, place=place)
+
+        def point(p: tuple[float, float, float] | None) -> tuple[float, float, float] | None:
+            return None if p is None else move.point(p)
+
+        return replace(
+            self, descriptor=replace(self.descriptor, plane=move.plane(self.descriptor.plane)), sketch_plane=move.plane(self.sketch_plane),
+            profile=[TopoDS.Face_s(move.shape(face)) for face in self.profile], axis_origin=point(self.axis_origin),
+            axis_dir=None if self.axis_dir is None else move.direction(self.axis_dir), profile_center=point(self.profile_center),
+            tip_mm=point(self.tip_mm), place=place, _boxes=None,
+        )
 
     # -- footprint ------------------------------------------------------------------------------------------------
 
@@ -266,6 +292,16 @@ class FaceMatcher:
         return np.linalg.norm(uv - (a[None, :] + t[:, None] * seg[None, :]), axis=1)
 
     # -- following the face ---------------------------------------------------------------------------------------
+
+    def since(self, ref: FaceRef) -> Placement:
+        """How the face was moved since ``ref`` was picked on it."""
+        was = ref.put.place if ref.put is not None else Placement()
+        now = self.place if self.place is not None else Placement()
+        return Placement() if was == now else was.inverse().then(now)
+
+    def follow(self, ref: FaceRef) -> SketchPlane:
+        """The plane of ``ref`` where its face is now."""
+        return self.resolve(self.since(ref).plane(ref.fallback_plane))
 
     def resolve(self, fallback: SketchPlane) -> SketchPlane:
         """``fallback`` (the plane of the face when it was picked) moved rigidly to where the face is now.
@@ -602,7 +638,8 @@ def identify_faces(shape: TopoDS_Shape, matchers: Sequence[FaceMatcher]) -> dict
         for m in reversed(candidates):
             if m.matches(face_plane.normal, points):
                 d = m.descriptor
-                refs[idx] = FaceRef(d.feature_id, d.role, face_plane, d.entity_id)
+                put = Put(d.feature_id, m.place) if m.place is not None else None
+                refs[idx] = FaceRef(d.feature_id, d.role, face_plane, d.entity_id, put)
                 break
     return refs
 

@@ -109,3 +109,17 @@ printer bed at once. **Stand as Drawn** takes it back. When the check finds over
    reaches lower now: the status line, the line under the view and the Printing tab say so, the part stands as drawn, and STL / 3MF ask first. No other face is taken.
 6. **Better side** (`print_export/better_side.py`): the 12 largest flat sides on which the part does not fall over are checked for overhangs and size. One is offered
    only when fewer places hang over than now, or when the part fits the printer only there.
+
+## 5. Move / Rotate (built 2026-12-24)
+**What the owner gets:** Solid > **Move / Rotate...**: type how far the part moves along X, Y and Z and how far it turns, and see it before OK. It is a normal step of the
+Feature History: double-click to edit it, tick it off, delete it, undo it.
+
+**Rules**
+1. The whole body turns about X, then Y, then Z, against the clock when the arrow of that axis points at you, and is then shifted. It turns around its middle (of the exact
+   box around it) or around the origin.
+2. The three distances are in the Sizes list and may have names and formulas; they may be 0 or negative. Angles are not in that list, as in every other step.
+3. What is made on the part after the Move (sketch on a face, hole, fillet, shell, text, thread, mirror about a face, pattern along an edge) stays on the same place of the
+   part when the Move is changed, ticked off or deleted. Lay Flat keeps its face too.
+4. What is drawn on an origin plane or an offset plane stays where it is, before and after the Move: the Move takes along the body, not the sketches it was drawn with.
+5. Each pick on a moved part keeps where the part had been moved to then (`placement.Put`, `"put"` in the file, only after a Move). `BuildResult.places` says where each
+   step and body is now, and `placement.carry` takes the pick along. Files without a Move are what they always were.
