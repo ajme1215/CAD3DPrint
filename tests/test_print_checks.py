@@ -11,6 +11,7 @@ from OCP.BRepPrimAPI import BRepPrimAPI_MakeCone, BRepPrimAPI_MakeCylinder, BRep
 from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
 
 from cad_core import create_flanged_pulley_document, create_mounting_bracket_document, tessellate_shape
+from cad_core.modeling.hole_standards import all_presets
 from cad_core.modeling.features import (
     ChamferFeature,
     ExtrudeDirection,
@@ -27,7 +28,7 @@ from cad_core.modeling.tool_features import ShellFeature
 from cad_core.sketch.solver import Sketch
 from cad_core.tessellation import PrintMesh
 from cad_core.units import Angle
-from print_export.print_checks import Limits, problem_text, steep_overhangs, thin_walls, too_big
+from print_export.print_checks import Limits, problem_text, small_holes, steep_overhangs, thin_walls, too_big
 from tests.test_kernel_review import PICKED, Part, face_pick, mm
 
 LIMITS = Limits()
@@ -296,6 +297,116 @@ def test_holes_close_together_are_found_whichever_way_they_lie(turn):
 def test_the_wall_limit_can_be_changed():
     assert thin_walls(_mesh(_rib(0.6)), Limits(wall_mm=0.4)) == []
     assert thin_walls(_mesh(_rib(1.5)), Limits(wall_mm=2.0))
+
+
+# ---- Holes that close up -------------------------------------------------------------------------------
+
+
+def _small(part, **limits):
+    assert part.ok(), [st.message for st in part.built.feature_statuses]
+    return small_holes(part.built.shape, tessellate_shape(part.built.shape)[0], Limits(**limits))
+
+
+def _drilled(dia, at=((15, 10),), h=10, **kw) -> Part:
+    p = _box(30, 20, h)
+    p.add(HoleFeature, p.sketch(h, points=at), mm(dia), **{"extent": THROUGH, **kw})
+    return p
+
+
+def _outline_cut(draw) -> Part:
+    """A pocket through the box, its outline drawn with lines and arcs."""
+    p = _box()
+    s = Sketch(id="o", name="o")
+    draw(s)
+    p.doc.add_feature(SketchFeature(id="o", name="o", plane=SketchPlane.XY(10), sketch=s))
+    p.add(ExtrudeFeature, "o", mm(10), direction=ExtrudeDirection.REVERSE, operation=OperationType.CUT)
+    return p
+
+
+def _two_arcs(s: Sketch) -> None:
+    c, a, b = s.add_point(10, 10), s.add_point(9.5, 10), s.add_point(10.5, 10)
+    s.add_arc(c, a, b)
+    s.add_arc(c, b, a)
+
+
+def _slot(s: Sketch) -> None:
+    a, b, c, d = (s.add_point(*q) for q in ((8, 9.5), (14, 9.5), (14, 10.5), (8, 10.5)))
+    right, left = s.add_point(14, 10), s.add_point(8, 10)
+    s.add_line(a, b)
+    s.add_arc(right, b, c)
+    s.add_line(c, d)
+    s.add_arc(left, d, a)
+
+
+def _bore() -> Part:
+    p = Part()
+    p.block(0, 10, rects=[(0, 0, 30, 20)], circles=[(10, 10, 0.5)])
+    return p
+
+
+@pytest.mark.parametrize("part", [
+    lambda: _drilled(1),
+    lambda: _drilled(1, extent=ExtrudeExtent.BLIND, depth=mm(5), drill_point=True),
+    lambda: _drilled(1, hole_type=HoleType.COUNTERBORE, cbore_diameter=mm(4), cbore_depth=mm(3)),
+    _bore,
+    lambda: _tube(3, 0.5),
+    lambda: _outline_cut(_two_arcs),
+    lambda: _cut(_drilled(1), 8, 3, rects=[(10, 9.95, 10, 0.1)]),
+], ids=["through", "blind", "counterbore", "circle in the sketch", "tube", "two arcs", "split by a slot"])
+def test_a_small_hole_is_one_row(part):
+    (found,) = _small(part())
+    assert found.size_mm == pytest.approx(1.0) and found.count == 1
+    assert "round hole" in _text(found) and "1 mm" in _text(found) and len(found.areas)
+
+
+@pytest.mark.parametrize("part", [
+    lambda: _drilled(1.5),
+    lambda: _drilled(5),
+    lambda: _outline_cut(_slot),
+    lambda: _cut(_box(), 10, 10, circles=[(10, 0, 0.5)]),
+], ids=["exactly on the limit", "big", "slot", "half open"])
+def test_what_is_no_small_hole(part):
+    assert _small(part()) == []
+
+
+def test_a_pin_and_rounded_pocket_corners_are_no_holes():
+    pin = _box()
+    pin.block(10, 5, circles=[(10, 10, 0.5)])
+    assert _small(pin) == []
+    pocket = _cut(_box(), 10, 5, rects=[(5, 5, 10, 10)])
+    corners = [pocket.edge(q) for q in ((5, 5, 7.5), (15, 5, 7.5), (15, 15, 7.5), (5, 15, 7.5))]
+    pocket.add(FilletFeature, mm(0.5), edge_selector=PICKED, edge_refs=corners)
+    assert _small(pocket) == []
+
+
+def test_equal_holes_share_a_row():
+    p = _drilled(1.2, at=((5, 5), (10, 5), (15, 5), (20, 5)))
+    p.add(HoleFeature, p.sketch(10, points=[(10, 15)]), mm(1), extent=THROUGH)
+    found = _small(p)
+    assert [(round(f.size_mm, 3), f.count) for f in found] == [(1.0, 1), (1.2, 4)]
+    assert "4 round holes" in _text(found[1])
+
+
+def test_two_holes_on_one_axis_in_two_walls_count_as_two():
+    p = _side_view([(0, 0), (20, 0), (20, 20), (16, 20), (16, 4), (4, 4), (4, 20), (0, 20)])
+    s = Sketch(id="h", name="h")
+    s.add_circle(s.add_point(-10, 12), 0.5)
+    p.doc.add_feature(SketchFeature(id="h", name="h", plane=SketchPlane.YZ(), sketch=s))
+    p.doc.add_feature(ExtrudeFeature("c", "c", "h", mm(100), operation=OperationType.CUT, direction=ExtrudeDirection.SYMMETRIC))
+    p.ok()
+    if p.built.metrics.volume_mm3 > 4159.9:  # the front view may lie on the other side of the plane
+        s.points[next(iter(s.points))].x = 10
+    (found,) = _small(p)
+    assert found.count == 2
+
+
+def test_no_size_of_the_hole_wizard_is_called_too_small():
+    for preset in all_presets():
+        assert _small(_drilled(preset.diameter_mm)) == [], preset
+
+
+def test_the_hole_limit_can_be_changed():
+    assert _small(_drilled(2.5), hole_mm=3.0) and _small(_drilled(1), hole_mm=0.8) == []
 
 
 def test_the_checks_are_fast_on_a_big_mesh():

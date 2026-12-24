@@ -11,6 +11,10 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import numpy as np
+from OCP.BRepAdaptor import BRepAdaptor_Surface
+from OCP.GeomAbs import GeomAbs_Cylinder
+from OCP.TopAbs import TopAbs_REVERSED
+from OCP.TopoDS import TopoDS_Shape
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 from scipy.spatial import ConvexHull, QhullError, cKDTree
@@ -19,7 +23,8 @@ from vtkmodules.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray
 from vtkmodules.vtkCommonCore import reference, vtkPoints
 from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData, vtkStaticCellLocator
 
-from cad_core.tessellation import PrintMesh
+from cad_core.modeling.operations import get_indexed_faces
+from cad_core.tessellation import DisplayMesh, PrintMesh
 
 #: How far a ledge may stick out, and how wide a ceiling between walls may be, before filament sags
 LEDGE_MM = 2.0
@@ -35,6 +40,9 @@ _WALL_STEP_MM = 1.0  # distance of the points where the thickness is measured,
 _WALL_POINTS = 60_000  # and about how many at most: on a big part they lie farther apart
 _SAME_PLACE_STEPS = 5.0  # a narrow thin strip has few points
 _JUST_INSIDE_MM = 1e-3
+#: Round walls that go this far around are a hole; the end of a slot goes half around, a pocket corner a quarter
+_HOLE_SHARE = 0.75
+_SAME_MM = 1e-3
 _ALONG_MM = 0.5  # distance of the points in which an edge is measured
 _ACROSS_MM = 0.7  # and an area
 
@@ -53,13 +61,14 @@ class Limits:
 
 @dataclass(frozen=True, slots=True)
 class Problem:
-    """One row for the user. ``kind``: too_big, turn, lay_down, ledge, ceiling, air, thin."""
+    """One row for the user. ``kind``: too_big, turn, lay_down, ledge, ceiling, air, thin, hole."""
 
     kind: str
     size_mm: float = 0.0
     part_mm: tuple[float, float, float] = (0.0, 0.0, 0.0)
     bed_mm: tuple[float, float, float] = (0.0, 0.0, 0.0)
     turn_deg: float = 0.0
+    count: int = 1  # how many such holes
     areas: np.ndarray = field(default_factory=lambda: np.zeros((0, 3, 3)))  # triangles to mark, mm
     points: np.ndarray = field(default_factory=lambda: np.zeros((0, 3)))  # dots to mark, mm
     lines: tuple[np.ndarray, ...] = ()  # to draw beside the part, (N, 3) each
@@ -90,6 +99,10 @@ def problem_text(problem: Problem, length: Callable[[float], str]) -> str:
         return f"This place starts in the air, with nothing under it. {support}"
     if problem.kind == "thin":
         return f"This wall is only about {size} thick. It may come out weak or not at all."
+    if problem.kind == "hole":
+        if problem.count == 1:
+            return f"A round hole only {size} wide. It may close up: drill it after printing."
+        return f"{problem.count} round holes only {size} wide. They may close up: drill them after printing."
     raise ValueError(problem.kind)
 
 
@@ -306,3 +319,74 @@ def thin_walls(mesh: PrintMesh, limits: Limits) -> list[Problem]:
     place = _joined(near, len(points))
     found = [Problem("thin", float(thick[place == p].min()), points=points[place == p]) for p in np.unique(place)]
     return sorted(found, key=lambda problem: problem.size_mm)
+
+
+# ---- Holes that close up -------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class _RoundWall:
+    """A cylinder face with the material around it."""
+
+    face: int
+    radius: float
+    way: np.ndarray  # unit direction of the axis, always the same one for the same axis
+    foot: np.ndarray  # the point of the axis nearest to the origin
+    start: float  # along the axis
+    stop: float
+    around: float  # radians
+
+    def is_on(self, other: _RoundWall) -> bool:
+        return (
+            abs(self.radius - other.radius) < _SAME_MM and float(self.way @ other.way) > 1.0 - 1e-9
+            and float(np.linalg.norm(self.foot - other.foot)) < _SAME_MM
+        )
+
+
+def _round_walls(shape: TopoDS_Shape, below_mm: float) -> list[_RoundWall]:
+    walls = []
+    for i, face in enumerate(get_indexed_faces(shape)):
+        surface = BRepAdaptor_Surface(face, True)
+        if surface.GetType() != GeomAbs_Cylinder:
+            continue
+        cylinder = surface.Cylinder()
+        if 2.0 * cylinder.Radius() >= below_mm - _SAME_MM:
+            continue
+        if cylinder.Position().Direct() != (face.Orientation() == TopAbs_REVERSED):
+            continue  # a pin
+        d, p = cylinder.Axis().Direction(), cylinder.Axis().Location()
+        way, point = np.array([d.X(), d.Y(), d.Z()]), np.array([p.X(), p.Y(), p.Z()])
+        ends = np.array([surface.FirstVParameter(), surface.LastVParameter()]) + float(point @ way)
+        if way[np.argmax(np.abs(way) > 1e-6)] < 0.0:
+            way, ends = -way, -ends[::-1]
+        around = surface.LastUParameter() - surface.FirstUParameter()
+        walls.append(_RoundWall(i, cylinder.Radius(), way, point - float(point @ way) * way, float(ends[0]), float(ends[1]), around))
+    return walls
+
+
+def _holes_of(walls: list[_RoundWall]) -> list[list[_RoundWall]]:
+    """The walls that make up each hole: on one axis, one behind the other, and round most of the way."""
+    holes: list[list[_RoundWall]] = []
+    left = sorted(walls, key=lambda w: w.start)
+    while left:
+        hole = [left[0]]
+        for wall in left[1:]:
+            if wall.is_on(hole[0]) and wall.start <= max(w.stop for w in hole) + _SAME_MM:
+                hole.append(wall)
+        left = [w for w in left if not any(w is h for h in hole)]
+        long = max(w.stop for w in hole) - hole[0].start
+        if sum(w.around * (w.stop - w.start) for w in hole) >= _HOLE_SHARE * 2.0 * math.pi * long:
+            holes.append(hole)
+    return holes
+
+
+def small_holes(shape: TopoDS_Shape, display: DisplayMesh, limits: Limits) -> list[Problem]:
+    """Round, straight holes narrower than ``limits.hole_mm``, one row for each width. ``display``: the mesh of ``shape``."""
+    by_width: dict[float, list[list[_RoundWall]]] = {}
+    for hole in _holes_of(_round_walls(shape, limits.hole_mm)):
+        by_width.setdefault(round(2.0 * hole[0].radius, 3), []).append(hole)
+    corners = display.vertices[display.triangles]
+    return [
+        Problem("hole", width, count=len(holes), areas=corners[np.isin(display.face_ids, [w.face for h in holes for w in h])])
+        for width, holes in sorted(by_width.items())
+    ]
