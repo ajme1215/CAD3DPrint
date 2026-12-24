@@ -160,7 +160,7 @@ def test_what_is_not_one_size_is_not_taken_when_typed(text):
 
 @pytest.mark.parametrize(
     ("text", "unit", "mm"),
-    [("20", Unit.MM, 20.0), ("20", Unit.INCH, 508.0), ("54 3/4", Unit.INCH, 1390.65), ('3/4"', Unit.MM, 19.05), ("19 mm", Unit.INCH, 19.0), ("2,5", Unit.MM, 2.5)],
+    [("20", Unit.MM, 20.0), ("20", Unit.INCH, 508.0), ("41 3/8", Unit.INCH, 1050.925), ('3/4"', Unit.MM, 19.05), ("19 mm", Unit.INCH, 19.0), ("2,5", Unit.MM, 2.5)],
 )
 def test_one_size_is_still_read_when_typed(text, unit, mm):
     assert _parse_length_mm(text, unit) == pytest.approx(mm)

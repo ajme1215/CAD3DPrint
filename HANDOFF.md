@@ -31,7 +31,8 @@ state, the code map, known issues and the roadmap.
    ```
 4. **Current state (2026-12-24): start here.** The newest branch is **`print-tools`** (print checks), checked out in `.claude/worktrees/overnight`. It sits on
    `named-sizes`, which has a review of everything since `main` with its fixes (§1), and that sits on `bracket-to-stl`. **Not pushed:** `print-tools`, and
-   on `named-sizes` everything after `674f6b5`. Nothing is half done: **next is what the owner reports from `docs/CLICK_TESTS.md`** (part D first), fixed before
+   on `named-sizes` everything after `674f6b5`. The backup push waits for one answer from the owner (asked 2026-12-24); see what is still
+   local with `git log --oneline print-tools --not --remotes=origin`. Nothing is half done: **next is what the owner reports from `docs/CLICK_TESTS.md`** (part D first), fixed before
    anything new. **Text and threads (`docs/PRINT_TOOLS_PLAN.md` parts 2 and 3) start only after the owner has tested the print checks.** Nothing is
    **merged into `main`**; merging needs the owner's OK. The main project folder
    is still on the older `holes-and-edges`. The worktree has no venv of its own: run `../../../.venv/bin/python` from there.
@@ -50,8 +51,8 @@ state, the code map, known issues and the roadmap.
      - **5: built and reviewed** on the branch `named-sizes`, pushed as a backup (`docs/NAMED_SIZES_PLAN.md`). The click test is open;
        the state of each step is at the top of the plan.
      - **The owner's first click test** is worked in (`c781a68`, §1). The retest is open.
-     - **Test copy:** at `aa8c2ef` (`named-sizes`), moved 2026-12-24.
-   - **Waiting for the owner:** the click tests in `docs/CLICK_TESTS.md` (bracket and rim, Sizes panel, names and formulas), and the rest of the hand test in
+     - **Test copy:** at the newest `print-tools` commit, moved 2026-12-24 (`git -C ../test log -1 --oneline` shows which).
+   - **Waiting for the owner:** the click tests in `docs/CLICK_TESTS.md` (part D, print checks, first; then what the review changed, bracket and rim, Sizes panel, names and formulas), and the rest of the hand test in
      `docs/OVERNIGHT.md` (parts A to E). Fix what is reported there first.
    - What the local model read on the owner's sketches is in `Sketch Pics/solid_reading_results.md` in the main project folder (git-ignored, text only).
      No real sizes go into the public repo.

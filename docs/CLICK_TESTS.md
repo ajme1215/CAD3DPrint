@@ -1,10 +1,8 @@
 # Open click tests (start here)
 
-Last updated 2026-12-24. Start with part D. The newest version (`print-tools`) has everything for A to E:
+Last updated 2026-12-24. Start with part D. All of them can be done in the test copy, which has the newest version (`print-tools`):
 
-    cd ~/Projects/CAD3DPrint/.claude/worktrees/overnight && ../../../.venv/bin/python -m ui_desktop.app
-
-The test copy is still at `aa8c2ef` on `named-sizes`: it has no D and E. Say when the app is closed, then it can be moved.
+    cd ~/Projects/CAD3DPrint/.claude/worktrees/test && ../../../.venv/bin/python -m ui_desktop.app
 
 Report what is wrong by its letter and step, for example "B3: ...". Older hand tests (parts A to E there) are still open in `docs/OVERNIGHT.md`.
 
