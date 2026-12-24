@@ -35,6 +35,8 @@ from cad_core.modeling.tool_features import MAX_COPIES, MIN_COPIES
 from cad_core.units import DocumentUnits, Length, Unit
 from ui_desktop.solid_panel import PREVIEW_DEBOUNCE_MS
 
+SLOW_PREVIEW_MS = 500
+
 KEYS_HINT = "Enter = OK, Esc = Cancel"
 #: Label of the pick list per tool
 PICK_LABELS = {"measure": "Picked:", "shell": "Open faces:"}
@@ -158,8 +160,12 @@ class ToolPanel(QWidget):
         self._add_length(
             "gap", "Gap:",
             "Room between a printed screw and a printed nut, on every side of the thread; each gives half. "
-            "Too tight: type more. Loose: type less. For a metal screw or nut on the other side, type twice as much",
+            "Too tight: type more. Loose: type less",
         )
+        self.chk_metal = QCheckBox("The other part is metal", self)
+        self.chk_metal.setToolTip("Tick it for a bought screw or nut: it cannot give its half of the gap, so this part gives all of it")
+        self.chk_metal.toggled.connect(lambda *_: self._touch("metal"))
+        self._add_row("metal", "", self.chk_metal)
         self.chk_whole = QCheckBox("Along the whole face", self)
         self.chk_whole.toggled.connect(self._on_whole_ticked)
         self._add_row("whole", "", self.chk_whole)
@@ -316,11 +322,12 @@ class ToolPanel(QWidget):
 
     def _load_thread(self, session: ToolSession) -> None:
         f = session.feature
-        self._show_rows("size", "gap", "whole", "length", "other_end")
+        self._show_rows("size", "gap", "metal", "whole", "length", "other_end")
         self.show_size(session)
         self._load_length("gap", f.gap, lowest_mm=0.0)
         self.spins["gap"].setSingleStep(self._units.to_display(0.05))
         self._load_length("length", f.length)
+        self.chk_metal.setChecked(f.metal)
         self.chk_other_end.setChecked(f.other_end)
         self.chk_whole.setChecked(f.whole)
         self._on_whole_ticked()
@@ -465,6 +472,8 @@ class ToolPanel(QWidget):
             out["size"] = self.cmb_size.currentText()
         if "whole" in self._touched:
             out["whole"] = self.chk_whole.isChecked()
+        if "metal" in self._touched:
+            out["metal"] = self.chk_metal.isChecked()
         if "other_end" in self._touched:
             out["other_end"] = self.chk_other_end.isChecked()
         if "turn" in self._touched:
@@ -510,4 +519,5 @@ class ToolPanel(QWidget):
     def _touch(self, key: str) -> None:
         if not self._loading:
             self._touched.add(key)
-            self._timer.start()
+            # a long thread or text takes a second or more: wait until the typing or clicking has stopped
+            self._timer.start(SLOW_PREVIEW_MS if self.kind in ("thread", "text") else PREVIEW_DEBOUNCE_MS)

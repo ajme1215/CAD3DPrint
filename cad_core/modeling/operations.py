@@ -7,7 +7,7 @@ import logging
 import math
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Any, Callable, Sequence
 
 from OCP.Bnd import Bnd_Box
 from OCP.BRep import BRep_Builder, BRep_Tool
@@ -45,6 +45,7 @@ from cad_core.modeling import kernel_helper
 from cad_core.modeling.errors import FeatureError
 from cad_core.modeling.features import EdgeSelector, ExtrudeDirection
 from cad_core.modeling.planes import SketchPlane, outward_normal
+from cad_core.modeling.remember import Remembered
 
 
 @dataclass(frozen=True, slots=True)
@@ -214,16 +215,32 @@ def _compound(shapes: Sequence[TopoDS_Shape]) -> TopoDS_Shape:
     return comp
 
 
-def _volume(shape: TopoDS_Shape) -> float:
+#: Faces computed point by point (threads) make the kernel's measuring slow. From this many on, it stops at an accuracy that
+#: changes the result by a few millionths and takes a quarter of the time
+_MANY_COMPUTED = 20
+_QUICK_ACCURACY = 1e-3
+
+
+def _has_thread(shape: TopoDS_Shape) -> bool:
+    computed = (BRepAdaptor_Surface(f, False).GetType() == GeomAbs_BSplineSurface for f in get_indexed_faces(shape))
+    return sum(computed) >= _MANY_COMPUTED
+
+
+def _measured(measure: Callable[..., Any], shape: TopoDS_Shape) -> float:
     props = GProp_GProps()
-    BRepGProp.VolumeProperties_s(shape, props)
+    if _has_thread(shape):
+        measure(shape, props, _QUICK_ACCURACY)
+    else:
+        measure(shape, props)
     return abs(float(props.Mass()))
+
+
+def _volume(shape: TopoDS_Shape) -> float:
+    return _measured(BRepGProp.VolumeProperties_s, shape)
 
 
 def _area(shape: TopoDS_Shape) -> float:
-    props = GProp_GProps()
-    BRepGProp.SurfaceProperties_s(shape, props)
-    return abs(float(props.Mass()))
+    return _measured(BRepGProp.SurfaceProperties_s, shape)
 
 
 def touching_edges(shape: TopoDS_Shape) -> int:
@@ -488,15 +505,21 @@ def _sticks_out(inner: Bnd_Box, outer: Bnd_Box) -> float:
     return max([b[i] - a[i] for i in range(3)] + [a[i] - b[i] for i in range(3, 6)])
 
 
+_MEASURED: Remembered[ShapeMetrics] = Remembered()
+
+
 def analyze_shape(shape: TopoDS_Shape) -> ShapeMetrics:
+    """Volume, area and outer size. A part with a thread takes a second or more, so it is measured once."""
+    return _MEASURED.get(shape, None, lambda: _analyze(shape)) if _has_thread(shape) else _analyze(shape)
+
+
+def _analyze(shape: TopoDS_Shape) -> ShapeMetrics:
     checker = BRepCheck_Analyzer(shape)
     is_valid = bool(checker.IsValid())
 
     vol = _volume(shape)
 
-    sprops = GProp_GProps()
-    BRepGProp.SurfaceProperties_s(shape, sprops)
-    area = float(sprops.Mass())
+    area = _area(shape)
 
     quick, exact = Bnd_Box(), Bnd_Box()
     BRepBndLib.Add_s(shape, quick)

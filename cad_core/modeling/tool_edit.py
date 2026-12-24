@@ -34,6 +34,7 @@ from cad_core.modeling.features import (
     PlaneFeature,
     RevolveFeature,
     ShellFeature,
+    SketchFeature,
     TextFeature,
     ThreadFeature,
 )
@@ -346,13 +347,16 @@ class ToolSession(SolidFeatureSession):
             raise FeatureError("click a face, not an edge")
         return self._toggle_pick("edge", index, ref, limit=2)
 
+    def _sketches_before(self) -> list[SketchFeature]:
+        return [f for f in PartDocument.from_dict(self._base).features[: self.index] if isinstance(f, SketchFeature)]
+
     def click_face(self, index: int, point: Any = None) -> bool:
         """A click on face ``index`` of the pick model (see ``click_edge``), at ``point`` (world mm) when known."""
         if self.kind == "text":
             self._put_text(index, point)
             return True
         if self.kind == "thread":
-            pick = round_pick(self.pick_shape(), index)
+            pick = round_pick(self.pick_shape(), index, self._sketches_before())
             if pick != self.feature.face:  # the same one again keeps the size that was chosen
                 self.feature.face, self.feature.size = pick, suggest_size(pick)
             return True
@@ -396,12 +400,12 @@ class ToolSession(SolidFeatureSession):
     _MM_FIELDS = ("spacing", "thickness", "offset", "height", "depth", "x", "y", "gap", "length")
     _FIELDS = (
         "name", "suppressed", "sources", "plane", "base", "axis", "reverse", "count", "angle", "text", "cut",
-        "size", "whole", "other_end", *_MM_FIELDS
+        "size", "whole", "other_end", "metal", *_MM_FIELDS
     )
 
     def set_fields(self, **fields: Any) -> None:
         """Change fields without rebuilding: ``sources`` (feature ids), ``plane`` / ``base`` (FaceRef), ``axis``, ``reverse``,
-        ``count``, ``angle`` (degrees), ``text``, ``cut``, ``size``, ``whole``, ``other_end`` and lengths in mm (a value equal to the stored one up to round-off is the stored one)."""
+        ``count``, ``angle`` (degrees), ``text``, ``cut``, ``size``, ``whole``, ``other_end``, ``metal`` and lengths in mm (a value equal to the stored one up to round-off is the stored one)."""
         for key, value in fields.items():
             if key not in self._FIELDS or not hasattr(self.feature, key):
                 raise AttributeError(f"{type(self.feature).__name__} has no editable field {key!r}")

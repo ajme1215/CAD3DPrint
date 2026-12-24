@@ -175,6 +175,8 @@ def refused(ref: SizeRef, mm: float) -> str:
     """Why a length can never be ``mm``, or ""."""
     if not math.isfinite(mm):
         return "that is not a number"
+    if mm == 0.0 and ref.key == "gap":
+        return ""
     if mm <= 0.0 and not _any_sign(ref.key):
         return "a size must be more than 0"
     if abs(mm) > MAX_MM:

@@ -314,27 +314,42 @@ class TextFeature:
 @dataclass(frozen=True, slots=True)
 class RoundPick:
     """A clicked rod or hole: a point on its axis halfway along, the axis, its radius, and which of the two it is. It is found
-    again by its axis, so its width and length may change (``thread_ops.find_round``)."""
+    again by its axis, so its width and length may change (``thread_ops.find_round``), and it moves with its sketch
+    (``thread_ops.follow_sketch``)."""
 
     point_mm: tuple[float, float, float]
     axis: tuple[float, float, float]
     radius_mm: float
     inside: bool
+    #: Which one in the row of rods (or holes) on this axis, and how many there were
+    place: int = 0
+    places: int = 0
+    #: The sketch point the axis goes through, and how far from the sketch ``point_mm`` is
+    sketch_id: str | None = None
+    point_id: str | None = None
+    along_mm: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
-        return {"point_mm": list(self.point_mm), "axis": list(self.axis), "radius_mm": self.radius_mm, "inside": self.inside}
+        return {
+            "point_mm": list(self.point_mm), "axis": list(self.axis), "radius_mm": self.radius_mm, "inside": self.inside,
+            "place": self.place, "places": self.places, "sketch_id": self.sketch_id, "point_id": self.point_id,
+            "along_mm": self.along_mm,
+        }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> RoundPick:
         point, axis = (tuple(float(v) for v in data[key]) for key in ("point_mm", "axis"))
-        return cls(point, axis, float(data["radius_mm"]), bool(data["inside"]))  # type: ignore[arg-type]
+        return cls(  # type: ignore[arg-type]
+            point, axis, float(data["radius_mm"]), bool(data["inside"]), int(data.get("place", 0)), int(data.get("places", 0)),
+            data.get("sketch_id"), data.get("point_id"), float(data.get("along_mm", 0.0)),
+        )
 
 
 @dataclass(slots=True)
 class ThreadFeature:
     """A metric thread on a rod or in a hole. ``gap``: the room between a printed screw and a printed nut, on every side of the
     thread; each part gives half of it. Along the ``whole`` face, or ``length`` from its open end (``other_end``: from the
-    other one)."""
+    other one). ``metal``: the other part is a metal one, so this part gives the whole gap."""
 
     id: str
     name: str
@@ -343,6 +358,7 @@ class ThreadFeature:
     length: Length
     whole: bool = True
     other_end: bool = False
+    metal: bool = False
     face: RoundPick | None = None
     body_name: str = "Main"
     suppressed: bool = False
@@ -357,6 +373,7 @@ class ThreadFeature:
             "length": self.length.to_dict(),
             "whole": self.whole,
             "other_end": self.other_end,
+            "metal": self.metal,
             "face": self.face.to_dict() if self.face is not None else None,
             "body_name": self.body_name,
             "suppressed": self.suppressed,
@@ -373,6 +390,7 @@ class ThreadFeature:
             length=Length.from_dict(data["length"]),
             whole=bool(data.get("whole", True)),
             other_end=bool(data.get("other_end", False)),
+            metal=bool(data.get("metal", False)),
             face=RoundPick.from_dict(face) if face else None,
             body_name=data.get("body_name", "Main"),
             suppressed=bool(data.get("suppressed", False)),

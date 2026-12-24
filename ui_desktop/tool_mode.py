@@ -10,7 +10,7 @@ from __future__ import annotations
 import numpy as np
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction
-from PySide6.QtWidgets import QDockWidget, QMenu
+from PySide6.QtWidgets import QApplication, QDockWidget, QMenu
 
 from cad_core.modeling.feature_edit import PreviewResult, kind_of
 from cad_core.modeling.features import PlaneFeature
@@ -210,7 +210,11 @@ class ToolModeMixin:
             res = PreviewResult(False, missing, None, None)
             panel.set_hint(missing)
         else:
-            res = session.update()
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                res = session.update()
+            finally:
+                QApplication.restoreOverrideCursor()
             panel.set_result(res)
         self.last_tool_preview = res
         if not session.is_new and not session.dirty:

@@ -33,8 +33,8 @@ def test_a_thread_from_the_menu_and_edited(win, tmp_path):
     win.tool_actions["thread"].trigger()
     p = win.tool_panel
     assert win.sketch_state == "tool" and not p.btn_ok.isEnabled() and "side of a rod" in p.hint_label.text()
-    assert [r for r in ("size", "gap", "whole", "length", "other_end", "text", "x") if p.row_visible(r)] == [
-        "size", "gap", "whole", "length", "other_end"]
+    assert [r for r in ("size", "gap", "metal", "whole", "length", "other_end", "text", "x") if p.row_visible(r)] == [
+        "size", "gap", "metal", "whole", "length", "other_end"]
     click(win, face_at(win.tool_session.pick_shape(), z=0))
     assert "not round" in p.error_label.text() + win._status_label.text() and not p.btn_ok.isEnabled()
     click(win, round_at(win.tool_session.pick_shape(), 4.0))
@@ -50,11 +50,12 @@ def test_a_thread_from_the_menu_and_edited(win, tmp_path):
     open_from_history(win, "thr_1")
     p.spins["gap"].setValue(0.3)
     p.chk_whole.setChecked(False)
+    p.chk_metal.setChecked(True)
     assert p.spins["length"].isEnabled() and p.chk_other_end.isEnabled()
     p.spins["length"].setValue(8.0)
     assert win.commit_tool() == "thr_1"
     f = win.document.get_feature("thr_1")
-    assert (f.gap.mm, f.length.mm, f.whole, f.size) == (0.3, 8.0, False, "M8")
+    assert (f.gap.mm, f.length.mm, f.whole, f.size, f.metal) == (0.3, 8.0, False, "M8", True)
     assert win.undo() and volume(win) == pytest.approx(want, rel=1e-4)
 
 

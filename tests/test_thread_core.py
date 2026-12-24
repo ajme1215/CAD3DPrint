@@ -14,15 +14,16 @@ from scipy.spatial import cKDTree
 
 from cad_core import Length, PartDocument, Sketch, SketchFeature, SketchPlane, inspect_face
 from cad_core.modeling.feature_edit import SolidFeatureSession
-from cad_core.modeling.features import ExtrudeExtent, ExtrudeFeature, HoleFeature, OperationType, ThreadFeature
-from cad_core.modeling.operations import _volume, boolean_common, get_indexed_faces
+from cad_core.modeling.features import ExtrudeExtent, ExtrudeFeature, HoleFeature, HoleType, OperationType, RevolveFeature, ThreadFeature
+from cad_core.modeling import operations
+from cad_core.modeling.operations import _volume, add_exact_box, boolean_common, get_indexed_edges, get_indexed_faces, inspect_edge
 from cad_core.modeling.size_links import SizeRef
 from cad_core.modeling.sizes import change_sizes, list_sizes
 from cad_core.modeling.thread_ops import THREADS, Form, hold, thread_body, thread_form, thread_volume
 from cad_core.modeling.tool_edit import ToolSession
 from cad_core.tessellation import tessellate_shape
 from print_export.exporters import export_stl
-from print_export.print_checks import Limits, check_part
+from print_export.print_checks import Limits, check_part, problem_text
 from print_export.validator import validate_mesh
 from tests.test_text_core import read_stl, volume
 from tests.test_tools_core import rim_at
@@ -122,6 +123,16 @@ def test_every_size_is_closed_and_has_its_volume(size):
             assert thread_volume(form, length, inside) == pytest.approx(want, rel=1e-5)
             assert _volume(body) == pytest.approx(want, rel=1e-4)
             ready(body)
+
+
+@pytest.mark.parametrize("size", list(THREADS))
+def test_every_gap_and_length_gives_a_closed_body(size):
+    for i in range(13):
+        gap, length = 0.05 * i, (2.0 + 0.37 * i) * THREADS[size][1]
+        if hold(size, gap) > 0:
+            for inside in (False, True):
+                form = thread_form(size, gap, inside)
+                assert _volume(thread_body(form, length, inside)) == pytest.approx(thread_volume(form, length, inside), rel=1e-4)
 
 
 @pytest.mark.parametrize("size", ["M4", "M5", "M8", "M16", "M30"])
@@ -305,7 +316,7 @@ def test_a_pattern_of_threads_is_right_and_a_mirrored_one_is_said_to_be_left_han
 @pytest.mark.parametrize("make, radius, fields, words", [
     (lambda: bolt(3.0), 1.5, {}, "smallest printed thread is M4"),
     (lambda: nut(2.5), 1.25, {}, "heat-set inserts"),
-    (lambda: bolt(50.0, head=0.0), 25.0, {}, "choose another size"),
+    (lambda: bolt(50.0, head=0.0), 25.0, {}, "the largest thread is M30"),
     (bolt, 4.0, {"size": "M12"}, "M12 needs a rod about 12 mm wide"),
     (bolt, 4.0, {"gap": 2.0}, "0 to 1 mm"),
     (bolt, 4.0, {"gap": 0.6}, "slide through"),
@@ -341,12 +352,14 @@ def test_a_threaded_part_is_measured_exactly_and_quickly():
     doc = bolt(4.0)
     add_thread(doc, 2.0)
     shape, box = doc.last_build.shape, Bnd_Box()
+    start = time.perf_counter()
     BRepBndLib.AddOptimal_s(shape, box, False, True)
+    slow, ours = time.perf_counter() - start, Bnd_Box()
+    start = time.perf_counter()
+    add_exact_box(shape, ours, True)
+    assert time.perf_counter() - start < slow / 2
     m = doc.last_build.metrics
     assert (*m.bbox_min_mm, *m.bbox_max_mm) == pytest.approx(box.Get(), abs=1e-3)
-    start = time.perf_counter()
-    assert doc.rebuild().success
-    assert time.perf_counter() - start < 3.0  # was 3.2 s on a fast computer that did nothing else
 
 
 def test_the_sizes_panel_has_the_gap_and_the_length():
@@ -363,10 +376,280 @@ def test_a_small_thread_with_a_wide_gap_warns():
     assert not res.warnings
 
 
-@pytest.mark.parametrize("make, radius", [(bolt, 4.0), (nut, 4.0), (lambda: bolt(30.0, 40.0), 15.0)], ids=["M8 bolt", "M8 nut", "M30 bolt"])
-def test_a_standing_thread_gives_no_false_alarm_in_the_print_checks(make, radius):
-    doc = make()
-    add_thread(doc, radius)
+def _checked(doc: PartDocument, radius: float, **fields) -> list:
+    add_thread(doc, radius, **fields)
     shape = doc.last_build.shape
     display, mesh = tessellate_shape(shape)
-    assert [p for p in check_part(shape, display, mesh, Limits())] == []
+    return check_part(shape, display, mesh, Limits())
+
+
+@pytest.mark.parametrize("size", ["M4", "M5", "M6", "M8", "M16", "M20", "M30"])
+def test_a_standing_thread_gives_no_false_alarm_in_the_print_checks(size):
+    width, pitch = THREADS[size]
+    for length in (12.0, 17.0, 20.3):
+        assert _checked(bolt(width, length), width / 2, gap=0.1) == []
+        assert _checked(nut(width - pitch, length / 1.5, 2 * width), (width - pitch) / 2, size=size, gap=0.1) == []
+
+
+def test_a_thread_that_lies_down_is_one_row():
+    doc = PartDocument()
+    sk = Sketch(id="sk_1", name="Sketch 1")
+    sk.add_circle(sk.add_point(0.0, 0.0), 4.0)
+    doc.add_feature(SketchFeature("sk_1", "Sketch 1", SketchPlane.YZ(), sk))
+    doc.add_feature(ExtrudeFeature("ext_1", "Rod", "sk_1", mm(20.0)))
+    assert doc.rebuild().success
+    found = [p for p in _checked(doc, 4.0) if p.kind == "air"]
+    assert len(found) == 1 and found[0].count > 5
+    assert "thread prints best standing" in problem_text(found[0], str)
+
+
+# ---- what the review found --------------------------------------------------------------------------------------------
+
+
+def turned(points) -> PartDocument:
+    """A part turned around Z, from its (radius, height) outline."""
+    doc = PartDocument()
+    sk = Sketch(id="sk_1", name="Sketch 1")
+    ids = [sk.add_point(*p) for p in points]
+    for a, b in zip(ids, ids[1:] + ids[:1]):
+        sk.add_line(a, b)
+    doc.add_feature(SketchFeature("sk_1", "Sketch 1", SketchPlane.XZ(), sk))
+    doc.add_feature(RevolveFeature("rev_1", "Turned", "sk_1"))
+    assert doc.rebuild().success
+    return doc
+
+
+def drill(doc: PartDocument, top: float, dia: float, depth: float | None = None, name: str = "bore") -> None:
+    sk = Sketch(id=f"sk_{name}", name=f"Sketch {name}")
+    sk.add_point(0.0, 0.0)
+    sk.add_circle(sk.add_point(0.0, 0.0), 1.0)
+    doc.add_feature(SketchFeature(sk.id, sk.name, SketchPlane.XY(top), sk))
+    extent = ExtrudeExtent.THROUGH_ALL if depth is None else ExtrudeExtent.BLIND
+    doc.add_feature(HoleFeature(name, name, sk.id, mm(dia), extent=extent, depth=mm(depth or 1.0)))
+    assert doc.rebuild().success
+
+
+def widest(doc: PartDocument, low: float, high: float) -> float:
+    v = tessellate_shape(doc.last_build.shape)[1].vertices
+    v = v[(v[:, 2] >= low) & (v[:, 2] <= high)]
+    return float(np.hypot(v[:, 0], v[:, 1]).max())
+
+
+@pytest.mark.parametrize("chamfer", [0.0, 2.0])
+@pytest.mark.parametrize("depth", [None, 3.0], ids=["bore", "socket"])
+def test_what_is_inside_a_rod_stays(chamfer, depth):
+    doc = bolt(20.0, 20.0, 0.0)
+    if chamfer:
+        _with_chamfer(doc, rim_at(doc.last_build.shape, 0, 0, 20.0), chamfer)
+    drill(doc, 20.0, 8.0, depth)
+    add_thread(doc, 10.0)
+    v = tessellate_shape(doc.last_build.shape)[1].vertices
+    inner = v[np.hypot(v[:, 0], v[:, 1]) < 4.001]
+    assert inner[:, 2].min() == pytest.approx(0.0 if depth is None else 17.0) and inner[:, 2].max() == pytest.approx(20.0)
+    form, long = thread_form("M20", 0.2, False), 20.0 - chamfer
+    want = by_hand(form, long, False) + math.pi * form.root**2 * chamfer - math.pi * 16.0 * (depth or 20.0)
+    assert volume(doc) == pytest.approx(want, rel=2e-2 if chamfer else 1e-4)
+    ready(doc.last_build.shape)
+
+
+def test_a_letter_cut_into_the_tip_of_a_long_rod_stays():
+    doc = bolt(20.0, 100.0, 0.0)
+    plain = volume(doc)
+    s = ToolSession(doc, "text")
+    s.click_face(next(i for i in range(3) if inspect_face(s.pick_shape(), i).centroid_mm[2] > 99))
+    assert s.update(text="A", height=5.0, depth=0.3, cut=True).ok
+    s.commit(doc)
+    assert doc.rebuild().success
+    letter = plain - volume(doc)
+    add_thread(doc, 10.0)
+    assert volume(doc) + letter == pytest.approx(by_hand(thread_form("M20", 0.2, False), 100.0, False), rel=2e-5)
+
+
+def test_a_bore_too_close_to_the_thread_is_refused_with_the_width_that_fits():
+    doc = bolt(20.0, 20.0, 0.0)
+    drill(doc, 20.0, 16.9)
+    s = ToolSession(doc, "thread")
+    s.click_face(round_at(s.pick_shape(), 10.0))
+    res = s.update()
+    assert not res.ok and "within 16.3 mm" in res.message, res.message
+
+
+def test_a_pin_in_the_middle_of_a_hole_stays():
+    doc = turned([(1.0, 0.0), (12.0, 0.0), (12.0, 15.0), (6.0, 15.0), (6.0, 3.0), (1.0, 3.0)])
+    pin = Sketch(id="sk_2", name="Sketch 2")
+    pin.add_circle(pin.add_point(0.0, 0.0), 2.0)
+    doc.add_feature(SketchFeature("sk_2", "Sketch 2", SketchPlane.XY(0.0), pin))
+    doc.add_feature(ExtrudeFeature("ext_2", "Pin", "sk_2", mm(15.0), operation=OperationType.ADD))
+    assert doc.rebuild().success
+    before = volume(doc)
+    add_thread(doc, 6.0)
+    form = thread_form("M12", 0.2, True)
+    assert volume(doc) == pytest.approx(before + math.pi * 36 * 12 - by_hand(form, 12.0, True), rel=1e-4)
+    ready(doc.last_build.shape)
+
+
+@pytest.mark.parametrize("points", [
+    [(0, 0), (4, 0), (4, 20), (0, 24)],
+    [(0, 0), (4, 0), (4, 20), (3, 21), (3, 24), (0, 24)],
+    [(0, 0), (4, 0), (4, 20), (1, 23), (0, 23)],
+], ids=["pointed", "pilot", "long chamfer"])
+def test_the_tip_of_a_rod_keeps_its_form_and_lets_the_nut_on(points):
+    doc = turned(points)
+    _, res = add_thread(doc, 4.0)
+    assert not res.warnings and widest(doc, 20.0, 30.0) <= thread_form("M8", 0.2, True).root
+    top = max(p[1] for p in points)
+    assert doc.last_build.metrics.bbox_max_mm[2] == pytest.approx(top)
+    form = thread_form("M8", 0.2, False)
+    outline = np.array([p for p in points if p[1] >= 20], dtype=float)
+    z = np.linspace(20, top, 20001)
+    tip = np.trapezoid(math.pi * np.minimum(np.interp(z, outline[:, 1], outline[:, 0]), form.root) ** 2, z)
+    assert volume(doc) == pytest.approx(by_hand(form, 20.0, False) + tip, rel=1e-4)
+    ready(doc.last_build.shape)
+
+
+@pytest.mark.parametrize("points, radius, words", [
+    ([(0, -5), (9, -5), (9, 0), (4, 0), (4, 20), (3.7, 20), (3.7, 30), (0, 30)], 4.0, "the rod in front of it is 7.4 mm wide and must be less than 6.8"),
+    ([(0, 0), (9, 0), (9, 5), (4, 5), (4, 20), (9, 20), (9, 25), (0, 25)], 4.0, "neither end of it is open"),
+    ([(3.4, 0), (9, 0), (9, 24), (3.75, 24), (3.75, 20), (3.4, 20)], 3.4, ""),
+    ([(3.0, 0), (9, 0), (9, 20), (3.75, 20), (3.75, 15), (3.4, 15), (3.4, 5), (3.0, 5)], 3.4, "must be more than 7.7"),
+], ids=["thick pilot", "between shoulders", "open at one end", "narrow counterbore"])
+def test_a_thread_nothing_can_get_to_is_said(points, radius, words):
+    size = {} if radius == 4.0 else {"size": "M8"}
+    _, res = add_thread(turned(points), radius, **size)
+    assert (words in " ".join(res.warnings)) if words else not res.warnings, res.warnings
+
+
+def _two_plates(low: float, high: float) -> PartDocument:
+    """Two plates over each other, held together at the back, with one hole through both."""
+    doc = PartDocument()
+    for i, (z, h) in enumerate(((0.0, low), (high, 30.0 - high))):
+        sk = Sketch(id=f"sk_{i}", name=f"Sketch {i}")
+        sk.add_rectangle(-10, -10, 20, 30)
+        doc.add_feature(SketchFeature(sk.id, sk.name, SketchPlane.XY(z), sk))
+        doc.add_feature(ExtrudeFeature(f"ext_{i}", f"Plate {i}", sk.id, mm(h), operation=OperationType.ADD if i else OperationType.NEW_BODY))
+    sk = Sketch(id="sk_9", name="Sketch 9")
+    sk.add_rectangle(-10, 12, 20, 8)
+    doc.add_feature(SketchFeature("sk_9", "Sketch 9", SketchPlane.XY(0.0), sk))
+    doc.add_feature(ExtrudeFeature("ext_9", "Back", "sk_9", mm(30.0), operation=OperationType.ADD))
+    doc.rebuild()
+    drill(doc, 30.0, 6.8)
+    return doc
+
+
+def test_the_thread_stays_in_its_own_hole_of_two():
+    doc = _two_plates(10.0, 20.0)
+    s = ToolSession(doc, "thread")
+    shape = s.pick_shape()
+    walls = [i for i in range(len(get_indexed_faces(shape))) if inspect_face(shape, i).surface_type == "Cylinder"]
+    s.click_face(min(walls, key=lambda i: inspect_face(shape, i).centroid_mm[2]))
+    assert s.update(size="M8", whole=False, length=2.5).ok
+    s.commit(doc)
+    doc.get_feature("ext_0").distance = mm(3.0)
+    doc.get_feature("sk_1").plane = SketchPlane.XY(4.0)
+    doc.get_feature("ext_1").distance = mm(26.0)
+    assert doc.rebuild().success
+    plain = [inspect_face(doc.last_build.shape, i) for i in range(len(get_indexed_faces(doc.last_build.shape)))]
+    assert any(f.surface_type == "Cylinder" and f.centroid_mm[2] == pytest.approx(17.0) for f in plain)  # the upper one
+
+
+def test_the_thread_moves_with_the_sketch_of_its_rod_or_hole():
+    for doc, radius, sketch in ((bolt(), 4.0, "sk_2"), (nut(7.0), 3.5, "sk_2")):
+        fid, _ = add_thread(doc, radius, size="M8")
+        before = volume(doc)
+        for p in doc.get_feature(sketch).sketch.points.values():
+            p.x += 1.5
+        assert doc.rebuild().success, [s.message for s in doc.last_build.feature_statuses]
+        assert volume(doc) == pytest.approx(before, rel=1e-5)
+        again = PartDocument.from_dict(json.loads(json.dumps(doc.to_dict())))
+        assert again.rebuild().success and volume(again) == pytest.approx(before, rel=1e-5)
+
+
+def test_a_copied_countersunk_hole_lets_the_screw_in_too():
+    doc = nut(6.8, 12.0, 20.0)
+    f = doc.get_feature("hole_1")
+    f.hole_type, f.csk_diameter = HoleType.COUNTERSINK, mm(7.6)
+    sk = Sketch(id="sk_5", name="Sketch 5")
+    sk.add_rectangle(10, -10, 20, 20)
+    doc.features.insert(2, SketchFeature("sk_5", "Sketch 5", SketchPlane.XY(), sk))
+    doc.features.insert(3, ExtrudeFeature("ext_5", "More", "sk_5", mm(12.0), operation=OperationType.ADD))
+    assert doc.rebuild().success
+    whole = 40 * 20 * 12
+    fid, _ = add_thread(doc, 3.4, size="M8")
+    one = whole - volume(doc)
+    s = ToolSession(doc, "linear_pattern", source_ids=["hole_1", fid])
+    assert s.update(count=2, spacing=20.0).ok
+    s.commit(doc)
+    assert doc.rebuild().success and whole - volume(doc) == pytest.approx(2 * one, rel=1e-4)
+
+
+@pytest.mark.parametrize("hole, size", [(5.0, "M6"), (6.8, "M8"), (4.2, "M5"), (3.3, "M4"), (8.0, "M8"), (12.0, "M12"), (14.0, "M14")])
+def test_the_size_that_is_suggested_for_a_hole(hole, size):
+    s = ToolSession(nut(hole, 10.0, 30.0), "thread")
+    s.click_face(round_at(s.pick_shape(), hole / 2))
+    assert s.feature.size == size
+
+
+def test_a_metal_partner_leaves_the_whole_gap_to_this_part():
+    a, b = bolt(8.0), bolt(8.0)
+    _, res = add_thread(a, 4.0, gap=0.2, metal=True)
+    assert not res.warnings
+    add_thread(b, 4.0, gap=0.4, metal=False)
+    assert volume(a) == pytest.approx(volume(b), rel=1e-6)
+
+
+def test_a_mirrored_pattern_of_threads_is_said_to_be_left_handed():
+    doc = bolt(head=0.0, length=12.0)
+    fid, _ = add_thread(doc, 4.0)
+    s = ToolSession(doc, "linear_pattern", source_ids=["ext_2", fid])
+    assert s.update(count=2, spacing=15.0).ok
+    pattern, _ = s.commit(doc)
+    assert doc.rebuild().success
+    m = ToolSession(doc, "mirror", source_ids=[pattern])
+    m.click_face(next(i for i in range(200) if (f := inspect_face(m.pick_shape(), i)).surface_type == "Plane" and f.normal[2] < -0.9))
+    assert "left-handed" in " ".join(m.update().warnings)
+
+
+def test_a_chamfer_on_the_rim_of_a_thread_says_what_to_do():
+    doc = bolt(head=0.0, length=12.0)
+    add_thread(doc, 4.0)
+    shape = doc.last_build.shape
+    s = SolidFeatureSession(doc, "chamfer")
+    s.toggle_edge(next(
+        i for i in range(len(get_indexed_edges(shape))) if (e := inspect_edge(shape, i)).start_mm[2] == e.end_mm[2] == pytest.approx(12.0)
+    ))
+    res = s.update(distance=0.5)
+    assert not res.ok and "add this step, then add the thread again" in res.message
+
+
+def test_a_rod_drawn_as_two_arcs_gets_a_thread():
+    doc = PartDocument()
+    sk = Sketch(id="sk_1", name="Sketch 1")
+    c, a, b = sk.add_point(0.0, 0.0), sk.add_point(4.0, 0.0), sk.add_point(-4.0, 0.0)
+    sk.add_arc(c, a, b)
+    sk.add_arc(c, b, a)
+    doc.add_feature(SketchFeature("sk_1", "Sketch 1", SketchPlane.XY(), sk))
+    doc.add_feature(ExtrudeFeature("ext_1", "Rod", "sk_1", mm(12.0)))
+    assert doc.rebuild().success
+    add_thread(doc, 4.0)
+    assert volume(doc) == pytest.approx(by_hand(thread_form("M8", 0.2, False), 12.0, False), rel=1e-4)
+
+
+def test_small_messages():
+    _, res = add_thread(bolt(length=12.0), 4.0, whole=False, length=50.0)
+    assert "only 12 mm long" in " ".join(res.warnings)
+    _, res = add_thread(nut(8.0, size=8.8), 4.0)
+    assert "wall around the thread is thinner than 0.8 mm" in " ".join(res.warnings)
+    s = ToolSession(bolt(60.0, 40.0, 0.0), "thread")
+    s.click_face(round_at(s.pick_shape(), 30.0))
+    assert "the largest thread is M30" in s.update().message
+    doc = bolt(length=12.0)
+    fid, _ = add_thread(doc, 4.0)
+    assert change_sizes(doc, {SizeRef(fid, "gap"): 0.0}).ok
+
+
+def test_a_long_thread_is_measured_once():
+    doc = bolt(8.0, 140.0)
+    add_thread(doc, 4.0)
+    known = set(operations._MEASURED.known)
+    assert doc.rebuild().success
+    assert set(operations._MEASURED.known) == known  # measuring takes 3 s, at every later change of the part

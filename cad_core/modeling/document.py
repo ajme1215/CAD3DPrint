@@ -80,7 +80,7 @@ from cad_core.modeling.shell_ops import apply_shell
 from cad_core.modeling.size_links import SizeLinks
 from cad_core.modeling.solid_ops import extrude_profile, revolve_profile
 from cad_core.modeling.text_ops import apply_text
-from cad_core.modeling.thread_ops import apply_thread
+from cad_core.modeling.thread_ops import apply_thread, beside_thread, follow_sketch
 from cad_core.sketch.entities import SketchLine
 from cad_core.sketch.wire_builder import sketch_to_faces
 from cad_core.units import Angle, DocumentUnits, Length
@@ -394,6 +394,7 @@ class PartDocument:
                     if target is None:
                         raise FeatureError(f"Body '{feat.body_name}' not found")
                     edges, warning, labels = self._feature_edges(feat, target, descriptors)
+                    self._refuse_thread_edges(target, edges)
                     bodies[feat.body_name] = apply_fillet(target, edges, feat.radius.mm, labels)
                     active_body_name = feat.body_name
                     msg = f"Filleted {len(edges)} edge(s) at R={feat.radius.mm:.3f} mm"
@@ -403,6 +404,7 @@ class PartDocument:
                     if target is None:
                         raise FeatureError(f"Body '{feat.body_name}' not found")
                     edges, warning, labels = self._feature_edges(feat, target, descriptors)
+                    self._refuse_thread_edges(target, edges)
                     bodies[feat.body_name] = apply_chamfer(target, edges, feat.distance.mm, labels)
                     active_body_name = feat.body_name
                     msg = f"Chamfered {len(edges)} edge(s) at {feat.distance.mm:.3f} mm"
@@ -548,7 +550,8 @@ class PartDocument:
 
                 elif isinstance(feat, ThreadFeature):
                     target = self._tool_body(feat, bodies)
-                    threaded = apply_thread(target, feat)
+                    place = follow_sketch(feat.face, sketches) if feat.face is not None else None
+                    threaded = apply_thread(target, dataclasses.replace(feat, face=place))
                     bodies[feat.body_name] = threaded.shape
                     active_body_name = feat.body_name
                     steps[feat.id] = [ToolStep(cut, shape) for cut, shape in threaded.steps]
@@ -786,13 +789,24 @@ class PartDocument:
         return ", ".join(names) if sources else "the whole body"
 
     @staticmethod
+    def _refuse_thread_edges(target: TopoDS_Shape, edges: list[Any]) -> None:
+        if beside_thread(target, edges):  # the kernel cannot do it at any size
+            raise FeatureError(
+                "The rim of a thread cannot be rounded or chamfered: Cancel, delete the thread in Feature History, "
+                "add this step, then add the thread again"
+            )
+
+    @staticmethod
     def _mirrored_threads(feat: MirrorFeature, before: list[Feature], built_ok: set[str]) -> list[str]:
-        """Names of the threads a mirror copies."""
-        return [
-            f.name for f in before
-            if isinstance(f, ThreadFeature) and f.id in built_ok and f.body_name == feat.body_name
-            and (not feat.sources or f.id in feat.sources)
-        ]
+        """Names of the threads a mirror copies, also as part of a pattern or of another mirror."""
+        by_id = {f.id: f for f in before if f.id in built_ok and getattr(f, "body_name", None) == feat.body_name}
+        todo, seen = list(feat.sources or by_id), set()
+        while todo:
+            fid = todo.pop()
+            if fid in by_id and fid not in seen:
+                seen.add(fid)
+                todo += getattr(by_id[fid], "sources", [])
+        return [f.name for f in before if f.id in seen and isinstance(f, ThreadFeature)]
 
     def _copy(
         self, feat: Any, target: TopoDS_Shape, moves: list[Any], steps: dict[str, list[ToolStep]]
