@@ -31,6 +31,7 @@ from cad_core.modeling.features import (
     ShellFeature,
     SketchFeature,
     TextFeature,
+    ThreadFeature,
 )
 from cad_core.modeling.formulas import Formula, FormulaError, check_name, parse_formula, work_out, work_out_each
 from cad_core.modeling.size_links import SAME_MM, SizeLink, SizeLinks, SizeRef
@@ -40,12 +41,13 @@ from cad_core.units import Length
 DIM = "dim:"
 _FIELDS = (
     "distance", "radius", "z_plane", "diameter", "depth", "cbore_diameter", "cbore_depth", "csk_diameter", "spacing", "thickness", "offset",
-    "height", "x", "y",
+    "height", "x", "y", "gap", "length",
 )
 #: What a length is called while its feature does not use it
 _LABELS = {
     "distance": "Distance", "depth": "Depth", "cbore_diameter": "Counterbore diameter", "cbore_depth": "Counterbore depth",
     "csk_diameter": "Countersink diameter", "z_plane": "Edges at height",
+    "length": "Thread length",
 }
 #: Larger than this is a slip of the pen (the Inspector has the same limit)
 MAX_MM = 10_000.0
@@ -98,6 +100,8 @@ def _keys(feature: Feature) -> list[tuple[str, str]]:
         return [("offset", "Offset")]
     if isinstance(feature, TextFeature):
         return [("height", "Letter height"), ("depth", "Depth" if feature.cut else "Stands out"), ("x", "Position X"), ("y", "Position Y")]
+    if isinstance(feature, ThreadFeature):
+        return [("gap", "Gap")] + ([] if feature.whole else [("length", "Thread length")])
     return []
 
 

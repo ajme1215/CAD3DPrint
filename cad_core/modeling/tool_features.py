@@ -309,3 +309,71 @@ class TextFeature:
             body_name=data.get("body_name", "Main"),
             suppressed=bool(data.get("suppressed", False)),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class RoundPick:
+    """A clicked rod or hole: a point on its axis halfway along, the axis, its radius, and which of the two it is. It is found
+    again by its axis, so its width and length may change (``thread_ops.find_round``)."""
+
+    point_mm: tuple[float, float, float]
+    axis: tuple[float, float, float]
+    radius_mm: float
+    inside: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"point_mm": list(self.point_mm), "axis": list(self.axis), "radius_mm": self.radius_mm, "inside": self.inside}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> RoundPick:
+        point, axis = (tuple(float(v) for v in data[key]) for key in ("point_mm", "axis"))
+        return cls(point, axis, float(data["radius_mm"]), bool(data["inside"]))  # type: ignore[arg-type]
+
+
+@dataclass(slots=True)
+class ThreadFeature:
+    """A metric thread on a rod or in a hole. ``gap``: the room between a printed screw and a printed nut, on every side of the
+    thread; each part gives half of it. Along the ``whole`` face, or ``length`` from its open end (``other_end``: from the
+    other one)."""
+
+    id: str
+    name: str
+    size: str
+    gap: Length
+    length: Length
+    whole: bool = True
+    other_end: bool = False
+    face: RoundPick | None = None
+    body_name: str = "Main"
+    suppressed: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "type": "thread",
+            "id": self.id,
+            "name": self.name,
+            "size": self.size,
+            "gap": self.gap.to_dict(),
+            "length": self.length.to_dict(),
+            "whole": self.whole,
+            "other_end": self.other_end,
+            "face": self.face.to_dict() if self.face is not None else None,
+            "body_name": self.body_name,
+            "suppressed": self.suppressed,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> ThreadFeature:
+        face = data.get("face")
+        return cls(
+            id=data["id"],
+            name=data["name"],
+            size=str(data["size"]),
+            gap=Length.from_dict(data["gap"]),
+            length=Length.from_dict(data["length"]),
+            whole=bool(data.get("whole", True)),
+            other_end=bool(data.get("other_end", False)),
+            face=RoundPick.from_dict(face) if face else None,
+            body_name=data.get("body_name", "Main"),
+            suppressed=bool(data.get("suppressed", False)),
+        )

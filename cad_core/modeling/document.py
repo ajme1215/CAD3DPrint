@@ -34,6 +34,7 @@ from cad_core.modeling.features import (
     ShellFeature,
     SketchFeature,
     TextFeature,
+    ThreadFeature,
     feature_from_dict,
 )
 from cad_core.modeling.operations import (
@@ -79,6 +80,7 @@ from cad_core.modeling.shell_ops import apply_shell
 from cad_core.modeling.size_links import SizeLinks
 from cad_core.modeling.solid_ops import extrude_profile, revolve_profile
 from cad_core.modeling.text_ops import apply_text
+from cad_core.modeling.thread_ops import apply_thread
 from cad_core.sketch.entities import SketchLine
 from cad_core.sketch.wire_builder import sketch_to_faces
 from cad_core.units import Angle, DocumentUnits, Length
@@ -103,6 +105,7 @@ _FEATURE_KINDS: dict[type, str] = {
     ShellFeature: "shell",
     PlaneFeature: "plane",
     TextFeature: "text",
+    ThreadFeature: "thread",
 }
 
 
@@ -459,7 +462,11 @@ class PartDocument:
                         "the place it was picked at",
                     )
                     tool_planes[feat.id] = plane
+                    threads = self._mirrored_threads(feat, self.features[:idx], built_ok)
                     copied = self._copy(feat, target, [mirror_move(plane)], steps)
+                    if threads:
+                        note = f"the mirrored copy of {', '.join(threads)} turns the wrong way (left-handed): no normal nut or screw fits it"
+                        warning = "; ".join(w for w in (warning, note) if w)
                     bodies[feat.body_name] = copied.shape
                     active_body_name = feat.body_name
                     warning = "; ".join(w for w in (warning, copied.warning) if w)
@@ -492,14 +499,14 @@ class PartDocument:
                     if not feat.picks:
                         raise FeatureError("Click the face(s) to leave open")
                     face_refs = self._face_refs_on(target, descriptors, feat)
-                    texts = [
+                    details = [
                         f'"{f.name}"' for f in self.features[:idx]
-                        if isinstance(f, TextFeature) and f.id in built_ok and f.body_name == feat.body_name
+                        if isinstance(f, (TextFeature, ThreadFeature)) and f.id in built_ok and f.body_name == feat.body_name
                     ]
-                    if texts:  # the kernel tries for half a minute and gives up
-                        them = "it" if len(texts) == 1 else "them"
+                    if details:  # the kernel tries for half a minute and gives up
+                        them = "it" if len(details) == 1 else "them"
                         raise FeatureError(
-                            f"A part with text cannot be hollowed: Cancel, delete {', '.join(texts)} in Feature History, "
+                            f"A part with text or a thread cannot be hollowed: Cancel, delete {', '.join(details)} in Feature History, "
                             f"add the Shell, then add {them} again"
                         )
                     open_faces = [self._find_pick(p, target, face_refs, descriptors) for p in feat.picks]
@@ -538,6 +545,16 @@ class PartDocument:
                     steps[feat.id] = [ToolStep(feat.cut, lettered.tool)]
                     warning = "; ".join(w for w in (warning, lettered.warning) if w)
                     msg = f"Text {feat.depth.mm:.3f} mm {'deep' if feat.cut else 'high'}, letters {feat.height.mm:.3f} mm"
+
+                elif isinstance(feat, ThreadFeature):
+                    target = self._tool_body(feat, bodies)
+                    threaded = apply_thread(target, feat)
+                    bodies[feat.body_name] = threaded.shape
+                    active_body_name = feat.body_name
+                    steps[feat.id] = [ToolStep(cut, shape) for cut, shape in threaded.steps]
+                    warning = threaded.warning
+                    where = "in a hole" if threaded.inside else "on a rod"
+                    msg = f"{feat.size} thread {where}, {threaded.length_mm:.3f} mm long, gap {feat.gap.mm:.3f} mm"
 
                 else:
                     raise TypeError(f"Unsupported feature type: {type(feat)}")
@@ -767,6 +784,15 @@ class PartDocument:
     def _sources_text(self, sources: list[str]) -> str:
         names = [f.name for f in self.features if f.id in sources]
         return ", ".join(names) if sources else "the whole body"
+
+    @staticmethod
+    def _mirrored_threads(feat: MirrorFeature, before: list[Feature], built_ok: set[str]) -> list[str]:
+        """Names of the threads a mirror copies."""
+        return [
+            f.name for f in before
+            if isinstance(f, ThreadFeature) and f.id in built_ok and f.body_name == feat.body_name
+            and (not feat.sources or f.id in feat.sources)
+        ]
 
     def _copy(
         self, feat: Any, target: TopoDS_Shape, moves: list[Any], steps: dict[str, list[ToolStep]]

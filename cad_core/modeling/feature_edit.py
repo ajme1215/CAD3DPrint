@@ -71,6 +71,7 @@ from cad_core.modeling.features import (
     ShellFeature,
     SketchFeature,
     TextFeature,
+    ThreadFeature,
     feature_from_dict,
 )
 from cad_core.modeling.hole_ops import CENTER_MERGE_TOL_MM, default_direction, hole_centers
@@ -129,6 +130,7 @@ _KIND_NAMING: dict[str, tuple[str, str, type]] = {
     "shell": ("she", "Shell", ShellFeature),
     "plane": ("pln", "Plane", PlaneFeature),
     "text": ("txt", "Text", TextFeature),
+    "thread": ("thr", "Thread", ThreadFeature),
 }
 
 #: Face roles in words (see cad_core/modeling/references.py)

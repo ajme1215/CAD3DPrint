@@ -35,6 +35,7 @@ from cad_core.modeling.features import (
     RevolveFeature,
     ShellFeature,
     TextFeature,
+    ThreadFeature,
 )
 from cad_core.modeling.font_outlines import clean_text
 from cad_core.modeling.measure import Measurement
@@ -42,9 +43,10 @@ from cad_core.modeling.operations import analyze_shape
 from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.references import FaceRef
 from cad_core.modeling.text_ops import face_middle, face_under
+from cad_core.modeling.thread_ops import round_pick, suggest_size
 from cad_core.units import Angle, Length
 
-TOOL_KINDS = ("measure", "mirror", "linear_pattern", "circular_pattern", "shell", "plane", "text")
+TOOL_KINDS = ("measure", "mirror", "linear_pattern", "circular_pattern", "shell", "plane", "text", "thread")
 #: Tools that copy features or the whole body
 COPY_KINDS = ("mirror", "linear_pattern", "circular_pattern")
 #: Tools that run along / about an axis
@@ -56,6 +58,8 @@ DEFAULT_LETTER_MM = 8.0
 DEFAULT_TEXT_DEPTH_MM = 0.8
 #: A click for the place of a text is rounded to this (mm)
 TEXT_STEP_MM = 0.1
+DEFAULT_GAP_MM = 0.2
+DEFAULT_THREAD_MM = 15.0
 #: Tools that start from a plane -> the field that names it
 PLANE_FIELDS = {"mirror": "plane", "plane": "base"}
 #: The origin planes offered by the tools that need a plane
@@ -66,13 +70,14 @@ MSG_TOOL_INPUT = {
     "measure": "Click an edge or a face to measure it; click a second one for the distance between them",
     "shell": "Click the face(s) to leave open, for example the top",
     "text": "Click the flat face for the text",
+    "thread": "Click the side of a rod or the wall of a hole",
 }
 MSG_TYPE_TEXT = "Type the text"
 
 
 def can_be_copied(feat: Feature | None) -> bool:
     """Mirrors and patterns can repeat this feature: it adds / cuts a shape of its own."""
-    if isinstance(feat, (ExtrudeFeature, RevolveFeature, HoleFeature, TextFeature)):
+    if isinstance(feat, (ExtrudeFeature, RevolveFeature, HoleFeature, TextFeature, ThreadFeature)):
         return True
     return kind_of(feat) in COPY_KINDS and bool(getattr(feat, "sources", None))
 
@@ -173,6 +178,8 @@ class ToolSession(SolidFeatureSession):
             return TextFeature(
                 fid, name, "", Length.from_mm(DEFAULT_LETTER_MM), Length.from_mm(DEFAULT_TEXT_DEPTH_MM)
             )
+        if self.kind == "thread":
+            return ThreadFeature(fid, name, "M8", Length.from_mm(DEFAULT_GAP_MM), Length.from_mm(DEFAULT_THREAD_MM))
         return MeasureFeature(fid, name)
 
     # -- what the panel shows ---------------------------------------------------------------------------------------
@@ -189,6 +196,8 @@ class ToolSession(SolidFeatureSession):
     def missing_input(self) -> str:
         if self.kind == "text" and self.feature.face is not None:
             return "" if clean_text(self.feature.text) else MSG_TYPE_TEXT
+        if self.kind == "thread" and self.feature.face is not None:
+            return ""
         return MSG_TOOL_INPUT[self.kind] if self.kind in MSG_TOOL_INPUT and not self._picks() else ""
 
     def measurement(self) -> Measurement | None:
@@ -342,6 +351,11 @@ class ToolSession(SolidFeatureSession):
         if self.kind == "text":
             self._put_text(index, point)
             return True
+        if self.kind == "thread":
+            pick = round_pick(self.pick_shape(), index)
+            if pick != self.feature.face:  # the same one again keeps the size that was chosen
+                self.feature.face, self.feature.size = pick, suggest_size(pick)
+            return True
         if self.kind in PLANE_FIELDS:
             setattr(self.feature, PLANE_FIELDS[self.kind], self._plane_from_face(index))
             return True
@@ -379,14 +393,15 @@ class ToolSession(SolidFeatureSession):
 
     # -- fields -----------------------------------------------------------------------------------------------------
 
-    _MM_FIELDS = ("spacing", "thickness", "offset", "height", "depth", "x", "y")
+    _MM_FIELDS = ("spacing", "thickness", "offset", "height", "depth", "x", "y", "gap", "length")
     _FIELDS = (
-        "name", "suppressed", "sources", "plane", "base", "axis", "reverse", "count", "angle", "text", "cut", *_MM_FIELDS
+        "name", "suppressed", "sources", "plane", "base", "axis", "reverse", "count", "angle", "text", "cut",
+        "size", "whole", "other_end", *_MM_FIELDS
     )
 
     def set_fields(self, **fields: Any) -> None:
         """Change fields without rebuilding: ``sources`` (feature ids), ``plane`` / ``base`` (FaceRef), ``axis``, ``reverse``,
-        ``count``, ``angle`` (degrees), ``text``, ``cut`` and lengths in mm (a value equal to the stored one up to round-off is the stored one)."""
+        ``count``, ``angle`` (degrees), ``text``, ``cut``, ``size``, ``whole``, ``other_end`` and lengths in mm (a value equal to the stored one up to round-off is the stored one)."""
         for key, value in fields.items():
             if key not in self._FIELDS or not hasattr(self.feature, key):
                 raise AttributeError(f"{type(self.feature).__name__} has no editable field {key!r}")

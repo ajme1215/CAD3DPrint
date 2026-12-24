@@ -6,9 +6,7 @@ add or take away, and a result that does not fit is refused.
 
 from __future__ import annotations
 
-import hashlib
 import math
-from collections import OrderedDict
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from typing import Sequence
@@ -16,27 +14,31 @@ from typing import Sequence
 import numpy as np
 from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
 from OCP.BRepAlgoAPI import BRepAlgoAPI_Common, BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
-from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy, BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeVertex, BRepBuilderAPI_MakeWire
+from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge, BRepBuilderAPI_MakeFace, BRepBuilderAPI_MakeVertex, BRepBuilderAPI_MakeWire
 from OCP.BRepCheck import BRepCheck_Analyzer
 from OCP.BRepExtrema import BRepExtrema_DistShapeShape
-from OCP.BRepGProp import BRepGProp
 from OCP.BRepPrimAPI import BRepPrimAPI_MakePrism
-from OCP.GProp import GProp_GProps
 from OCP.Geom import Geom_BezierCurve
 from OCP.GeomAbs import GeomAbs_Plane
 from OCP.TColgp import TColgp_Array1OfPnt
-from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE
-from OCP.TopExp import TopExp
-from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape
 from OCP.TopoDS import TopoDS_Face, TopoDS_Shape
 from OCP.gp import gp_Pnt, gp_Vec
 
-from cad_core.modeling import kernel_helper
 from cad_core.modeling.copy_ops import _pieces_warning, _shape_list
 from cad_core.modeling.errors import FeatureError
 from cad_core.modeling.font_outlines import Segment, clean_text, missing_characters, program_font
-from cad_core.modeling.operations import _compound, _run_boolean, _volume, boolean_common, get_indexed_edges, get_indexed_faces
+from cad_core.modeling.operations import (
+    _area,
+    _compound,
+    _run_boolean,
+    _volume,
+    boolean_common,
+    get_indexed_edges,
+    get_indexed_faces,
+    touching_edges,
+)
 from cad_core.modeling.planes import SketchPlane, outward_normal
+from cad_core.modeling.remember import Remembered, fresh_copy
 from cad_core.modeling.tool_features import TextFeature
 
 MIN_LETTER_MM = 1.0
@@ -47,8 +49,6 @@ _ON_PLANE_MM = 1e-3
 #: The least room between two letters, as a share of the height of a capital letter
 _MIN_GAP = 0.03
 _STRIP = 20
-#: Texts remembered: every change of the part rebuilds all features, and a long text can take seconds
-REMEMBER = 16
 #: Volumes and areas are the same within this share
 _SAME = 1e-3
 
@@ -187,12 +187,6 @@ def _face(outlines: list[Outline], corner) -> TopoDS_Face:
     return make.Face()
 
 
-def _area(shape: TopoDS_Shape) -> float:
-    props = GProp_GProps()
-    BRepGProp.SurfaceProperties_s(shape, props)
-    return abs(float(props.Mass()))
-
-
 def _faces_on(target: TopoDS_Shape, plane: SketchPlane) -> list[TopoDS_Face]:
     """The faces of ``target`` that lie on ``plane`` and look the same way."""
     out = []
@@ -253,24 +247,18 @@ def check_text(feat: TextFeature) -> str:
     return text
 
 
-_remembered: OrderedDict[tuple, TextResult] = OrderedDict()
+_REMEMBERED: Remembered[TextResult] = Remembered()
 
 
 def apply_text(target: TopoDS_Shape, feat: TextFeature, plane: SketchPlane) -> TextResult:
     """``target`` with the letters of ``feat`` added on ``plane`` or cut into it; worked out once for the same part and text."""
     text = check_text(feat)
-    key = (
-        hashlib.sha256(kernel_helper.as_text(target)).hexdigest(), text, feat.cut, feat.height.mm, feat.depth.mm,
-        feat.x.mm, feat.y.mm, feat.angle.degrees, plane.origin_mm, plane.normal, plane.x_dir,
+    rest = (
+        text, feat.cut, feat.height.mm, feat.depth.mm, feat.x.mm, feat.y.mm, feat.angle.degrees, plane.origin_mm, plane.normal,
+        plane.x_dir,
     )
-    if key not in _remembered:
-        _remembered[key] = _apply_text(target, text, feat, plane)
-        if len(_remembered) > REMEMBER:
-            _remembered.popitem(last=False)
-    _remembered.move_to_end(key)
-    made = _remembered[key]
-    # a copy: whoever gets it may put a display mesh on it, which must not come back with the next one
-    return replace(made, shape=BRepBuilderAPI_Copy(made.shape, True, False).Shape())
+    made = _REMEMBERED.get(target, rest, lambda: _apply_text(target, text, feat, plane))
+    return replace(made, shape=fresh_copy(made.shape))
 
 
 def _apply_text(target: TopoDS_Shape, text: str, feat: TextFeature, plane: SketchPlane) -> TextResult:
@@ -328,13 +316,6 @@ def _flat_common(a: TopoDS_Shape, b: TopoDS_Shape) -> TopoDS_Shape:
     return algo.Shape()
 
 
-def _touching_edges(shape: TopoDS_Shape) -> int:
-    """How many edges have more than two faces: there the part only touches itself, and no slicer takes it."""
-    faces = TopTools_IndexedDataMapOfShapeListOfShape()
-    TopExp.MapShapesAndAncestors_s(shape, TopAbs_EDGE, TopAbs_FACE, faces)
-    return sum(1 for i in range(1, faces.Extent() + 1) if faces.FindFromIndex(i).Extent() > 2)
-
-
 def _with_letters(body: TopoDS_Shape, letters: Sequence[TopoDS_Shape], cut: bool) -> TopoDS_Shape:
     """All letters in one step: each one meets at most its neighbours, so joining them first only costs time."""
     algo = BRepAlgoAPI_Cut() if cut else BRepAlgoAPI_Fuse()
@@ -355,7 +336,7 @@ def _check_volume(before: TopoDS_Shape, after: TopoDS_Shape, letters: Sequence[T
         right = abs(change - (shared if cut else size - shared)) <= _SAME * size
     if change <= _SAME * size:
         raise FeatureError("The text would change nothing here: the letters lie in the part, or in the air")
-    if _touching_edges(after) > _touching_edges(before):
+    if touching_edges(after) > touching_edges(before):
         raise FeatureError("A letter touches an edge in one line, which cannot be printed: move the text a little")
     if not right or not BRepCheck_Analyzer(after).IsValid():
         raise FeatureError("This text could not be made on this part: change its place, size or depth a little")

@@ -16,11 +16,11 @@ from cad_core import (
 from cad_core.modeling import text_ops
 from cad_core.modeling.feature_edit import SolidFeatureSession
 from cad_core.modeling.features import ExtrudeFeature, TextFeature
-from cad_core.modeling.operations import get_indexed_faces
+from cad_core.modeling.operations import _area, get_indexed_faces
 from cad_core.modeling.references import FaceRef, _face_sample_points
 from cad_core.modeling.sizes import change_sizes, list_sizes, try_sizes
 from cad_core.modeling.size_links import SizeRef
-from cad_core.modeling.text_ops import _area, _face, text_letters
+from cad_core.modeling.text_ops import _face, text_letters
 from cad_core.modeling.tool_edit import ToolSession
 from cad_core.tessellation import _weld_vertices, tessellate_shape
 from cad_core.units import Angle
@@ -291,9 +291,9 @@ def test_shell_after_text_says_at_once_what_to_do():
 def test_the_same_text_is_worked_out_once():
     doc = plate(holes=())
     add_text(doc, "The quick brown fox", fields={"height": 2.0})
-    known = set(text_ops._remembered)
+    known = set(text_ops._REMEMBERED.known)
     first = doc.last_build.shape
-    assert doc.rebuild().success and set(text_ops._remembered) == known
+    assert doc.rebuild().success and set(text_ops._REMEMBERED.known) == known
     assert not doc.last_build.shape.IsSame(first)
 
 

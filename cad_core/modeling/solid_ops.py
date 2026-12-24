@@ -33,7 +33,6 @@ import math
 
 from OCP.Bnd import Bnd_Box
 from OCP.BRep import BRep_Builder, BRep_Tool
-from OCP.BRepBndLib import BRepBndLib
 from OCP.BRepAdaptor import BRepAdaptor_Curve
 from OCP.BRepBuilderAPI import (
     BRepBuilderAPI_Copy,
@@ -62,6 +61,7 @@ from cad_core.modeling.features import ExtrudeDirection, ExtrudeExtent
 from cad_core.modeling.operations import (
     _combine_shapes,
     _parts,
+    add_exact_box,
     analyze_shape,
     boolean_common,
     boolean_cut,
@@ -110,7 +110,7 @@ def _linear_range(
     trsf.SetTransformation(frame)
     local = BRepBuilderAPI_Transform(shape, trsf, True).Shape()
     box = Bnd_Box()
-    BRepBndLib.AddOptimal_s(local, box, False, False)
+    add_exact_box(local, box, False)
     if box.IsVoid():
         raise FeatureError("the profile is empty")
     _, _, zmin, _, _, zmax = box.Get()

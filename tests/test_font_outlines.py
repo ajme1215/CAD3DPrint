@@ -6,7 +6,8 @@ from OCP.StdPrs import StdPrs_BRepFont
 
 from cad_core import SketchPlane
 from cad_core.modeling.font_outlines import FONT_FILE, clean_text, missing_characters, program_font
-from cad_core.modeling.text_ops import _area, _face, text_letters
+from cad_core.modeling.operations import _area
+from cad_core.modeling.text_ops import _face, text_letters
 
 EVERYDAY = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789.,:;!?+-=/\\()[]{}<>#%&@*\"'_|~^$€£°±µ×÷ØøßÄÖÜäöüéèçñå½"
 

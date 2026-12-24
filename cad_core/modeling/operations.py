@@ -220,6 +220,19 @@ def _volume(shape: TopoDS_Shape) -> float:
     return abs(float(props.Mass()))
 
 
+def _area(shape: TopoDS_Shape) -> float:
+    props = GProp_GProps()
+    BRepGProp.SurfaceProperties_s(shape, props)
+    return abs(float(props.Mass()))
+
+
+def touching_edges(shape: TopoDS_Shape) -> int:
+    """How many edges have more than two faces: there the part only touches itself, and no slicer takes it."""
+    faces = TopTools_IndexedDataMapOfShapeListOfShape()
+    TopExp.MapShapesAndAncestors_s(shape, TopAbs_EDGE, TopAbs_FACE, faces)
+    return sum(1 for i in range(1, faces.Extent() + 1) if faces.FindFromIndex(i).Extent() > 2)
+
+
 def get_indexed_faces(shape: TopoDS_Shape) -> list[TopoDS_Face]:
     fmap = TopTools_IndexedMapOfShape()
     TopExp.MapShapes_s(shape, TopAbs_FACE, fmap)
@@ -448,6 +461,33 @@ def apply_chamfer(
     return res
 
 
+def add_exact_box(shape: TopoDS_Shape, box: Bnd_Box, use_tolerance: bool) -> None:
+    """``AddOptimal`` of the kernel, without the seconds it takes for a thread: a computed face that does not stick out, even by
+    the quick box that is always large enough, is skipped."""
+    faces = get_indexed_faces(shape)
+    computed = [f for f in faces if BRepAdaptor_Surface(f, False).GetType() == GeomAbs_BSplineSurface]
+    if len(computed) < 20 or len(computed) == len(faces):
+        BRepBndLib.AddOptimal_s(shape, box, False, use_tolerance)
+        return
+    skipped = {id(f) for f in computed}
+    BRepBndLib.AddOptimal_s(_compound([f for f in faces if id(f) not in skipped]), box, False, use_tolerance)
+    outside = []
+    for face in computed:
+        quick = Bnd_Box()
+        BRepBndLib.Add_s(face, quick, False)
+        outside.append((quick, face))
+    # the ones that stick out farthest first: they make most of the others unnecessary
+    outside.sort(key=lambda pair: -_sticks_out(pair[0], box))
+    for quick, face in outside:
+        if _sticks_out(quick, box) > 0.0:
+            BRepBndLib.AddOptimal_s(face, box, False, use_tolerance)
+
+
+def _sticks_out(inner: Bnd_Box, outer: Bnd_Box) -> float:
+    a, b = inner.Get(), outer.Get()
+    return max([b[i] - a[i] for i in range(3)] + [a[i] - b[i] for i in range(3, 6)])
+
+
 def analyze_shape(shape: TopoDS_Shape) -> ShapeMetrics:
     checker = BRepCheck_Analyzer(shape)
     is_valid = bool(checker.IsValid())
@@ -460,7 +500,7 @@ def analyze_shape(shape: TopoDS_Shape) -> ShapeMetrics:
 
     quick, exact = Bnd_Box(), Bnd_Box()
     BRepBndLib.Add_s(shape, quick)
-    BRepBndLib.AddOptimal_s(shape, exact, False, True)
+    add_exact_box(shape, exact, True)
     # the quick box can be millimeters too large around fillets and cones; else it stays as it always was
     off = max(abs(a - b) for a, b in zip(quick.Get(), exact.Get()))
     xmin, ymin, zmin, xmax, ymax, zmax = (exact if off > 1e-3 else quick).Get()
