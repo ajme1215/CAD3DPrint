@@ -1,0 +1,243 @@
+"""Print checks: what may go wrong when a part is printed on a hobby printer (filament, layer on layer).
+
+The part stands as it is drawn: up is Z, and its lowest point lies on the plate. Every check takes the mesh that gets printed and
+gives ``Problem``s with their places on the part. The rules and why they are so: ``docs/PRINT_TOOLS_PLAN.md``.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable
+from dataclasses import dataclass, field
+
+import numpy as np
+from scipy.sparse import coo_matrix
+from scipy.sparse.csgraph import connected_components
+from scipy.spatial import ConvexHull, QhullError, cKDTree
+
+from cad_core.tessellation import PrintMesh
+
+#: How far a ledge may stick out, and how wide a ceiling between walls may be, before filament sags
+LEDGE_MM = 2.0
+CEILING_MM = 10.0
+#: The mesh of a round face leans a little more or less than the face itself
+ANGLE_SLACK_DEG = 1.0
+_LENGTH_SLACK_MM = 0.05
+_ON_PLATE_MM = 0.05
+_BED_SLACK_MM = 0.01
+_ALONG_MM = 0.5  # distance of the points in which an edge is measured
+_ACROSS_MM = 0.7  # and an area
+
+
+@dataclass(frozen=True, slots=True)
+class Limits:
+    """What the printer can do. The start values are common ones, not those of one printer."""
+
+    bed_x_mm: float = 220.0
+    bed_y_mm: float = 220.0
+    bed_z_mm: float = 250.0
+    wall_mm: float = 0.8
+    overhang_deg: float = 45.0
+    hole_mm: float = 1.5
+
+
+@dataclass(frozen=True, slots=True)
+class Problem:
+    """One row for the user. ``kind``: too_big, turn, lay_down, ledge, ceiling, air."""
+
+    kind: str
+    size_mm: float = 0.0
+    part_mm: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    bed_mm: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    turn_deg: float = 0.0
+    areas: np.ndarray = field(default_factory=lambda: np.zeros((0, 3, 3)))  # triangles to mark, mm
+    lines: tuple[np.ndarray, ...] = ()  # to draw beside the part, (N, 3) each
+
+    @property
+    def is_note(self) -> bool:
+        """Good to know, but nothing is wrong with the part."""
+        return self.kind == "turn"
+
+
+def problem_text(problem: Problem, length: Callable[[float], str]) -> str:
+    """The problem in plain words. ``length``: mm -> text in the units of the part."""
+    size = length(problem.size_mm)
+    support = "It may need supports, or lay the part on another side."
+    if problem.kind == "turn":
+        return f"Fits if turned about {problem.turn_deg:g} degrees on the plate."
+    if problem.kind in ("lay_down", "too_big"):
+        part, bed = (" x ".join(length(v) for v in sizes) for sizes in (problem.part_mm, problem.bed_mm))
+        what = f"The part is {part}, the printer has room for {bed}."
+        if problem.kind == "lay_down":
+            return f"Too big as it stands: {what} Laid on another side it fits."
+        return f"Too big: it does not fit in any position. {what} Make it smaller or in two parts."
+    if problem.kind == "ledge":
+        return f"A steep overhang sticks out {size} with nothing under it. {support}"
+    if problem.kind == "ceiling":
+        return f"A ceiling {size} wide between its walls has nothing under it. {support}"
+    if problem.kind == "air":
+        return f"This place starts in the air, with nothing under it. {support}"
+    raise ValueError(problem.kind)
+
+
+# ---- Too big for the printer ---------------------------------------------------------------------------
+
+
+def _outline(points: np.ndarray) -> np.ndarray:
+    """The corners that matter when flat points are turned."""
+    try:
+        return points[ConvexHull(points).vertices]
+    except QhullError:  # all on one line
+        return points
+
+
+def _turn_that_fits(points: np.ndarray, up: int, limits: Limits) -> int | None:
+    """Degrees to turn the part on the plate until it fits, standing with axis ``up`` upwards; ``None`` when it never does."""
+    if np.ptp(points[:, up]) > limits.bed_z_mm + _BED_SLACK_MM:
+        return None
+    flat = _outline(points[:, [i for i in range(3) if i != up]])
+    angles = np.radians(np.arange(180))
+    wide = np.ptp(flat @ np.array([np.cos(angles), -np.sin(angles)]), axis=0)
+    deep = np.ptp(flat @ np.array([np.sin(angles), np.cos(angles)]), axis=0)
+    fits = np.nonzero((wide <= limits.bed_x_mm + _BED_SLACK_MM) & (deep <= limits.bed_y_mm + _BED_SLACK_MM))[0]
+    if not len(fits):
+        return None
+    run = fits[: int(np.argmin(np.append(np.diff(fits) == 1, False))) + 1]  # the first angles in a row
+    return 0 if run[0] == 0 else int(run[len(run) // 2])
+
+
+def _printer_box(points: np.ndarray, limits: Limits) -> tuple[np.ndarray, ...]:
+    low, high = points.min(axis=0), points.max(axis=0)
+    size = np.array([limits.bed_x_mm, limits.bed_y_mm, limits.bed_z_mm])
+    start = np.array([*(0.5 * (low + high)[:2] - 0.5 * size[:2]), low[2]])
+    corner = [start + size * c for c in ((0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1))]
+    around = (0, 1, 2, 3, 0, 4, 5, 6, 7, 4)
+    return (np.array([corner[i] for i in around]), *(np.array([corner[i], corner[i + 4]]) for i in (1, 2, 3)))
+
+
+def too_big(mesh: PrintMesh, limits: Limits) -> list[Problem]:
+    points = np.asarray(mesh.vertices, dtype=float)
+    turn = _turn_that_fits(points, 2, limits)
+    if turn == 0:
+        return []
+    lies = turn is None and any(_turn_that_fits(points, up, limits) is not None for up in (0, 1))
+    return [Problem(
+        "turn" if turn is not None else "lay_down" if lies else "too_big",
+        part_mm=tuple(float(v) for v in np.ptp(points, axis=0)),  # type: ignore[arg-type]
+        bed_mm=(limits.bed_x_mm, limits.bed_y_mm, limits.bed_z_mm),
+        turn_deg=float(turn or 0),
+        lines=_printer_box(points, limits),
+    )]
+
+
+# ---- Steep overhangs -----------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class _Triangles:
+    corners: np.ndarray  # (N, 3, 3)
+    normals: np.ndarray  # unit
+    areas: np.ndarray
+
+
+def _triangles(mesh: PrintMesh) -> _Triangles:
+    corners = np.asarray(mesh.vertices, dtype=float)[mesh.triangles]
+    cross = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+    size = np.linalg.norm(cross, axis=1)
+    return _Triangles(corners, cross / np.maximum(size, 1e-300)[:, None], 0.5 * size)
+
+
+def _joined(pairs: np.ndarray, count: int) -> np.ndarray:
+    """A number for each of ``count`` things, the same for all that ``pairs`` (K, 2) join."""
+    links = coo_matrix((np.ones(len(pairs)), (pairs[:, 0], pairs[:, 1])), shape=(count, count))
+    return connected_components(links, directed=False)[1]
+
+
+def _spread(shape: _Triangles, step: float) -> tuple[np.ndarray, np.ndarray]:
+    """Points about ``step`` mm apart all over the triangles, at least one on each, and the triangle of each point.
+    The same ones every time."""
+    c = shape.corners
+    longest = np.linalg.norm(c - np.roll(c, 1, axis=1), axis=2).max(axis=1)
+    count = np.maximum(np.ceil(shape.areas / step**2), np.ceil(longest / (2.0 * step))).astype(int)
+    count = np.maximum(count, 1)
+    of = np.repeat(np.arange(len(c)), count)
+    k = np.arange(len(of)) - np.repeat(np.cumsum(count) - count, count)
+    # an even spread over a triangle (the R2 sequence); a single point goes to the middle
+    u, v = (0.5 + k * 0.7548776662466927) % 1.0, (0.5 + k * 0.5698402909980532) % 1.0
+    s = np.sqrt(u)
+    share = np.stack([1.0 - s, s * (1.0 - v), s * v], axis=1)
+    share[count[of] == 1] = 1.0 / 3.0
+    return np.einsum("ij,ijk->ik", share, c[of]), of
+
+
+def _along(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Points on the lines a-b, both ends included, and the line of each point."""
+    count = (np.linalg.norm(b - a, axis=1) / _ALONG_MM).astype(int) + 2
+    of = np.repeat(np.arange(len(a)), count)
+    k = np.arange(len(of)) - np.repeat(np.cumsum(count) - count, count)
+    return a[of] + (b - a)[of] * (k / (count[of] - 1))[:, None], of
+
+
+def _reach(held: np.ndarray, free_a: np.ndarray, free_b: np.ndarray) -> float:
+    """The farthest a free edge is from what holds the area up, measured across that edge and seen from above."""
+    size = np.linalg.norm(free_b - free_a, axis=1)
+    upright = size <= 1e-6
+    free_a, free_b, size = free_a[~upright], free_b[~upright], size[~upright]
+    if not len(size):
+        return 0.0
+    points, of = _along(free_a, free_b)
+    to = held[cKDTree(held).query(points)[1]] - points
+    way = ((free_b - free_a) / size[:, None])[of]
+    return float(np.abs(to[:, 0] * way[:, 1] - to[:, 1] * way[:, 0]).max())
+
+
+def steep_overhangs(mesh: PrintMesh, limits: Limits) -> list[Problem]:
+    """Areas that look down, lean out too far, and reach too far from what holds them up."""
+    shape, tris = _triangles(mesh), np.asarray(mesh.triangles)
+    points = np.asarray(mesh.vertices, dtype=float)
+    on_plate = points[:, 2] < points[:, 2].min() + _ON_PLATE_MM
+    lean = math.radians(min(limits.overhang_deg + ANGLE_SLACK_DEG, 90.0))
+    steep = (shape.normals[:, 2] < -math.sin(lean)) & ~on_plate[tris].all(axis=1)
+    if not steep.any():
+        return []
+
+    # every edge with its two triangles, and the corner of each triangle that is not on the edge
+    edges = np.sort(np.vstack([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]]), axis=1)
+    of, third = np.tile(np.arange(len(tris)), 3), np.concatenate([tris[:, 2], tris[:, 0], tris[:, 1]])
+    order = np.lexsort((edges[:, 1], edges[:, 0]))
+    edges, of, third = edges[order], of[order], third[order]
+    first = np.nonzero((edges[1:] == edges[:-1]).all(axis=1))[0]
+    a, b = of[first], of[first + 1]
+    area_of = _joined(np.stack([a, b], axis=1)[steep[a] & steep[b]], len(tris))
+
+    border = steep[a] != steep[b]
+    edge = edges[first][border]
+    inside = np.where(steep[a], a, b)[border]
+    beyond = np.where(steep[a], third[first + 1], third[first])[border]  # the corner of the neighbour
+    z = points[:, 2]
+    holds = (z[beyond] < z[edge].min(axis=1) - 1e-3) | on_plate[edge].all(axis=1)  # material goes down from here
+
+    picked = np.nonzero(steep)[0]
+    spots, spot_of = _spread(_Triangles(shape.corners[picked], shape.normals[picked], shape.areas[picked]), _ACROSS_MM)
+    spot_area = area_of[picked[spot_of]]
+    found = []
+    for area in np.unique(area_of[picked]):
+        mine = picked[area_of[picked] == area]
+        at_border = area_of[inside] == area
+        corners = np.unique(tris[mine])
+        held = np.vstack([
+            _along(points[edge[at_border & holds, 0]], points[edge[at_border & holds, 1]])[0], points[corners[on_plate[corners]]],
+        ])[:, :2]
+        marks = shape.corners[mine]
+        if not len(held):
+            found.append(Problem("air", areas=marks))
+            continue
+        free = edge[at_border & ~holds]
+        ledge = _reach(held, points[free[:, 0]][:, :2], points[free[:, 1]][:, :2])
+        inner = np.vstack([spots[spot_area == area], points[corners]])[:, :2]
+        ceiling = 2.0 * float(cKDTree(held).query(inner)[0].max())
+        if ledge > LEDGE_MM + _LENGTH_SLACK_MM:
+            found.append(Problem("ledge", ledge, areas=marks))
+        elif ceiling > CEILING_MM + 2.0 * _LENGTH_SLACK_MM:
+            found.append(Problem("ceiling", ceiling, areas=marks))
+    return found

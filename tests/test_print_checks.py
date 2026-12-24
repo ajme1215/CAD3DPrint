@@ -1,0 +1,222 @@
+"""Print checks: what is hard to print, found without crying wolf over ordinary good parts."""
+
+from __future__ import annotations
+
+import math
+import time
+
+import numpy as np
+import pytest
+from OCP.BRepPrimAPI import BRepPrimAPI_MakeCone, BRepPrimAPI_MakeCylinder, BRepPrimAPI_MakeSphere
+from OCP.gp import gp_Ax2, gp_Dir, gp_Pnt
+
+from cad_core import create_flanged_pulley_document, create_mounting_bracket_document, tessellate_shape
+from cad_core.modeling.features import (
+    ChamferFeature,
+    ExtrudeDirection,
+    ExtrudeExtent,
+    ExtrudeFeature,
+    FilletFeature,
+    HoleFeature,
+    HoleType,
+    OperationType,
+    SketchFeature,
+)
+from cad_core.modeling.planes import SketchPlane
+from cad_core.modeling.tool_features import ShellFeature
+from cad_core.sketch.solver import Sketch
+from cad_core.tessellation import PrintMesh
+from cad_core.units import Angle
+from print_export.print_checks import Limits, problem_text, steep_overhangs, too_big
+from tests.test_kernel_review import PICKED, Part, face_pick, mm
+
+LIMITS = Limits()
+THROUGH = ExtrudeExtent.THROUGH_ALL
+
+
+def _mesh(part) -> PrintMesh:
+    if isinstance(part, Part):
+        assert part.ok(), [s.message for s in part.built.feature_statuses]
+        part = part.built.shape
+    return tessellate_shape(part)[1]
+
+
+def _text(problem) -> str:
+    return problem_text(problem, lambda v: f"{round(v, 1):g} mm")
+
+
+def _box(w=30, d=20, h=10) -> Part:
+    p = Part()
+    p.block(0, h, rects=[(0, 0, w, d)])
+    return p
+
+
+def _cut(p: Part, z, h, **shapes) -> Part:
+    p.add(ExtrudeFeature, p.sketch(z, **shapes), mm(h), direction=ExtrudeDirection.REVERSE, operation=OperationType.CUT)
+    return p
+
+
+def _side_view(points, width=20) -> Part:
+    """A part drawn from the front: x to the right, z up."""
+    p = Part()
+    s = Sketch(id="front", name="front")
+    ids = [s.add_point(*q) for q in points]
+    for a, b in zip(ids, ids[1:] + ids[:1]):
+        s.add_line(a, b)
+    p.doc.add_feature(SketchFeature(id="front", name="front", plane=SketchPlane.XZ(), sketch=s))
+    p.doc.add_feature(ExtrudeFeature("e", "e", "front", mm(width)))
+    return p
+
+
+def _sideways_hole(dia) -> Part:
+    p = _box(40, 20, 30)
+    s = Sketch(id="h", name="h")
+    s.add_circle(s.add_point(20, 15), dia / 2)
+    p.doc.add_feature(SketchFeature(id="h", name="h", plane=SketchPlane.XZ(), sketch=s))
+    p.doc.add_feature(ExtrudeFeature("c", "c", "h", mm(50), operation=OperationType.CUT, direction=ExtrudeDirection.SYMMETRIC))
+    return p
+
+
+def _hole_from_below(kind, dia, **sizes) -> Part:
+    p = _box()
+    sizes = {k: v if isinstance(v, Angle) else mm(v) for k, v in sizes.items()}
+    p.add(HoleFeature, p.sketch(0, points=[(15, 10)]), mm(dia), extent=THROUGH, direction=ExtrudeDirection.NORMAL, hole_type=kind, **sizes)
+    return p
+
+
+def _bottom(cls, size) -> Part:
+    p = _box()
+    p.add(cls, mm(size), edge_selector=PICKED, edge_refs=[p.edge((15, 0, 0))])
+    return p
+
+
+def _ledge(out) -> Part:
+    return _side_view([(0, 0), (10, 0), (10, 10), (10 + out, 10), (10 + out, 14), (0, 14)])
+
+
+def _bridge(gap) -> Part:
+    return _side_view([(0, 0), (5, 0), (5, 10), (5 + gap, 10), (5 + gap, 0), (10 + gap, 0), (10 + gap, 14), (0, 14)])
+
+
+def _slope(degrees, high=10) -> Part:
+    return _side_view([(0, 0), (10, 0), (10 + high * math.tan(math.radians(degrees)), high), (0, high)])
+
+
+# ---- Steep overhangs -----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("part", [
+    lambda: _box(),
+    lambda: _sideways_hole(3.4),
+    lambda: _sideways_hole(8),
+    lambda: _bottom(FilletFeature, 1),
+    lambda: _bottom(FilletFeature, 3),
+    lambda: _bottom(ChamferFeature, 4),
+    lambda: _hole_from_below(HoleType.COUNTERSINK, 3.4, csk_diameter=6.92),
+    lambda: _hole_from_below(HoleType.COUNTERBORE, 3.4, cbore_diameter=6.5, cbore_depth=3.3),
+    lambda: _hole_from_below(HoleType.COUNTERBORE, 5.5, cbore_diameter=9.5, cbore_depth=5.4),
+    lambda: BRepPrimAPI_MakeCone(5.0, 15.0, 10.0).Shape(),
+    lambda: _ledge(1.5),
+    lambda: _ledge(2),
+    lambda: _bridge(8),
+    lambda: _slope(45),
+], ids=["box", "side hole 3.4", "side hole 8", "fillet 1", "fillet 3", "chamfer", "countersink", "counterbore M3", "counterbore M5",
+        "cone 45", "ledge 1.5", "ledge 2", "bridge 8", "slope 45"])
+def test_good_parts_have_no_overhang(part):
+    assert steep_overhangs(_mesh(part()), LIMITS) == []
+
+
+@pytest.mark.parametrize("part, words, size", [
+    (lambda: _ledge(3), "sticks out", 3.0),
+    (lambda: _slope(50), "sticks out", 10 * math.tan(math.radians(50))),
+    (lambda: _bridge(12), "ceiling", 12.0),
+    (lambda: _bridge(30), "ceiling", 30.0),
+    (lambda: _side_view([(0, 0), (10, 0), (10, 20), (20, 20), (20, 10), (25, 10), (25, 25), (0, 25)]), "in the air", None),
+    (lambda: _sideways_hole(22), "ceiling", None),
+], ids=["ledge 3", "slope 50", "bridge 12", "bridge 30", "hook", "side hole 22"])
+def test_places_that_need_support_are_found_once(part, words, size):
+    found = steep_overhangs(_mesh(part()), LIMITS)
+    assert any(words in _text(p) for p in found) and len(found) <= 2
+    p = next(p for p in found if words in _text(p))
+    if size is not None:
+        assert p.size_mm == pytest.approx(size, abs=0.1)
+    # the marks lie on the part, look down and are not on the plate
+    corners = p.areas.reshape(-1, 3)
+    assert len(corners) and corners[:, 2].min() >= 0.0 and corners[:, 2].max() > 0.05
+
+
+def test_the_ceiling_inside_a_box_is_found():
+    p = _box(40, 30, 20)
+    index = p.face_index((20, 15, 0))
+    p.add(ShellFeature, mm(2), picks=[face_pick(p.built.shape, index, p.built.face_refs)])
+    (found,) = steep_overhangs(_mesh(p), LIMITS)
+    assert found.size_mm == pytest.approx(26, abs=0.5) and "ceiling" in _text(found)
+
+
+def test_a_ball_on_the_plate_and_a_pipe_on_its_side():
+    assert steep_overhangs(_mesh(BRepPrimAPI_MakeSphere(10.0).Shape()), LIMITS)
+    lying = BRepPrimAPI_MakeCylinder(gp_Ax2(gp_Pnt(0, 0, 0), gp_Dir(1, 0, 0)), 10.0, 30.0).Shape()
+    assert steep_overhangs(_mesh(lying), LIMITS)
+
+
+def test_the_sample_parts_have_a_handful_of_rows():
+    assert len(steep_overhangs(_mesh(create_mounting_bracket_document().rebuild().shape), LIMITS)) == 2
+    assert len(steep_overhangs(_mesh(create_flanged_pulley_document().rebuild().shape), LIMITS)) == 1
+
+
+def test_the_height_and_place_of_a_part_do_not_matter():
+    mesh = _mesh(_ledge(3))
+    moved = PrintMesh(mesh.vertices + (100, -50, -37.5), mesh.triangles)
+    assert [_text(p) for p in steep_overhangs(moved, LIMITS)] == [_text(p) for p in steep_overhangs(mesh, LIMITS)]
+
+
+def test_the_angle_can_be_changed():
+    mesh = _mesh(_slope(50))
+    assert steep_overhangs(mesh, Limits(overhang_deg=55)) == []
+    assert steep_overhangs(_mesh(_slope(40)), Limits(overhang_deg=30))
+
+
+# ---- Too big -------------------------------------------------------------------------------------------
+
+
+def _big(w, d, h, **limits):
+    return too_big(_mesh(_box(w, d, h)), Limits(**limits))
+
+
+@pytest.mark.parametrize("size", [(220, 220, 250), (10, 10, 10), (100, 219, 5)])
+def test_a_part_that_fits_has_no_row(size):
+    assert _big(*size) == []
+
+
+def test_a_long_bar_fits_when_turned_and_that_is_only_a_note():
+    (found,) = _big(300, 10, 10)
+    assert found.is_note and "Fits if turned about 45 degrees" in _text(found)
+    (found,) = _big(230, 150, 10, bed_x_mm=210, bed_y_mm=250)
+    assert found.is_note and "90 degrees" in _text(found)
+
+
+def test_a_tall_part_fits_lying_down():
+    (found,) = _big(20, 20, 260)
+    assert not found.is_note and "another side" in _text(found) and "260" in _text(found)
+
+
+def test_a_part_that_fits_in_no_way_says_the_sizes_and_shows_the_printer():
+    (found,) = _big(300, 250, 40)
+    text = _text(found)
+    assert "does not fit" in text and "300 mm x 250 mm x 40 mm" in text and "220 mm x 220 mm x 250 mm" in text
+    box = np.vstack(found.lines)
+    assert np.ptp(box, axis=0) == pytest.approx([220, 220, 250]) and box[:, 2].min() == pytest.approx(0)
+    assert box.mean(axis=0)[:2] == pytest.approx([150, 125], abs=0.1)  # around the part
+
+
+def test_the_checks_are_fast_on_a_big_mesh():
+    n = 330
+    u, v = np.meshgrid(np.linspace(0, 1, n), np.linspace(0, 1, n), indexing="ij")
+    ball = np.stack([40 * np.sin(np.pi * u) * np.cos(2 * np.pi * v), 40 * np.sin(np.pi * u) * np.sin(2 * np.pi * v), 40 * np.cos(np.pi * u)], axis=2)
+    i = np.arange((n - 1) * n).reshape(n - 1, n)[:, :-1].ravel()
+    mesh = PrintMesh(ball.reshape(-1, 3), np.vstack([np.stack([i, i + n, i + n + 1], 1), np.stack([i, i + n + 1, i + 1], 1)]).astype(np.int32))
+    assert len(mesh.triangles) > 200_000
+    start = time.perf_counter()
+    steep_overhangs(mesh, LIMITS)
+    too_big(mesh, LIMITS)
+    assert time.perf_counter() - start < 3.0
