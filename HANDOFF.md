@@ -41,6 +41,18 @@ state, the code map, known issues and the roadmap.
    - What the local model read on the owner's sketches is in `Sketch Pics/solid_reading_results.md` in the main project folder (git-ignored, text only).
      No real sizes go into the public repo.
    - Do not ask the owner for more sample sketches. The desk sheets were only a reading test: build nothing more for them.
+   - **Working with subagents:**
+     - Branch every slice from the local `bracket-to-stl`, never from `main` or `origin/main`: those do not have this work. Check with
+       `git merge-base --is-ancestor b76ecd7 HEAD` in each worktree. Agent isolation may start from `origin/main`, so make the worktrees by hand:
+       `git worktree add ../<slice> -b <slice> bracket-to-stl`.
+     - Give every agent the photo rule of step 3 in its prompt. It is not in `CLAUDE.md`.
+     - `CLAUDE.md` says team mode merges into `main`. The owner said for the solid parts not to touch `main`: ask which branch to merge into.
+     - 16 CPU threads for everyone: agents run only their own test files while building. One full run at a time. Only one model server fits the GPU.
+     - `test_drag_frame_time_budget_on_connected_sketch` can fail when other tests run beside it. Run `test_sketch_solver_core` alone before
+       believing it.
+     - Helpers in the main project folder, `Sketch Pics/tools/` (git-ignored): `runtests.sh` (full suite in about a minute, from a worktree; `JOBS=6` for
+       less load), `server.py` (keeps the local model up), `real.py <file names>` (what the app reads on the owner's sketches, text only). The click
+       test for the solid parts is at the end of `Sketch Pics/solid_reading_results.md`.
 5. **Older work (2026-12-22, night):** branches `text-reading-fixes`, `cad-stage-2` and `sketch-reading-frame-leg-front`, each on top of the one before, starting from
    `holes-and-edges`. Stage 2
    tools in the Solid menu: Measure, Mirror, Linear Pattern, Circular Pattern, Shell, Offset Plane. Waiting for the
