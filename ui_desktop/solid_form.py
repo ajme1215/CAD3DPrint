@@ -8,8 +8,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QPixmap
+from PySide6.QtCore import QPointF, Qt, Signal
+from PySide6.QtGui import QColor, QPainter, QPaintEvent, QPen, QPixmap
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -23,21 +23,25 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from sketch_ingest.size_text import size_text, typed_size_mm
+from sketch_ingest.size_text import short_size, size_text, typed_size_mm
 from sketch_ingest.solid_parts import (
     BOX,
+    CONE,
     FLAT_PART,
     KIND_NAMES,
+    PYRAMID,
     Prefill,
     SizeBox,
     SolidPart,
     SolidReading,
     cannot_build_reason,
     choice_boxes,
+    pointed_height,
     prefill,
     reasons_not_to_build_solid,
     size_boxes,
     sizes_not_shown,
+    slope_hint,
 )
 
 BUILD, FLAT, CANCEL = "build", "flat", "cancel"
@@ -50,6 +54,56 @@ def _side_across(key: str) -> str:
     if key.endswith("_from_side"):
         return "strip_width"
     return {"hole_from_left": "width", "hole_from_front": "depth"}.get(key, "")
+
+
+class SlopePicture(QWidget):
+    """A line drawing of a cone or a pyramid with the lines a size can belong to, lettered like the answers."""
+
+    # answer -> (letter, lower end, color); the tip is the upper end. Places are in a drawing of 300 x 190.
+    _TIP = (150.0, 14.0)
+    _LINES = {
+        PYRAMID: {
+            "height": ("A", (150.0, 138.0), "#5FB2FF"),
+            "corner_edge": ("B", (40.0, 168.0), "#F2A541"),
+            "face_front": ("C", (122.5, 168.0), "#6FD08C"),
+            "face_side": ("D", (232.5, 138.0), "#E58AD6"),
+        },
+        CONE: {"height": ("A", (150.0, 146.0), "#5FB2FF"), "slant": ("B", (240.0, 146.0), "#F2A541")},
+    }
+
+    def __init__(self, kind: str, which: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.kind, self.which = kind, which
+        self.setFixedSize(300, 190)
+
+    def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802 (Qt name)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        tip = QPointF(*self._TIP)
+        thin, hidden = QPen(QColor(_GREY), 1.2), QPen(QColor("#5B6B7D"), 1.0, Qt.PenStyle.DashLine)
+        if self.kind == PYRAMID:
+            front_left, front_right, back_right, back_left = (QPointF(*p) for p in ((40, 168), (205, 168), (260, 108), (95, 108)))
+            painter.setPen(hidden)
+            for a, b in ((front_left, back_left), (back_left, back_right), (back_left, tip)):
+                painter.drawLine(a, b)
+            painter.setPen(thin)
+            for a, b in ((front_left, front_right), (front_right, back_right), (front_left, tip), (front_right, tip), (back_right, tip)):
+                painter.drawLine(a, b)
+            painter.drawText(QPointF(105, 184), "width")
+            painter.drawText(QPointF(240, 146), "depth")
+        else:
+            painter.setPen(thin)
+            painter.drawEllipse(QPointF(150, 146), 90, 24)
+            painter.drawLine(QPointF(60, 146), tip)
+            painter.drawText(QPointF(105, 186), "base diameter")
+        for answer, (letter, end, color) in self._LINES[self.kind].items():
+            chosen = answer == self.which
+            painter.setPen(QPen(QColor(color if chosen or not self.which else "#5B6B7D"), 4.0 if chosen else 1.8))
+            low = QPointF(*end)
+            painter.drawLine(low, tip)
+            painter.setPen(QColor(color))
+            painter.drawText(low + (tip - low) * 0.34 + QPointF(5, 4), letter)
+        painter.end()
 
 
 class SizeEdit(QLineEdit):
@@ -146,6 +200,10 @@ class SolidPartDialog(QDialog):
         scroll.setWidget(self._body)
         side.addWidget(scroll, 1)
 
+        self.lbl_height = QLabel(self)
+        self.lbl_height.setWordWrap(True)
+        self.lbl_height.setStyleSheet("font-size:12pt; font-weight:600;")
+        side.addWidget(self.lbl_height)
         self.lbl_problem = QLabel(self)
         self.lbl_problem.setWordWrap(True)
         side.addWidget(self.lbl_problem)
@@ -244,6 +302,13 @@ class SolidPartDialog(QDialog):
         extra = [box for box in size_boxes(chosen) if box not in size_boxes(SolidPart(part.kind))]
         for box in size_boxes(SolidPart(part.kind)):
             self._add_size(box)
+        if part.kind == PYRAMID:
+            square = QPushButton("The Base Is Square", self._body)
+            square.setAutoDefault(False)
+            square.clicked.connect(self._make_square)
+            self._form.addRow("", square)
+        if part.kind in (CONE, PYRAMID):
+            self._form.addRow("", SlopePicture(part.kind, part.choices.get("slope", ""), self._body))
         for question in choice_boxes(part):
             combo = QComboBox(self._body)
             combo.addItem("Choose...", "")
@@ -253,6 +318,11 @@ class SolidPartDialog(QDialog):
             combo.currentIndexChanged.connect(self._on_choice)
             self._choices[question.key] = combo
             self._form.addRow(f"{question.label}:", combo)
+            if question.key == "slope" and self.reading is not None:
+                hint = QLabel(slope_hint(self.reading, part.kind), self._body)
+                hint.setWordWrap(True)
+                hint.setStyleSheet(f"color:{_AMBER}; font-size:8.5pt;")
+                self._form.addRow("", hint)
         for box in extra:
             self._add_size(box)
         places = {key: _side_across(key) for key in self._edits if _side_across(key)}
@@ -273,6 +343,14 @@ class SolidPartDialog(QDialog):
         edit.changed.connect(self._refresh)
         self._edits[box.key] = edit
         self._form.addRow(f"{box.label}:", self._with_note(edit, box.key))
+
+    def _make_square(self) -> None:
+        """Both sides of the base the same, from the one that is filled in."""
+        width, depth = self._edits["base_width"], self._edits["base_depth"]
+        source, other = (width, depth) if width.mm is not None else (depth, width)
+        if source.mm is not None:
+            other.set_mm(source.mm, bare=source.is_bare)
+        self._refresh()
 
     def _center_holes(self, places: dict[str, str]) -> None:
         for place, side in places.items():
@@ -314,6 +392,12 @@ class SolidPartDialog(QDialog):
     def _refresh(self) -> None:
         self._show_what_was_read()
         part = self.part
+        height = pointed_height(part)
+        self.lbl_height.setVisible(part.kind in (CONE, PYRAMID))
+        self.lbl_height.setText(
+            "Height: not known yet" if height is None
+            else f"Height: {short_size(height, part.unit)}, straight up from the base to the tip"
+        )
         reasons = reasons_not_to_build_solid(part)
         self.lbl_problem.setText(" ".join(reasons))
         self.lbl_problem.setStyleSheet(f"color:{_RED if cannot_build_reason(part.kind) and part.kind else _AMBER};")

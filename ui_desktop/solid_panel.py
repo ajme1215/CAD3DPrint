@@ -49,7 +49,12 @@ from cad_core.units import DocumentUnits, Length, Unit
 
 PREVIEW_DEBOUNCE_MS = 120
 
-EXTENT_LABELS = ((ExtrudeExtent.BLIND, "Blind"), (ExtrudeExtent.THROUGH_ALL, "Through All"), (ExtrudeExtent.UP_TO_FACE, "Up to Face"))
+EXTENT_LABELS = (
+    (ExtrudeExtent.BLIND, "Blind"),
+    (ExtrudeExtent.THROUGH_ALL, "Through All"),
+    (ExtrudeExtent.UP_TO_FACE, "Up to Face"),
+    (ExtrudeExtent.TO_POINT, "To a Point"),
+)
 DIRECTION_LABELS = ((ExtrudeDirection.NORMAL, "Normal"), (ExtrudeDirection.REVERSE, "Reverse"), (ExtrudeDirection.SYMMETRIC, "Symmetric"))
 OPERATION_LABELS = ((OperationType.ADD, "Add"), (OperationType.CUT, "Cut"), (OperationType.NEW_BODY, "New body"))
 # Phase 3B run 2
@@ -604,11 +609,14 @@ class SolidFeaturePanel(QWidget):
         up_to = extrude and extent == ExtrudeExtent.UP_TO_FACE.value
         self.cmb_direction.setEnabled(not up_to)
         self.cmb_direction.setToolTip("Up to Face: the side is automatic (the face's side)" if up_to else "")
+        to_point = extrude and extent == ExtrudeExtent.TO_POINT.value
+        self._enable_item(self.cmb_direction, ExtrudeDirection.SYMMETRIC.value, not to_point, "To a Point goes one way")
         for w in (self.cmb_extent, self.spin_distance, self.spin_draft, self.face_row):
             self.form.setRowVisible(w, extrude)
+        self.spin_draft.setEnabled(not to_point)
         for w in (self.cmb_axis, self.spin_angle):
             self.form.setRowVisible(w, self.kind == "revolve")
-        self.spin_distance.setEnabled(extent == ExtrudeExtent.BLIND.value)
+        self.spin_distance.setEnabled(extent in (ExtrudeExtent.BLIND.value, ExtrudeExtent.TO_POINT.value))
         self.form.setRowVisible(self.face_row, extrude and extent == ExtrudeExtent.UP_TO_FACE.value)
         for w in (self.cmb_direction, self.cmb_operation):
             self.form.setRowVisible(w, legacy)

@@ -697,6 +697,6 @@ def test_preview_respects_a_hidden_body_and_error_tooltips_carry_the_warning():
     # readable extents; Up to Face needs a face picked in the panel
     cmb = next(w for w in win.inspector._form_widget.findChildren(type(win.feature_panel.cmb_extent))
                if w.findData("through_all") >= 0)
-    assert [cmb.itemText(i) for i in range(cmb.count())] == ["Blind", "Through All", "Up to Face"]
+    assert [cmb.itemText(i) for i in range(cmb.count())] == ["Blind", "Through All", "Up to Face", "To a Point"]
     assert not cmb.model().item(cmb.findData("up_to_face")).isEnabled()
     win.close()

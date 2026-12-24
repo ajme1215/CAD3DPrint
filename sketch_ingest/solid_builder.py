@@ -36,11 +36,14 @@ from cad_core.units import DocumentUnits, Length, Unit
 from sketch_ingest.solid_parts import (
     BENT_BRACKET,
     BOX,
+    CONE,
     CYLINDER,
     NO_HOLE,
+    PYRAMID,
     THROUGH,
     SolidPart,
     leg_hole_count,
+    pointed_height,
     reasons_not_to_build_solid,
 )
 
@@ -92,12 +95,37 @@ def _build_box(doc: PartDocument, part: SolidPart) -> None:
         _hole_from_the_top(doc, part, _mm(part, "height"), (_mm(part, "hole_from_left"), _mm(part, "hole_from_front")))
 
 
-def _extrude(doc: PartDocument, sketch: Sketch, name: str, distance_mm: float) -> None:
+def _build_cone(doc: PartDocument, part: SolidPart) -> None:
+    sketch = _new_sketch("sk_base", "Round Base")
+    circle = sketch.add_circle(sketch.points[ORIGIN_ID], 0.5 * _mm(part, "base_diameter"))
+    sketch.add_constraint(
+        DiameterConstraint("dim_base", circle.id, Length.from_mm(_mm(part, "base_diameter")), name="base_diameter")
+    )
+    _extrude_to_the_tip(doc, sketch, part)
+
+
+def _build_pyramid(doc: PartDocument, part: SolidPart) -> None:
+    sketch = _new_sketch("sk_base", "Base")
+    width, depth = _mm(part, "base_width"), _mm(part, "base_depth")
+    sketch.add_rectangle(0.0, 0.0, width, depth, width_name="base_width", height_name="base_depth")
+    _extrude_to_the_tip(doc, sketch, part)
+
+
+def _extrude_to_the_tip(doc: PartDocument, sketch: Sketch, part: SolidPart) -> None:
+    height = pointed_height(part)
+    if height is None:
+        raise ValueError("The height of the tip is not known")
+    _extrude(doc, sketch, "Height to the Tip", height, ExtrudeExtent.TO_POINT)
+
+
+def _extrude(
+    doc: PartDocument, sketch: Sketch, name: str, distance_mm: float, extent: ExtrudeExtent = ExtrudeExtent.BLIND
+) -> None:
     doc.add_feature(SketchFeature(id=sketch.id, name=sketch.name, plane=SketchPlane.XY(), sketch=sketch))
     doc.add_feature(
         ExtrudeFeature(
             id="ext_base", name=name, sketch_id=sketch.id, distance=Length.from_mm(distance_mm),
-            operation=OperationType.NEW_BODY,
+            operation=OperationType.NEW_BODY, extent=extent,
         )
     )
 
@@ -226,5 +254,7 @@ def _place_hole(sketch: Sketch, diameter_mm: float, at: tuple[float, float], key
 _BUILDERS: dict[str, Callable[[PartDocument, SolidPart], None]] = {
     BENT_BRACKET: _build_bent_bracket,
     BOX: _build_box,
+    CONE: _build_cone,
     CYLINDER: _build_cylinder,
+    PYRAMID: _build_pyramid,
 }

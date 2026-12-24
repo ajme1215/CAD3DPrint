@@ -46,7 +46,12 @@ from cad_core.units import Angle, DocumentUnits, Length
 
 
 #: Readable extent names (Phase 3B)
-EXTENT_TEXT = {ExtrudeExtent.BLIND: "Blind", ExtrudeExtent.THROUGH_ALL: "Through All", ExtrudeExtent.UP_TO_FACE: "Up to Face"}
+EXTENT_TEXT = {
+    ExtrudeExtent.BLIND: "Blind",
+    ExtrudeExtent.THROUGH_ALL: "Through All",
+    ExtrudeExtent.UP_TO_FACE: "Up to Face",
+    ExtrudeExtent.TO_POINT: "To a Point",
+}
 
 
 class PropertyInspectorWidget(QWidget):

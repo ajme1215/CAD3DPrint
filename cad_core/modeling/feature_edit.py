@@ -1285,8 +1285,8 @@ class SolidFeatureSession:
             else:
                 raise AttributeError(f"{type(f).__name__} has no editable field {key!r}")
         if isinstance(f, ExtrudeFeature):
-            if f.extent == ExtrudeExtent.UP_TO_FACE and f.direction == ExtrudeDirection.SYMMETRIC:
-                f.direction = ExtrudeDirection.NORMAL  # up to a face: the side is the face's, never both
+            if f.extent in (ExtrudeExtent.UP_TO_FACE, ExtrudeExtent.TO_POINT) and f.direction == ExtrudeDirection.SYMMETRIC:
+                f.direction = ExtrudeDirection.NORMAL  # up to a face: the side is the face's; a point: one side
             if not self.direction_chosen and self._face_sketch:
                 if f.operation == OperationType.CUT and f.direction == ExtrudeDirection.NORMAL:
                     f.direction = ExtrudeDirection.REVERSE  # into the body

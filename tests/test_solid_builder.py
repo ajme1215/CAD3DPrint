@@ -17,13 +17,16 @@ from sketch_ingest.solid_parts import (
     BENT_BRACKET,
     BLIND,
     BOX,
+    CONE,
     CYLINDER,
     FLAT_PART,
     NO_HOLE,
+    PYRAMID,
     THROUGH,
     SolidPart,
     fit_problems,
     missing_sizes_of,
+    pointed_height,
     reasons_not_to_build_solid,
 )
 
@@ -71,6 +74,14 @@ def bracket(radius=0.0, lying=(), standing=(), **sizes) -> SolidPart:
     return SolidPart(BENT_BRACKET, given | sizes, choices)
 
 
+def cone(slope: str, mm: float, across=50.0) -> SolidPart:
+    return SolidPart(CONE, {"base_diameter": across, slope: mm}, {"slope": slope})
+
+
+def pyramid(slope: str, mm: float, width=60.0, depth=18.0) -> SolidPart:
+    return SolidPart(PYRAMID, {"base_width": width, "base_depth": depth, slope: mm}, {"slope": slope})
+
+
 SHARP = (50 * 3 + 42 * 3) * 30.0  # the L from the side, times the strip width
 ROUNDED = SHARP - (1 - math.pi / 4) * (7**2 - 4**2) * 30  # outside radius 4 + 3, inside radius 4
 BOX_HOLE = {"hole_diameter": 12.0, "hole_from_left": 20.0, "hole_from_front": 15.0}
@@ -92,6 +103,12 @@ PARTS = {
         (50, 30, 45),
         SHARP - math.pi * (2 * 4**2 + 3 * 3**2) * 3,
     ),
+    "cone, from its height": (cone("height", 60.0), (50, 50, 60), math.pi * 25**2 * 60 / 3),
+    "cone, from its side": (cone("slant", 65.0), (50, 50, 60), math.pi * 25**2 * 60 / 3),
+    "pyramid, from its height": (pyramid("height", 40.0), (60, 18, 40), 60 * 18 * 40 / 3),
+    "pyramid, from a corner edge": (pyramid("corner_edge", math.sqrt(30**2 + 9**2 + 40**2)), (60, 18, 40), 60 * 18 * 40 / 3),
+    "pyramid, from the front face": (pyramid("face_front", 41.0), (60, 18, 40), 60 * 18 * 40 / 3),
+    "pyramid, from a side face": (pyramid("face_side", 50.0), (60, 18, 40), 60 * 18 * 40 / 3),
     "box, hole to a depth": (box(BLIND, hole_depth=10.0, **BOX_HOLE), (60, 45, 25), 60 * 45 * 25 - ROUND * 144 * 10),
 }
 
@@ -128,6 +145,24 @@ def test_every_size_can_be_changed_later_and_the_hole_follows(tmp_path):
     again = PartDocument.load_json(tmp_path / "part.cadproj.json")
     again.rebuild()
     assert size_and_volume(again)[1] == pytest.approx(volume, rel=1e-6)
+
+
+def test_thirty_millimeter_edges_on_a_thirty_millimeter_base_are_21_millimeters_high():
+    part = pyramid("corner_edge", 30.0, 30.0, 30.0)
+    assert pointed_height(part) == pytest.approx(21.2132, abs=1e-4)
+    size, volume = size_and_volume(build_solid_part(part))
+    assert size == pytest.approx([30, 30, 21.2132], abs=1e-3) and volume == pytest.approx(900 * 21.2132 / 3, rel=1e-5)
+    # The same 30 mm on another line is another pyramid
+    assert pointed_height(pyramid("face_front", 30.0, 30.0, 30.0)) == pytest.approx(25.9808, abs=1e-4)
+    assert pointed_height(pyramid("height", 30.0, 30.0, 30.0)) == 30.0
+
+
+def test_the_base_and_the_height_of_a_pyramid_can_be_changed_later():
+    doc = build_solid_part(pyramid("height", 40.0))
+    assert doc.update_sketch_dimension("sk_base", "base_width", 30.0)
+    doc.get_feature("ext_base").distance = Length.from_mm(20.0)
+    assert doc.rebuild().success
+    assert size_and_volume(doc) == (pytest.approx([30, 18, 20], abs=1e-3), pytest.approx(30 * 18 * 20 / 3, rel=1e-6))
 
 
 def _is_solid(doc: PartDocument, x: float, y: float, z: float) -> bool:
@@ -199,6 +234,10 @@ def test_an_unanswered_hole_question_is_not_taken_as_no_hole():
         (cylinder(BLIND, hole_diameter=10.0, hole_depth=20.0), "All the way through"),
         (cylinder(outer_diameter=0.0), "more than 0"),
         (cylinder(length=5000.0), "Check the units"),
+        (pyramid("corner_edge", 21.0, 30.0, 30.0), "too short to reach a tip"),
+        (pyramid("face_front", 9.0), "must be more than 9 mm"),
+        (cone("slant", 25.0), "too short to reach a tip"),
+        (cone("height", 0.0), "more than 0"),
         (bracket(thickness=45.0), "standing leg is too short"),
         (bracket(43.0), "standing leg is too short"),
         (bracket(0.0, [(6.0, 15.0)]), "runs into the bend"),

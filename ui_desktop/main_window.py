@@ -2662,12 +2662,12 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         return max(1.0, 0.06 * max(scale, abs(length_mm)))
 
     def _update_arrow(self) -> None:
-        """Depth arrow at the profile centroid along the extrude direction (blind extrudes only)."""
+        """Depth arrow at the profile centroid along the extrude direction (blind and to a point)."""
         session = self.feature_session
         f = session.feature if session is not None else None
         if (
             not isinstance(f, ExtrudeFeature)
-            or f.extent != ExtrudeExtent.BLIND
+            or f.extent not in (ExtrudeExtent.BLIND, ExtrudeExtent.TO_POINT)
             or self._arrow_anchor is None
             or self.feature_picking_face
         ):

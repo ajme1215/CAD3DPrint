@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
-from sketch_ingest.size_text import UNIT_MM
+from sketch_ingest.size_text import UNIT_MM, short_size
 
 FLAT_PART = "flat_part"
 BOX = "box"
@@ -35,7 +35,7 @@ KIND_NAMES: dict[str, tuple[str, str]] = {
 }
 
 # Kinds that ``solid_builder`` can build
-BUILDABLE_KINDS: frozenset[str] = frozenset({BOX, CYLINDER, BENT_BRACKET})
+BUILDABLE_KINDS: frozenset[str] = frozenset({BOX, CYLINDER, BENT_BRACKET, CONE, PYRAMID})
 
 NO_HOLE, THROUGH, BLIND = "none", "through", "blind"
 MAX_SIZE_MM = 2000.0
@@ -72,6 +72,31 @@ _CHOICES: dict[str, tuple[ChoiceBox, ...]] = {
         ChoiceBox("lying_holes", "Holes in the lying leg", _HOLE_COUNT),
         ChoiceBox("standing_holes", "Holes in the standing leg", _HOLE_COUNT),
     ),
+    # A size on a slanted line can be any of these, and each gives another height. The answer is the key of the size.
+    CONE: (
+        ChoiceBox(
+            "slope", "Which line has the size",
+            (("height", "A: straight height, middle of the base to the tip"), ("slant", "B: up the slanted side")),
+        ),
+    ),
+    PYRAMID: (
+        ChoiceBox(
+            "slope", "Which line has the size",
+            (
+                ("height", "A: straight height, middle of the base to the tip"),
+                ("corner_edge", "B: along a corner edge, corner to tip"),
+                ("face_front", "C: up the middle of the front face"),
+                ("face_side", "D: up the middle of a side face"),
+            ),
+        ),
+    ),
+}
+_SLOPE_SIZES = {
+    "height": SizeBox("height", "A: straight height"),
+    "slant": SizeBox("slant", "B: slanted side"),
+    "corner_edge": SizeBox("corner_edge", "B: corner edge"),
+    "face_front": SizeBox("face_front", "C: middle of the front face"),
+    "face_side": SizeBox("face_side", "D: middle of a side face"),
 }
 _HOLE_DIAMETER = SizeBox("hole_diameter", "Hole diameter")
 _HOLE_DEPTH = SizeBox("hole_depth", "Hole depth")
@@ -89,11 +114,26 @@ _SIZES: dict[str, tuple[SizeBox, ...]] = {
         SizeBox("thickness", "Material thickness"),
         SizeBox("bend_radius", "Inside bend radius (0 = sharp)", zero_ok=True),
     ),
+    CONE: (SizeBox("base_diameter", "Base diameter"),),
+    PYRAMID: (SizeBox("base_width", "Base width (left to right)"), SizeBox("base_depth", "Base depth (front to back)")),
 }
 LEGS = ("lying", "standing")
 _LEG_HOLE_DIAMETER = {leg: SizeBox(f"{leg}_hole_diameter", f"{leg.capitalize()} leg, hole diameter") for leg in LEGS}
-# What the AI calls "hole_diameter" on a bracket may be the size of the holes in either leg
-_ALSO_FILLS = {(BENT_BRACKET, box.key): "hole_diameter" for box in _LEG_HOLE_DIAMETER.values()}
+# What the AI calls "hole_diameter" on a bracket may be the size of the holes in either leg. On a pyramid it cannot say
+# which side of the base or which face a size belongs to.
+_ALSO_FILLS = {(BENT_BRACKET, box.key): "hole_diameter" for box in _LEG_HOLE_DIAMETER.values()} | {
+    (PYRAMID, "base_width"): "base_side",
+    (PYRAMID, "base_depth"): "base_side",
+    (PYRAMID, "face_front"): "face_slant",
+    (PYRAMID, "face_side"): "face_slant",
+}
+# What the AI took a size for, in words
+_SLOPE_WORDS = {
+    "height": "the straight height",
+    "slant": "the slanted side",
+    "corner_edge": "a corner edge",
+    "face_slant": "the middle of a face",
+}
 _HOLE_PLACE = (
     SizeBox("hole_from_left", "Hole, from the left side", hint=_TO_THE_MIDDLE),
     SizeBox("hole_from_front", "Hole, from the front", hint=_TO_THE_MIDDLE),
@@ -174,6 +214,8 @@ def size_boxes(part: SolidPart) -> list[SizeBox]:
             boxes.append(_HOLE_DEPTH)
         if part.kind == BOX:
             boxes.extend(_HOLE_PLACE)
+    if part.kind in (CONE, PYRAMID) and part.choices.get("slope") in dict(_CHOICES[part.kind][0].options):
+        boxes.append(_SLOPE_SIZES[part.choices["slope"]])
     if part.kind == BENT_BRACKET:
         for leg in LEGS:
             count = leg_hole_count(part, leg)
@@ -191,6 +233,34 @@ def leg_hole_count(part: SolidPart, leg: str) -> int:
     return int(chosen) if chosen in dict(_HOLE_COUNT) else 0
 
 
+def _reach(part: SolidPart) -> float | None:
+    """How far the lower end of the measured line is from the middle of the base; ``None`` while sizes are missing."""
+    slope = part.choices.get("slope")
+    if slope == "height":
+        return 0.0
+    if part.kind == CONE:
+        across = part.size("base_diameter")
+        return None if across is None or slope != "slant" else 0.5 * across
+    width, depth = part.size("base_width"), part.size("base_depth")
+    if slope == "corner_edge" and width is not None and depth is not None:
+        return 0.5 * math.hypot(width, depth)
+    toward = {"face_front": depth, "face_side": width}.get(slope or "")
+    return None if toward is None else 0.5 * toward
+
+
+def pointed_height(part: SolidPart) -> float | None:
+    """The straight height of a cone or a pyramid with its tip over the middle of the base. ``None``: not known yet, or
+    the slanted size is too short to reach a tip."""
+    slope = part.choices.get("slope", "")
+    if part.kind not in (CONE, PYRAMID) or not slope:
+        return None
+    length, reach = part.size(slope), _reach(part)
+    if length is None or reach is None or length <= reach:
+        return None
+    height = math.sqrt(length**2 - reach**2)
+    return height if height > _TOL_MM else None
+
+
 def choice_boxes(part: SolidPart) -> list[ChoiceBox]:
     return list(_CHOICES.get(part.kind, ()))
 
@@ -202,6 +272,8 @@ def _every_box(kind: str) -> dict[str, SizeBox]:
     boxes = [*_SIZES[kind], *((_HOLE_DIAMETER, _HOLE_DEPTH) if kind in (BOX, CYLINDER) else ())]
     if kind == BENT_BRACKET:
         boxes += _LEG_HOLE_DIAMETER.values()
+    if kind in (CONE, PYRAMID):
+        boxes += [_SLOPE_SIZES[slope] for slope, _ in _CHOICES[kind][0].options]
     return {box.key: box for box in boxes}
 
 
@@ -241,6 +313,15 @@ def fit_problems(part: SolidPart) -> list[str]:
 
     if part.kind == BENT_BRACKET:
         return _bracket_problems(part, given)
+    if part.kind in (CONE, PYRAMID):
+        slope = part.choices.get("slope", "")
+        reach = _reach(part)
+        if given.get(slope) is not None and reach is not None and pointed_height(part) is None:
+            wrong.append(
+                f"This is too short to reach a tip over the middle of the base: {_SLOPE_SIZES[slope].label} must be more "
+                f"than {short_size(reach, part.unit)}. Is the size on another line?"
+            )
+        return wrong
     length, across = ("height", "width") if part.kind == BOX else ("length", "outer_diameter")
     if part.kind == CYLINDER and too_big("hole_diameter", across):
         wrong.append("The hole is as wide as the part or wider.")
@@ -314,8 +395,17 @@ def prefill(reading: SolidReading, kind: str | None = None) -> Prefill:
     doubtful: set[str] = set()
     bare: set[str] = set()
     boxes = _every_box(part.kind)
+    names = {_ALSO_FILLS.get((part.kind, key), key): box.label for key, box in reversed(boxes.items())}
+    sides = _two_base_sides(reading) if part.kind == PYRAMID else []
     for key in boxes:
-        found = [s for s in reading.sizes if s.measures == _ALSO_FILLS.get((part.kind, key), key)]
+        measure = _ALSO_FILLS.get((part.kind, key), key)
+        found = [s for s in reading.sizes if s.measures == measure]
+        if measure == "base_side" and found:
+            if len(sides) == 2:
+                found = [sides[key == "base_depth"]]
+            elif key == "base_depth" and not sides:
+                notes[key] = f"Only one side of the base was read: '{found[0].text}'"
+                continue
         if not found:
             continue
         first = found[0]
@@ -327,11 +417,14 @@ def prefill(reading: SolidReading, kind: str | None = None) -> Prefill:
         part.sizes[key] = first.mm(reading.unit)
         notes[key] = f"Read: '{first.text}'"
         also = [
-            boxes[s.measures].label for s in reading.sizes
-            if s.measures != key and s.measures in boxes and (s.text, s.value) == (first.text, first.value)
+            names[s.measures] for s in reading.sizes
+            if s.measures != measure and s.measures in names and (s.text, s.value) == (first.text, first.value)
         ]
         if first.doubtful:
             notes[key] += f". {first.doubtful}"
+            doubtful.add(key)
+        elif measure == "base_side" and len(sides) == 2:
+            notes[key] += ". Check which side is which."
             doubtful.add(key)
         elif also:
             notes[key] += f", also for {', '.join(dict.fromkeys(also))}. Check it."
@@ -339,6 +432,24 @@ def prefill(reading: SolidReading, kind: str | None = None) -> Prefill:
         if not first.unit and not reading.unit_written:
             bare.add(key)
     return Prefill(part, notes, frozenset(doubtful), frozenset(bare))
+
+
+def _two_base_sides(reading: SolidReading) -> list[ReadSize]:
+    """The different sizes read for the sides of the base; empty if all of them are the same."""
+    different: list[ReadSize] = []
+    for s in reading.sizes:
+        if s.measures == "base_side" and all(abs(s.mm(reading.unit) - d.mm(reading.unit)) > 0.01 for d in different):
+            different.append(s)
+    return different if len(different) > 1 else []
+
+
+def slope_hint(reading: SolidReading, kind: str) -> str:
+    """What the AI took the slanted sizes for. Only a hint: it often mixes up a corner edge and the middle of a face."""
+    slopes = {_ALSO_FILLS.get((kind, key), key) for key, _ in _CHOICES[kind][0].options}
+    read = list(dict.fromkeys((s.text, s.measures) for s in reading.sizes if s.measures in slopes))
+    if not read:
+        return "No height or slope was found on the sketch"
+    return "The AI took " + " and ".join(f"'{text}' for {_SLOPE_WORDS[key]}" for text, key in read) + ". Check the sketch."
 
 
 def sizes_not_shown(reading: SolidReading, part: SolidPart) -> list[str]:

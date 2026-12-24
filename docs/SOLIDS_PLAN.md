@@ -66,3 +66,16 @@ the inner face of that leg. The holes follow their leg when a length or the thic
 - Choices: leg lengths are outside lengths. Bend radius 0 is sharp inside and outside; otherwise the outside radius is the inside radius plus the
   thickness. Up to 4 holes per leg, all of a leg with one diameter, measured from the outside corner and from the side of the strip.
 - A bend cannot be added later by changing 0 to a radius (the sketch has no arcs then): use Fillet, or build it again.
+
+**Step 4, cone and pyramid (built 2026-12-23).** The one new operation in the CAD core is an extent for Extrude, "To a Point": the tip is over the
+middle of the outline, which must be a circle or made of straight lines. It is also in the Extrude panel.
+- The form shows a drawing with lettered lines (A straight height, B corner edge or slanted side, C and D up the middle of a face) and asks which line
+  has the size. That question always starts unanswered; what the AI thinks is only a hint next to it. The resulting height is shown before Build, and
+  a slope too short to reach a tip is refused.
+- Real model on `pyramid`: named right, inches found, base side read. It gave the slope size for a corner edge and for the middle of a face at once, so
+  the question to the owner is needed.
+- Choices: pyramids have a base with four sides. One size read for the base fills only the width; "The Base Is Square" copies it. The part keeps the
+  straight height as its size, not the slope: changing the base later does not change the height.
+
+**Real sketches after step 4:** `Bracket`, `pyramid` and `bushing` get the right shape. The bushing with a rim is taken for a bent bracket and has to be
+corrected by hand; it cannot be built before step 5.

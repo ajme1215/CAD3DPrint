@@ -16,7 +16,7 @@ from PySide6.QtWidgets import QApplication, QPushButton
 
 from sketch_ingest import DrawingIngestHarness
 from sketch_ingest.local_ai import JsonFileSettingsStore, LocalAiSettingsManager
-from sketch_ingest.solid_parts import BENT_BRACKET, BOX, CYLINDER, FLAT_PART, OTHER, SolidPart, SolidReading
+from sketch_ingest.solid_parts import BENT_BRACKET, BOX, CONE, CYLINDER, FLAT_PART, OTHER, PYRAMID, SolidPart, SolidReading
 from solid_sheets import draw_sheet
 from test_solid_reading import BUSHING, Model, reading_of, said
 from ui_desktop.app import create_application
@@ -305,3 +305,56 @@ def test_the_photo_of_a_bracket_becomes_the_part(studio):
     assert dlg.generated_document is not None, dlg.lbl_status.text()
     m = dlg.generated_document.last_build.metrics
     assert [m.bbox_max_mm[i] - m.bbox_min_mm[i] for i in range(3)] == pytest.approx([50, 30, 45], abs=1e-3)
+
+
+# ---- Cone and pyramid ---------------------------------------------------------------------------------
+
+
+def _press(dlg, text) -> None:
+    next(b for b in dlg.findChildren(QPushButton) if text in b.text() and not b.isHidden()).click()
+
+
+def test_a_slanted_size_is_not_built_before_its_line_is_chosen(form):
+    dlg = form(reading_of(PYRAMID, said("30 mm", 30, "base_side"), said("30 mm", 30, "corner_edge")))
+    assert dlg.edit("base_depth").text() == "" and dlg.choice("slope").currentData() == ""
+    _press(dlg, "The Base Is Square")
+    assert dlg.part.sizes["base_depth"] == 30.0
+    assert not dlg.btn_build.isEnabled() and "Which line has the size" in dlg.lbl_problem.text()
+    assert "not known yet" in dlg.lbl_height.text()
+    answer(dlg, "slope", "corner_edge")
+    assert dlg.lbl_height.text().startswith("Height: 21.2 mm") and dlg.btn_build.isEnabled(), dlg.lbl_problem.text()
+    for line, mm, height in (("face_front", "30", "26 mm"), ("face_side", "30", "26 mm"), ("height", "30", "30 mm")):
+        answer(dlg, "slope", line)
+        type_into(dlg, line, mm)
+        assert dlg.lbl_height.text().startswith(f"Height: {height}"), line
+
+
+def test_a_slant_that_is_too_short_cannot_be_built(form):
+    dlg = form(reading_of(CONE, said("50 mm", 50, "base_diameter"), said("20 mm", 20, "slant")))
+    answer(dlg, "slope", "slant")
+    assert not dlg.btn_build.isEnabled() and "must be more than 25 mm" in dlg.lbl_problem.text()
+    type_into(dlg, "slant", "65")
+    assert dlg.lbl_height.text().startswith("Height: 60 mm") and dlg.btn_build.isEnabled()
+
+
+def test_the_height_is_only_shown_for_parts_with_a_tip(form):
+    dlg = form(reading_of(CYLINDER, *BUSHING))
+    assert dlg.lbl_height.isHidden()
+    choose(dlg, PYRAMID)
+    assert not dlg.lbl_height.isHidden()
+
+
+def test_the_photo_of_a_pyramid_becomes_the_part(studio):
+    def owner(reading, part):
+        dlg = SolidPartDialog(reading=reading, part=part)
+        _press(dlg, "The Base Is Square")
+        answer(dlg, "slope", "corner_edge")
+        dlg.btn_build.click()
+        return dlg.outcome, dlg.part
+
+    sizes = [said("40 mm", 40, "base_side"), said("35 mm", 35, "corner_edge")]
+    dlg, _ = studio("pyramid", Model("pyramid", sizes), answer=owner)
+    assert dlg.generated_document is not None, dlg.lbl_status.text()
+    m = dlg.generated_document.last_build.metrics
+    height = (35**2 - 20**2 - 20**2) ** 0.5
+    assert [m.bbox_max_mm[i] - m.bbox_min_mm[i] for i in range(3)] == pytest.approx([40, 40, height], abs=1e-3)

@@ -34,11 +34,13 @@ class ExtrudeDirection(str, Enum):
 
 
 class ExtrudeExtent(str, Enum):
-    """How far an extrude goes (Phase 3B): a distance, through the whole body, or up to a face's plane."""
+    """How far an extrude goes (Phase 3B): a distance, through the whole body, up to a face's plane, or to a point
+    (a pyramid or a cone whose tip is that distance above the middle of the profile)."""
 
     BLIND = "blind"
     THROUGH_ALL = "through_all"
     UP_TO_FACE = "up_to_face"
+    TO_POINT = "to_point"
 
 
 class BooleanOp(str, Enum):

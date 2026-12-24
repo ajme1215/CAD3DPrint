@@ -54,6 +54,13 @@ def typed_size_mm(text: str, unit: str) -> float | None:
     return value * UNIT_MM[own_unit or unit]
 
 
+def short_size(mm: float, unit: str) -> str:
+    """A size to read, not to type: ``21.2 mm`` or ``3.712"``."""
+    if unit != "in":
+        return f"{mm:.1f}".removesuffix(".0") + " mm"
+    return f"{mm / UNIT_MM['in']:.3f}".rstrip("0").rstrip(".") + '"'
+
+
 def size_text(mm: float, unit: str) -> str:
     """A size the way it is typed: ``21.2132 mm``, or ``7 3/4"`` where the inches are a whole number of 64ths."""
     if unit != "in":

@@ -12,15 +12,18 @@ from sketch_ingest.size_text import numbers_in, size_text, typed_size_mm
 from sketch_ingest.solid_parts import (
     BENT_BRACKET,
     BOX,
+    CONE,
     CYLINDER,
     FLAT_PART,
     KIND_NAMES,
     OTHER,
+    PYRAMID,
     SolidPart,
     SolidReading,
     cannot_build_reason,
     prefill,
     sizes_not_shown,
+    slope_hint,
 )
 from sketch_ingest.solid_reader import WHAT_IS_IT_PROMPT, WHAT_IS_IT_SCHEMA, read_label, read_solid, sizes_schema
 from solid_sheets import SHEETS, draw_sheet
@@ -227,3 +230,25 @@ def test_two_sizes_in_one_label_are_not_one_size_used_twice():
 def test_a_label_that_a_box_shows_is_not_listed_as_unused():
     reading = reading_of(BENT_BRACKET, said('7"', 7, "standing_leg"), said('7"', 7, "hole_position"), said('5"', 5, "other"))
     assert sizes_not_shown(reading, SolidPart(BENT_BRACKET)) == ['5"']
+
+
+def test_one_side_of_a_base_is_not_taken_for_both():
+    fill = prefill(reading_of(PYRAMID, said("40 mm", 40, "base_side"), said("40 mm", 40, "base_side")))
+    assert fill.part.sizes == {"base_width": 40.0} and "Only one side" in fill.notes["base_depth"]
+
+
+def test_two_sides_of_a_base_are_marked_to_check():
+    fill = prefill(reading_of(PYRAMID, said("60 mm", 60, "base_side"), said("18 mm", 18, "base_side")))
+    assert fill.part.sizes == {"base_width": 60.0, "base_depth": 18.0}
+    assert fill.doubtful == {"base_width", "base_depth"}
+
+
+def test_what_the_model_took_a_slope_for_is_only_a_hint():
+    reading = reading_of(PYRAMID, said("35 mm", 35, "corner_edge"), said("35 mm", 35, "face_slant"))
+    fill = prefill(reading)
+    assert fill.part.choices == {}  # the line is never chosen for the owner
+    assert fill.part.sizes == {"corner_edge": 35.0, "face_front": 35.0, "face_side": 35.0}
+    assert {"corner_edge", "face_front", "face_side"} == fill.doubtful
+    hint = slope_hint(reading, PYRAMID)
+    assert "'35 mm' for a corner edge and '35 mm' for the middle of a face" in hint
+    assert "No height or slope" in slope_hint(reading_of(CONE, said("40 mm", 40, "base_diameter")), CONE)

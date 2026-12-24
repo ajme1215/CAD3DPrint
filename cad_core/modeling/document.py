@@ -326,6 +326,8 @@ class PartDocument:
                         msg = f"Extruded through all ({feat.operation.value})"
                     elif feat.extent == ExtrudeExtent.UP_TO_FACE:
                         msg = f"Extruded up to face ({feat.operation.value})"
+                    elif feat.extent == ExtrudeExtent.TO_POINT:
+                        msg = f"Extruded to a point, {feat.distance.mm:.3f} mm high ({feat.operation.value})"
                     else:
                         msg = f"Extruded {feat.distance.mm:.3f} mm ({feat.operation.value})"
 
