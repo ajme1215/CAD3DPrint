@@ -47,6 +47,7 @@ from OCP.TopTools import TopTools_ListOfShape
 from OCP.gp import gp_Ax1, gp_Dir, gp_Lin, gp_Pnt
 
 from cad_core.modeling.errors import FeatureError
+from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.features import ExtrudeDirection, ExtrudeExtent, HoleFeature, HoleType, SketchFeature
 from cad_core.modeling.solid_ops import _linear_range
 
@@ -339,6 +340,25 @@ def _touches(
         return True
 
 
+def _is_covered(
+    classifier: BRepClass3d_SolidClassifier,
+    center: tuple[float, float, float],
+    axis: tuple[float, float, float],
+    plane: SketchPlane,
+    radius: float,
+) -> bool:
+    """Is there material just before the start of a hole, at its middle or near its edge?"""
+    x, y = plane.x_dir, plane.y_dir
+    for r in (0.0, 0.5 * radius, 0.98 * radius):
+        for k in range(16 if r else 1):
+            a = 2.0 * math.pi * k / 16
+            p = (center[i] - 0.02 * axis[i] + r * (math.cos(a) * x[i] + math.sin(a) * y[i]) for i in range(3))
+            classifier.Perform(gp_Pnt(*p), _TOL_MM)
+            if classifier.State() == TopAbs_IN:
+                return True
+    return False
+
+
 def _compound(shapes: list[TopoDS_Shape]) -> TopoDS_Shape:
     comp = TopoDS_Compound()
     builder = BRep_Builder()
@@ -449,6 +469,13 @@ def build_hole(sketch_feature: SketchFeature, feature: HoleFeature, target: Topo
         raise FeatureError("None of the holes touch the body: check the sketch's position and the hole direction")
     missed = len(centers) - len(tools)
     warning = f"{missed} of {len(centers)} holes miss the body" if missed else ""
+    if sketch_feature.face_ref is not None and sketch_feature.face_ref.is_linked:
+        # A hole starts on its face. If the body has grown over that place, the hole ends under the new material.
+        covered = sum(_is_covered(classifier, c, axis, plane, _tool_radius(feature)) for c in used_3d)
+        if covered:
+            what = "The hole is" if len(centers) == 1 else f"{covered} of {len(centers)} holes are"
+            note = f"{what} not open at the start: material of the body covers the place"
+            warning = f"{warning}; {note}" if warning else note
     return HoleBuild(tool=_combine(tools, used_3d, _tool_radius(feature)), centers_2d=used, warning=warning)
 
 

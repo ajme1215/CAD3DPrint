@@ -241,10 +241,10 @@ class PropertyInspectorWidget(QWidget):
             if isinstance(val, Length):
                 spin = self._make_length_spin(val, min_mm=0.05)
                 self._form_layout.addRow(f"{dim.name}:", spin)
+                # unchanged spin boxes keep the exact stored value (no rounding to the displayed decimals)
                 self._apply_callbacks.append(
-                    lambda s=feat.sketch, did=dim.id, sp=spin, u=self._units: s.set_dimension(
-                        did, Length.from_value(sp.value(), u.display_unit)
-                    )
+                    lambda s=feat.sketch, did=dim.id, sp=spin, u=self._units, shown=spin.value(): sp.value() != shown
+                    and s.set_dimension(did, Length.from_value(sp.value(), u.display_unit))
                 )
             elif isinstance(val, Angle):
                 spin = QDoubleSpinBox(self._form_widget)
@@ -254,7 +254,8 @@ class PropertyInspectorWidget(QWidget):
                 spin.setValue(val.degrees)
                 self._form_layout.addRow(f"{dim.name}:", spin)
                 self._apply_callbacks.append(
-                    lambda s=feat.sketch, did=dim.id, sp=spin: s.set_dimension(did, Angle.from_degrees(sp.value()))
+                    lambda s=feat.sketch, did=dim.id, sp=spin, shown=spin.value(): sp.value() != shown
+                    and s.set_dimension(did, Angle.from_degrees(sp.value()))
                 )
 
     def _build_extrude_fields(self, feat: ExtrudeFeature) -> None:
@@ -298,6 +299,18 @@ class PropertyInspectorWidget(QWidget):
             face_lbl.setToolTip("Double-click the feature in Feature History to pick another face")
             self._form_layout.addRow("Up to face:", face_lbl)
 
+        def to_one_side() -> None:
+            """A point and a face are reached one way, and a point has no draft."""
+            extent = ExtrudeExtent(cmb_ext.currentData())
+            one_way = extent in (ExtrudeExtent.TO_POINT, ExtrudeExtent.UP_TO_FACE)
+            both = cmb_dir.findData(ExtrudeDirection.SYMMETRIC.value)
+            cmb_dir.model().item(both).setEnabled(not one_way)
+            if one_way and cmb_dir.currentIndex() == both:
+                cmb_dir.setCurrentIndex(cmb_dir.findData(ExtrudeDirection.NORMAL.value))
+            spin_draft.setEnabled(extent != ExtrudeExtent.TO_POINT)
+
+        to_one_side()
+        cmb_ext.currentIndexChanged.connect(to_one_side)
         shown_d, shown_draft = spin_d.value(), spin_draft.value()
 
         def apply() -> None:

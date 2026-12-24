@@ -40,6 +40,8 @@ Details of the rules:
   on material -> missing), and of the face's circles around it the one nearest in radius to the pick-time circle
   must have the face's material just outside it (a hole rim, not a boss's or ring's outer rim). Otherwise, or on
   a tie: reported missing.
+  A circle that was the outside of its face when it was picked (``EdgeRef.outer``) is the rim of a cylinder if the
+  sketch outline of that face is one circle: then the edge with the radius that circle has now is taken.
 - Rule 3 skips edges touching an identified face the reference does not name: such an edge is not the picked one
   (e.g. the base circle of a boss that moved to where a chamfer's edge was).
 - Points are compared at the start / middle / end parameter of the edge; a full circle is compared by its centre,
@@ -83,7 +85,8 @@ class EdgeRef:
     ``faces``: the ``FaceRef`` of each of the two faces meeting at the edge, ``None`` for a face whose producer is
     not identified (fillet / chamfer / hole faces, curved faces, ...). Sorted so that a linked face comes first.
     ``curve``: one of ``EDGE_CURVES``. ``start_mm`` / ``mid_mm`` / ``end_mm``: points of the edge at its first /
-    middle / last parameter. ``radius_mm``: for a circle / arc.
+    middle / last parameter. ``radius_mm``: for a circle / arc. ``outer``: for a full circle on a linked flat face, is
+    it the outside of that face (the rim of a cylinder) and not a hole in it; ``None`` when not known (older files).
     """
 
     faces: tuple[FaceRef | None, FaceRef | None]
@@ -92,6 +95,7 @@ class EdgeRef:
     mid_mm: Vec3
     end_mm: Vec3
     radius_mm: float | None = None
+    outer: bool | None = None
 
     def __post_init__(self) -> None:
         if self.curve not in EDGE_CURVES:
@@ -109,6 +113,7 @@ class EdgeRef:
             "mid_mm": list(self.mid_mm),
             "end_mm": list(self.end_mm),
             "radius_mm": self.radius_mm,
+            "outer": self.outer,
         }
 
     @classmethod
@@ -124,6 +129,7 @@ class EdgeRef:
             mid_mm=_t3(data["mid_mm"]),
             end_mm=_t3(data["end_mm"]),
             radius_mm=float(r) if r is not None else None,
+            outer=bool(data["outer"]) if data.get("outer") is not None else None,
         )
 
 
@@ -294,6 +300,10 @@ def edge_ref_from_pick(shape: TopoDS_Shape, edge_index: int, face_refs: Mapping[
         )
     g = topo.geom(edge_index)
     refs: list[FaceRef | None] = [face_refs.get(fi) for fi in topo.adjacent[edge_index]][:2]
+    outer = None
+    if g.kind == "circle" and g.closed:
+        flat = [fi for fi in topo.adjacent[edge_index] if face_refs.get(fi) is not None]
+        outer = not _material_outside(topo.faces[flat[0]], g) if len(flat) == 1 else None
     while len(refs) < 2:
         refs.append(None)
     refs.sort(key=lambda r: 0 if r is not None and r.is_linked else 1)
@@ -304,6 +314,7 @@ def edge_ref_from_pick(shape: TopoDS_Shape, edge_index: int, face_refs: Mapping[
         mid_mm=_t3(g.points[1]),
         end_mm=_t3(g.points[2]),
         radius_mm=g.radius,
+        outer=outer,
     )
 
 
@@ -541,6 +552,9 @@ def _rule_one_face(
         normal = np.asarray(m.descriptor.plane.normal, dtype=np.float64) if m is not None else None
         hits = set()
         for moved in moved_centers:
+            if ref.outer:
+                hits.update(_outline_rim(topo, faces, moved[0], m))
+                continue
             if any(_on_material(topo.faces[fi], moved[0]) for fi in faces):
                 return [], True  # not a hole any more (e.g. the hole was suppressed): never another rim
             # every concentric circle on the face: (radius gap to the pick-time circle, edge, hole rim?)
@@ -570,6 +584,26 @@ def _rule_one_face(
         if hits:
             return [hits.pop()], False
     return [], False
+
+
+def _outline_rim(topo: _Topology, faces: list[int], center: np.ndarray, m: FaceMatcher | None) -> set[int]:
+    """The edge that the outline of a cap makes, if that outline is nothing but one full circle around ``center``: its
+    radius is known from the sketch, so no edge has to be guessed. Empty for any other outline."""
+    if m is None or len(m.profile) != 1:
+        return set()
+    outline = _Topology(m.profile[0])
+    circles = [outline.geom(ei) for ei in range(len(outline.edges))]
+    if len(circles) != 1 or circles[0].kind != "circle" or not circles[0].closed:
+        return set()
+    found = set()
+    for fi in faces:
+        for ei in topo.face_edges.get(fi, []):
+            g = topo.geom(ei)
+            if topo.usable[ei] and g.kind == "circle" and g.closed and g.center is not None:
+                same_size = abs(float(g.radius or 0.0) - float(circles[0].radius or 0.0)) <= EDGE_MATCH_TOL_MM
+                if same_size and float(np.linalg.norm(g.center - center)) <= EDGE_MATCH_TOL_MM:
+                    found.add(ei)
+    return found
 
 
 def _on_material(face: TopoDS_Face, point: np.ndarray) -> bool:

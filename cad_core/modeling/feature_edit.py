@@ -582,6 +582,7 @@ class SolidFeatureSession:
         self._face_sketch = isinstance(sk_of, SketchFeature) and _on_face(sk_of)
         self.direction_chosen = not self.is_new
         self._auto_reversed = False
+        self._was_symmetric = False  # Symmetric was left only for an extent that goes one way
         self._new_body_name = _next_body_name(base_doc)
         if not self.is_new and self.feature.operation == OperationType.NEW_BODY:
             self._new_body_name = self.feature.body_name
@@ -600,6 +601,7 @@ class SolidFeatureSession:
         self._face_sketch = False
         self.direction_chosen = True
         self._auto_reversed = False
+        self._was_symmetric = False  # Symmetric was left only for an extent that goes one way
         self._new_body_name = "Main"
         if feature_id is not None:
             old = base_doc.get_feature(feature_id)
@@ -1263,6 +1265,7 @@ class SolidFeatureSession:
                 if d != f.direction:
                     self.direction_chosen = True
                     self._auto_reversed = False
+                    self._was_symmetric = False
                 f.direction = d
             elif key == "extent":
                 if not isinstance(f, ExtrudeFeature):
@@ -1285,8 +1288,13 @@ class SolidFeatureSession:
             else:
                 raise AttributeError(f"{type(f).__name__} has no editable field {key!r}")
         if isinstance(f, ExtrudeFeature):
-            if f.extent in (ExtrudeExtent.UP_TO_FACE, ExtrudeExtent.TO_POINT) and f.direction == ExtrudeDirection.SYMMETRIC:
+            one_way = f.extent in (ExtrudeExtent.UP_TO_FACE, ExtrudeExtent.TO_POINT)
+            if one_way and f.direction == ExtrudeDirection.SYMMETRIC:
                 f.direction = ExtrudeDirection.NORMAL  # up to a face: the side is the face's; a point: one side
+                self._was_symmetric = True
+            elif not one_way and self._was_symmetric:
+                f.direction = ExtrudeDirection.SYMMETRIC  # only the extent asked for one way
+                self._was_symmetric = False
             if not self.direction_chosen and self._face_sketch:
                 if f.operation == OperationType.CUT and f.direction == ExtrudeDirection.NORMAL:
                     f.direction = ExtrudeDirection.REVERSE  # into the body

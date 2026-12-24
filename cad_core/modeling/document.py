@@ -10,6 +10,7 @@ from dataclasses import InitVar, dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from OCP.BRepCheck import BRepCheck_Analyzer
 from OCP.TopoDS import TopoDS_Face, TopoDS_Shape
 
 from cad_core.modeling.features import (
@@ -587,11 +588,14 @@ class PartDocument:
     def _profile_faces(sk_feat: SketchFeature) -> list[TopoDS_Face]:
         """The sketch's closed profiles as planar faces; a sketch problem becomes a ``FeatureError``."""
         try:
-            return sketch_to_faces(sk_feat.sketch, sk_feat.plane)
+            faces = sketch_to_faces(sk_feat.sketch, sk_feat.plane)
         except FeatureError:
             raise
         except ValueError as exc:
             raise FeatureError(f"Sketch '{sk_feat.name}': {exc}") from exc
+        if not all(BRepCheck_Analyzer(face).IsValid() for face in faces):
+            raise FeatureError(f"Sketch '{sk_feat.name}': the outline cuts itself. Check its sizes")
+        return faces
 
     @staticmethod
     def _axis_from_line(sk_feat: SketchFeature, line_id: str) -> tuple[tuple[float, float], tuple[float, float]]:

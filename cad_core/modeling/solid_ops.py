@@ -492,7 +492,9 @@ def _pointed(face: TopoDS_Face, normal: tuple[float, float, float], height: floa
         raise FeatureError("could not close the sides of the pyramid")
     solid = BRepBuilderAPI_MakeSolid(TopoDS.Shell_s(shells.Current())).Solid()
     BRepLib.OrientClosedSolid_s(solid)
-    return solid
+    # That may only mark the solid as reversed, and then no fillet or chamfer works on it: turn its shell instead
+    outside = TopExp_Explorer(solid, TopAbs_SHELL)
+    return BRepBuilderAPI_MakeSolid(TopoDS.Shell_s(outside.Current())).Solid()
 
 
 def _to_point(

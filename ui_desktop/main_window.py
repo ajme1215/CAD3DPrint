@@ -835,7 +835,8 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         visible = not names or any(n not in self.hidden_bodies for n in names)
         self.viewport.set_model_visible(visible)
 
-    def load_document(self, doc: PartDocument) -> None:
+    def load_document(self, doc: PartDocument, *, undo_label: str = "") -> None:
+        """Show ``doc``. With ``undo_label`` this is one more undo step, else the history starts again."""
         if self.sketch_state == "feature":
             self.cancel_solid_feature()
         self.cancel_tool()
@@ -850,7 +851,10 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         self.inspector.clear_geometry_selection()
         self.inspector.set_feature(self.document, None)
         self.rebuild_document(reset_camera=True)
-        self._reset_doc_history()
+        if undo_label:
+            self._commit_document(undo_label)
+        else:
+            self._reset_doc_history()
 
     def _new_empty_document(self) -> None:
         self.load_document(PartDocument(name="New Part", units=DocumentUnits()))
@@ -881,8 +885,10 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
             self.accept_imported_document(dlg.generated_document, edit_sketch=dlg.open_in_sketch_mode)
 
     def accept_imported_document(self, doc: PartDocument, *, edit_sketch: bool = False) -> None:
-        """Load a part made by the sketch import dialog; "Edit in Sketch Mode" opens its sketch at once."""
-        self.load_document(doc)
+        """Load a part made by the sketch import dialog; "Edit in Sketch Mode" opens its sketch at once.
+
+        It takes the place of the open part, which may not be saved: Undo brings that one back."""
+        self.load_document(doc, undo_label="New Part from Sketch" if self.document.features else "")
         if edit_sketch:
             sketch_id = next((f.id for f in doc.features if isinstance(f, SketchFeature)), None)
             if sketch_id is not None:
