@@ -242,6 +242,17 @@ def test_a_point_or_an_edge_that_starts_in_the_air_is_found():
     assert any(f.kind == "air" for f in steep_overhangs(_mesh(lip), LIMITS))
 
 
+def test_a_slope_that_starts_on_a_floor_does_not_start_in_the_air():
+    plate_ = _solid(-30, -30, 0, 60, 60, 5)
+    for top, size in ((20.0, [15.0]), (6.5, [])):
+        cone = BRepPrimAPI_MakeCone(gp_Ax2(gp_Pnt(0, 0, 5), gp_Dir(0, 0, 1)), 5.0, top, (top - 5.0) / 1.5).Shape()
+        found = steep_overhangs(_mesh(BRepAlgoAPI_Fuse(plate_, cone).Shape()), LIMITS)
+        assert [(p.kind, round(p.size_mm, 1)) for p in found] == [("ledge", s) for s in size]
+    # a leaning blade that hangs on a wall: the face above its lower edge looks up too, but nothing is under that edge
+    blade = _side_view([(0, 0), (5, 0), (5, 28), (18, 28), (10, 20), (30, 30), (30, 35), (0, 35)])
+    assert any(p.kind == "air" for p in steep_overhangs(_mesh(blade), LIMITS))
+
+
 def _square_bar_on_its_edge(x, long):
     p = Part()
     s = Sketch(id="d", name="d")

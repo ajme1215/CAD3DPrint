@@ -34,6 +34,9 @@ CEILING_MM = 10.0
 ANGLE_SLACK_DEG = 1.0
 _LENGTH_SLACK_MM = 0.05
 _SAME_MM = 1e-3
+_FLAT_MM = 1e-5
+#: A triangle narrower than this is the rough edge of a round face in the mesh: which way it looks says nothing
+_SLIVER_MM = 0.05
 _LEVEL = 0.1  # an edge that rises less than this share of its length starts in one layer
 _ON_PLATE_MM = 0.05
 _BED_SLACK_MM = 0.01
@@ -351,7 +354,11 @@ def steep_overhangs(mesh: PrintMesh, limits: Limits) -> list[Problem]:
     edge = edges.ends[border]
     inside = np.where(steep[a], a, b)[border]
     beyond = np.where(steep[a], edges.rise[:, 1], edges.rise[:, 0])[border]
-    holds = (beyond < -_SAME_MM) | on_plate[edge].all(axis=1)  # material goes down from here
+    out = np.where(steep[a], b, a)[border]
+    # a slope that starts on a floor: it goes up in front of a face that looks up, so the floor is under it
+    over = np.einsum("ijk,ik->ij", shape.corners[inside] - points[edge[:, 0]][:, None], shape.normals[out]).max(axis=1, initial=0.0)
+    on_floor = (shape.normals[out, 2] > _LEVEL) & (over > _FLAT_MM)
+    holds = (beyond < -_SAME_MM) | on_floor | on_plate[edge].all(axis=1)  # material goes down from here
 
     picked = np.nonzero(steep)[0]
     spots, spot_of = _spread(_Triangles(shape.corners[picked], shape.normals[picked], shape.areas[picked]), _ACROSS_MM)
@@ -418,7 +425,9 @@ def thin_walls(mesh: PrintMesh, limits: Limits) -> list[Problem]:
     share, hit = _first_hits(mesh, points + _JUST_INSIDE_MM * into, points + (_JUST_INSIDE_MM + limits.wall_mm) * into)
     thick = _JUST_INSIDE_MM + share * limits.wall_mm
     faces_it = np.einsum("ij,ij->i", into, shape.normals[hit]) >= math.cos(math.radians(_WALL_ANGLE_DEG))
-    thin = (hit >= 0) & faces_it & (thick < limits.wall_mm - _LENGTH_SLACK_MM)
+    sides = np.linalg.norm(shape.corners - np.roll(shape.corners, 1, axis=1), axis=2).max(axis=1)
+    wide = (2.0 * shape.areas >= _SLIVER_MM * sides)[of]
+    thin = (hit >= 0) & wide & faces_it & (thick < limits.wall_mm - _LENGTH_SLACK_MM)
     if not thin.any():
         return []
     points, thick = points[thin], thick[thin]
