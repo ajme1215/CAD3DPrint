@@ -6,6 +6,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import numpy as np
 import pytest
+from PySide6.QtWidgets import QApplication
 
 from cad_core import PartDocument
 from cad_core.modeling.sizes import list_sizes
@@ -111,3 +112,14 @@ def test_the_distances_are_in_the_sizes_list(win):
 def test_there_must_be_a_part(win):
     win.load_document(PartDocument())
     assert not win.start_tool("move") and "no solid yet" in win._status_label.text()
+
+
+def test_no_tool_makes_the_window_taller(win):
+    """The rows of all tools together were 1500 pixels high, and the window grew with them."""
+    win.resize(1100, 700)
+    win.show()
+    for kind in win.tool_actions:
+        assert win.start_tool(kind), kind
+        QApplication.processEvents()
+        assert win.minimumSizeHint().height() <= 700 and win.height() <= 700, kind
+        assert win.cancel_tool()

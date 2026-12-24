@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -71,7 +72,13 @@ class ToolPanel(QWidget):
         host = QWidget(self)
         self.form = QFormLayout(host)
         self.form.setContentsMargins(0, 4, 0, 4)
-        layout.addWidget(host)
+        # The rows of all tools together are taller than a screen: only they scroll, OK and Cancel stay in sight
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setWidget(host)
+        layout.addWidget(scroll, 1)
         self._rows: dict[str, QWidget] = {}
         self._build_rows()
 
@@ -87,7 +94,6 @@ class ToolPanel(QWidget):
         self.hint_label.setWordWrap(True)
         self.hint_label.setStyleSheet("color:#E8D58A;")
         layout.addWidget(self.hint_label)
-        layout.addStretch(1)
         buttons = QHBoxLayout()
         self.btn_ok = QPushButton("OK", self)
         self.btn_ok.clicked.connect(self.ok_requested.emit)
