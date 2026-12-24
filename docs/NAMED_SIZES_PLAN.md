@@ -1,7 +1,7 @@
 # Named sizes: change one number, the whole part follows
 
-**State: the owner has said yes; steps 1 to 6 are built, a fresh review is next** (`cad_core/modeling/sizes.py`, `formulas.py`, `size_links.py`,
-`ui_desktop/sizes_panel.py`; `test_sizes`, `test_ui_sizes`, `test_formulas`, `test_size_links`).
+**State: the owner has said yes; all steps are built and a fresh review is worked in; the owner's click test is next** (`cad_core/modeling/sizes.py`, `formulas.py`, `size_links.py`,
+`ui_desktop/sizes_panel.py`; `test_sizes`, `test_ui_sizes`, `test_formulas`, `test_size_links`, `test_named_sizes_review`).
 A fresh subagent has challenged the plan; its points are worked in.
 
 ## What the owner gets
@@ -16,7 +16,7 @@ A fresh subagent has challenged the plan; its points are worked in.
    A number without a unit that is added to a length gets the unit of the part when it is typed.
 3. **Values are written only from the Sizes panel**, never in a normal rebuild. Otherwise a number typed elsewhere would be silently put back, and the
    preview of an open panel would jump.
-4. **A number typed elsewhere wins** and ends the link of that size. The panel shows "was `height`" and can link it again. Rounding differences
+4. **A number typed over a formula wins** and ends the link of that size. The panel shows "was `height`" and can link it again. Rounding differences
    (0.000001 mm) and unchanged boxes do not count as typing.
 5. **Every change is tried on a copy first.** If something that worked now fails, or a size becomes zero or less, nothing changes and the message says
    why. New warnings, such as a hole over an edge, are shown but allowed.

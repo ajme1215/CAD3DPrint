@@ -142,29 +142,31 @@ def test_a_deleted_feature_takes_its_links_with_it_because_ids_are_used_again():
     assert get_size(doc, length) == 25.0
 
 
-def test_a_length_that_is_gone_is_forgotten():
+def test_a_length_that_is_gone_ends_its_link_and_that_is_said():
     doc, *_ = linked()
     hole = doc.get_feature("hole_1")
     hole.hole_type, hole.cbore_diameter, hole.cbore_depth = HoleType.COUNTERBORE, Length.from_mm(16.0), Length.from_mm(3.0)
     ref = ref_of(doc, "hole_1", "Counterbore diameter")
     assert type_size(doc, ref, "wall + 4", "mm").ok
     hole.hole_type, hole.cbore_diameter = HoleType.SIMPLE, None
-    assert reconcile(doc) == [] and ref not in doc.size_links.links
-    assert type_name_value(doc, "wall", "10", "mm").ok
+    assert reconcile(doc) == ["Hole, Counterbore diameter is not used now, so it no longer follows wall + 4 mm."]
+    assert ref not in doc.size_links.links and type_name_value(doc, "wall", "10", "mm").ok
 
 
-def test_a_link_to_a_length_that_is_not_in_use_now_still_follows():
+def test_a_length_that_does_nothing_now_cannot_get_a_formula_or_a_name():
     doc, _hole, _length = linked()
-    ref = SizeRef("hole_1", "depth")
+    ref, before = SizeRef("hole_1", "depth"), doc.to_dict()
     assert ref not in [r.ref for r in list_sizes(doc)]
-    assert type_size(doc, ref, "wall / 2", "mm").ok and type_name_value(doc, "wall", "10", "mm").ok
-    assert get_size(doc, ref) == 5.0
+    assert not type_size(doc, ref, "wall / 2", "mm").ok and not name_size(doc, ref, "deep").ok
+    assert doc.to_dict() == before
 
 
 def test_a_plain_number_in_the_panel_and_unlinking_end_a_link_for_good():
     doc, hole, length = linked()
-    assert type_size(doc, length, "25", "mm").ok  # the same number as before, but typed
-    assert length not in doc.size_links.links and not doc.size_links.dropped
+    trial = type_size(doc, length, "25", "mm")  # the same number as before, but typed
+    assert trial.ok and "It was wall * 2 + 1 mm" in trial.warnings[0]
+    assert length not in doc.size_links.links and doc.size_links.dropped[length].text == "wall * 2 + 1 mm"
+    assert unlink_size(doc, length) and not doc.size_links.dropped  # the reminder can go too
     assert unlink_size(doc, hole) and not unlink_size(doc, hole)
     assert get_size(doc, hole) == 12.0 and users_of(doc, "wall") == []
     assert delete_name(doc, "wall").ok and not doc.size_links

@@ -5,7 +5,6 @@ from __future__ import annotations
 import dataclasses
 import json
 import math
-import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -63,8 +62,10 @@ from cad_core.modeling.hole_standards import FITS, preset_matches
 from cad_core.modeling.operations import inspect_edge, inspect_face
 from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.references import FaceRef
+from cad_core.modeling.formulas import Formula
+from cad_core.modeling.size_links import SizeLinks
 from cad_core.modeling.sizes import (
-    DIM, SizeRef, SizeTrial, check_opened, delete_name, followed, link_again, name_size, reconcile, rename_size, size_name, type_name_value, type_size,
+    DIM, SizeRef, SizeTrial, change_sizes, check_opened, delete_name, followed, link_again, name_size, reconcile, rename_size, set_name, size_name, type_name_value, type_size,
     unlink_size,
 )
 from cad_core.modeling.tool_edit import TOOL_KINDS, ToolSession
@@ -173,6 +174,8 @@ class DocumentSnapshot:
 
     data: str
     label: str = field(default="", compare=False)
+    #: The names and formulas themselves: Undo does not depend on reading them again
+    links: SizeLinks = field(default_factory=SizeLinks, compare=False)
 
 
 class CadMainWindow(ToolModeMixin, QMainWindow):
@@ -1006,8 +1009,11 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
     def change_size(self, key: SizeRef | str, text: str) -> bool:
         """What was typed in the Sizes panel for a length or a name: a number or a formula."""
         unit = self.document.units.display_unit.value
-        if typed_size_mm(text, unit) is not None:
-            text = re.sub(r"(\d)\s*-\s*(\d+\s*/)", r"\1 \2", text)  # 1-1/2 on its own is a size, as everywhere else
+        mm = typed_size_mm(text, unit)  # one size is read as everywhere else: 1-1/2, 3-inch
+        if mm is not None and isinstance(key, str):
+            return self._edit_sizes("Change Named Size", lambda: set_name(self.document, key, Formula.of_mm(mm)))
+        if mm is not None:
+            return self._edit_sizes("Change Size", lambda: change_sizes(self.document, {key: mm}))
         if isinstance(key, str):
             return self._edit_sizes("Change Named Size", lambda: type_name_value(self.document, key, text, unit))
         return self._edit_sizes("Change Size", lambda: type_size(self.document, key, text, unit))
@@ -1023,6 +1029,8 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
     def _edit_sizes(self, label: str, edit: Callable[[], SizeTrial]) -> bool:
         """One change from the Sizes panel: tried on a copy, and one undo step if the part still works with it."""
         if self._document_locked():
+            self._refresh_sizes()  # a number typed while the panel opened must not stay in the table
+            self.sizes_panel.show_message("Not changed. Finish or cancel the open sketch / feature first.", error=True)
             return False
         trial = edit()
         if not trial.ok:
@@ -1193,7 +1201,7 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
     def _doc_state(self, label: str = "") -> DocumentSnapshot:
         data = self.document.to_dict()
         payload = {key: data[key] for key in ("name", "features", "sizes") if key in data}
-        return DocumentSnapshot(json.dumps(payload, sort_keys=True), label)
+        return DocumentSnapshot(json.dumps(payload, sort_keys=True), label, self.document.size_links.copy())
 
     def _reset_doc_history(self) -> None:
         self.doc_history.reset(self._doc_state("Open"))
@@ -1217,7 +1225,7 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
         )
         self.document.name = restored.name
         self.document.features = restored.features
-        self.document.size_links = restored.size_links
+        self.document.size_links = state.links.copy()
         self.inspector.set_feature(self.document, None)
         self.rebuild_document()
 

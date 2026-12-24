@@ -94,6 +94,8 @@ def size_text(mm: float, unit: str) -> str:
     """A size the way it is typed: ``21.2132 mm``, or ``7 3/4"`` where the inches are a whole number of 64ths."""
     if unit != "in":
         return f"{mm:.4f}".rstrip("0").rstrip(".") + " mm"
+    if mm < 0:  # the offset of a plane may go the other way
+        return "-" + size_text(-mm, unit)
     inches = mm / UNIT_MM["in"]
     parts = round(inches * 64)
     if parts % 64 and abs(inches * 64 - parts) < 1e-6:

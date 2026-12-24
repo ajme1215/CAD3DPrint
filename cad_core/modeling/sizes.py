@@ -31,7 +31,7 @@ from cad_core.modeling.features import (
     ShellFeature,
     SketchFeature,
 )
-from cad_core.modeling.formulas import Formula, FormulaError, check_name, parse_formula, work_out
+from cad_core.modeling.formulas import Formula, FormulaError, check_name, parse_formula, work_out, work_out_each
 from cad_core.modeling.size_links import SAME_MM, SizeLink, SizeLinks, SizeRef
 from cad_core.units import Length
 
@@ -40,6 +40,11 @@ DIM = "dim:"
 _FIELDS = (
     "distance", "radius", "z_plane", "diameter", "depth", "cbore_diameter", "cbore_depth", "csk_diameter", "spacing", "thickness", "offset",
 )
+#: What a length is called while its feature does not use it
+_LABELS = {
+    "distance": "Distance", "depth": "Depth", "cbore_diameter": "Counterbore diameter", "cbore_depth": "Counterbore depth",
+    "csk_diameter": "Countersink diameter", "z_plane": "Edges at height",
+}
 #: Larger than this is a slip of the pen (the Inspector has the same limit)
 MAX_MM = 10_000.0
 
@@ -153,7 +158,8 @@ def list_sizes(doc: PartDocument) -> list[SizeRow]:
 def size_name(doc: PartDocument, ref: SizeRef) -> str:
     """"Hole 1, Diameter": how a length is named in a message."""
     feature = doc.get_feature(ref.feature_id)
-    label = next((text for key, text in _keys(feature) if key == ref.key), ref.key) if feature is not None else ref.key
+    label = next((text for key, text in _keys(feature) if key == ref.key), "") if feature is not None else ""
+    label = label or _LABELS.get(ref.key, ref.key)
     return f"{feature.name}, {label}" if feature is not None else label
 
 
@@ -204,12 +210,21 @@ def try_sizes(doc: PartDocument, values: Mapping[SizeRef, float]) -> SizeTrial:
 
 def change_sizes(doc: PartDocument, values: Mapping[SizeRef, float]) -> SizeTrial:
     """Write ``values`` (mm) if the part still works with them; else ``doc`` stays exactly as it is. A plain number ends the link
-    of a length."""
-    links = doc.size_links.copy()
+    of a length, which is said."""
+    links, ended = doc.size_links.copy(), []
     for ref in values:
-        links.links.pop(ref, None)
-        links.dropped.pop(ref, None)
-    return _apply(doc, links, values)
+        link = links.links.pop(ref, None)
+        if link is not None:
+            links.dropped[ref] = link.formula
+            ended.append(_ended_text(doc, ref, link.formula))
+    trial = _apply(doc, links, values)
+    if trial.ok:
+        trial.warnings[:0] = ended
+    return trial
+
+
+def _ended_text(doc: PartDocument, ref: SizeRef, formula: Formula) -> str:
+    return f"{size_name(doc, ref)} has a plain number now. It was {formula.text}."
 
 
 # ---- Names and formulas ---------------------------------------------------------------------------------------
@@ -251,6 +266,8 @@ def _sentence(text: str) -> str:
 
 def type_size(doc: PartDocument, ref: SizeRef, text: str, unit: str) -> SizeTrial:
     """What was typed for a length: a number, or a formula that it follows from now on."""
+    if not _in_use(doc, ref):
+        return SizeTrial(False, "That size is not in the part any more.")
     try:
         formula = parse_formula(text, unit, doc.size_links.names)
         if not formula.names:
@@ -269,6 +286,10 @@ def type_name_value(doc: PartDocument, name: str, text: str, unit: str) -> SizeT
         formula = parse_formula(text, unit, doc.size_links.names)
     except FormulaError as exc:
         return SizeTrial(False, _sentence(str(exc)))
+    return set_name(doc, name, formula)
+
+
+def set_name(doc: PartDocument, name: str, formula: Formula) -> SizeTrial:
     new = doc.size_links.copy()
     if name not in new.names:
         return SizeTrial(False, f"There is no size with the name {name}.")
@@ -279,7 +300,7 @@ def type_name_value(doc: PartDocument, name: str, text: str, unit: str) -> SizeT
 def name_size(doc: PartDocument, ref: SizeRef, name: str) -> SizeTrial:
     """Give a length a name. The name takes over its value or formula, and the length follows the name."""
     mm = get_size(doc, ref)
-    if mm is None:
+    if mm is None or not _in_use(doc, ref):
         return SizeTrial(False, "That size is not in the part any more.")
     new = doc.size_links.copy()
     try:
@@ -292,9 +313,15 @@ def name_size(doc: PartDocument, ref: SizeRef, name: str) -> SizeTrial:
     return _apply(doc, new)
 
 
-def unlink_size(doc: PartDocument, ref: SizeRef) -> bool:
-    """A length keeps its value and follows nothing any more."""
-    return doc.size_links.links.pop(ref, None) is not None or doc.size_links.dropped.pop(ref, None) is not None
+def unlink_size(doc: PartDocument, key: SizeRef | str) -> bool:
+    """A length or a name keeps its exact value and follows nothing any more. For a length without a formula: forget the old one."""
+    links = doc.size_links
+    if isinstance(key, str):
+        if key not in links.names or not links.names[key].names:
+            return False
+        links.names[key] = Formula.of_mm(name_values(doc)[key])
+        return True
+    return links.links.pop(key, None) is not None or links.dropped.pop(key, None) is not None
 
 
 def link_again(doc: PartDocument, ref: SizeRef) -> SizeTrial:
@@ -338,18 +365,29 @@ def delete_name(doc: PartDocument, name: str) -> SizeTrial:
     return SizeTrial(True)
 
 
+def _in_use(doc: PartDocument, ref: SizeRef) -> bool:
+    feature = doc.get_feature(ref.feature_id)
+    return feature is not None and any(key == ref.key for key, _label in _keys(feature))
+
+
 def reconcile(doc: PartDocument) -> list[str]:
     """After an edit somewhere else: a length that is not what its formula wrote was typed there, so the number wins and the link
-    ends. Links of lengths that are gone are forgotten. Returns what ended, in words. Never changes a length."""
+    ends. So does the link of a length that does nothing now, such as the depth of a hole that goes all the way through: nobody
+    could see or change it. Links of what is gone are forgotten. Returns what ended, in words. Never changes a length."""
     links, ended = doc.size_links, []
-    for ref in [r for r in (*links.links, *links.dropped) if get_size(doc, r) is None]:
+    for ref in [r for r in (*links.links, *links.dropped) if doc.get_feature(r.feature_id) is None or r.key.startswith(DIM) and get_size(doc, r) is None]:
         links.links.pop(ref, None)
         links.dropped.pop(ref, None)
     for ref, link in list(links.links.items()):
-        if abs((get_size(doc, ref) or 0.0) - link.mm) > SAME_MM:
-            del links.links[ref]
-            links.dropped[ref] = link.formula
-            ended.append(f"{size_name(doc, ref)} has a plain number now. It was {link.formula.text}.")
+        used = _in_use(doc, ref)
+        if used and abs((get_size(doc, ref) or 0.0) - link.mm) <= SAME_MM:
+            continue
+        del links.links[ref]
+        links.dropped[ref] = link.formula
+        ended.append(
+            _ended_text(doc, ref, link.formula) if used
+            else f"{size_name(doc, ref)} is not used now, so it no longer follows {link.formula.text}."
+        )
     return ended
 
 
@@ -359,43 +397,28 @@ def check_opened(doc: PartDocument) -> list[str]:
     links = doc.size_links
     notes = list(links.problems)
     links.problems.clear()
-    names: dict[str, float] = {}
-    while True:  # one bad name can spoil others: leave out those that are part of the trouble, one round at a time
-        good = dict(links.names)
-        bad: dict[str, str] = {}
-        for name in links.names:
-            try:
-                work_out({n: f for n, f in good.items() if n in _needed(links, name)})
-            except FormulaError as exc:
-                bad[name] = str(exc)
-        if not bad:
-            names = work_out(links.names)
-            break
-        for name, why in bad.items():
-            notes.append(f"The name {name} was left out: {why}.")
-            del links.names[name]
+    names, bad = work_out_each(links.names)
+    for name, why in bad.items():
+        notes.append(f"The name {name} was left out: {why}.")
+        del links.names[name]
+    lost = 0
     for ref, link in list(links.links.items()):
+        now = get_size(doc, ref)
+        if now is None:
+            lost += 1
+            continue
+        why = "the file has another size"
         try:
-            now = get_size(doc, ref)
-            fits = now is None or abs(link.formula.value_mm(names) - now) <= SAME_MM
-        except FormulaError:
-            fits = False
-        if not fits:
-            del links.links[ref]
-            links.dropped[ref] = link.formula
-            notes.append(f"{size_name(doc, ref)} does not follow {link.formula.text} any more: the file has another size.")
+            if abs(link.formula.value_mm(names) - now) <= SAME_MM:
+                continue
+        except FormulaError as exc:
+            why = str(exc)
+        del links.links[ref]
+        links.dropped[ref] = link.formula
+        notes.append(f"{size_name(doc, ref)} does not follow {link.formula.text} any more: {why}.")
+    if lost:
+        notes.append(f"{lost} {'formula was' if lost == 1 else 'formulas were'} left out: the size is not in the part.")
     return notes + reconcile(doc)
-
-
-def _needed(links: SizeLinks, name: str) -> set[str]:
-    """``name`` and every name it uses, directly or not."""
-    found, todo = set(), [name]
-    while todo:
-        one = todo.pop()
-        if one not in found and one in links.names:
-            found.add(one)
-            todo += links.names[one].names
-    return found
 
 
 def followed(doc: PartDocument, feature_id: str) -> list[tuple[SizeRef, str, str]]:

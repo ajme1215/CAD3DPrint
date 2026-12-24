@@ -25,6 +25,9 @@ _UNIT_WORDS = {
 _OTHER_UNITS = frozenset("m meter meters metre metres ft foot feet yd yard yards deg degree degrees rad".split())
 MAX_CHARS = 200
 MAX_DEPTH = 30
+#: A formula that was understood gets longer when it is kept: units and brackets are written out, and names can become longer.
+#: These limits only keep a damaged file from hanging the program
+STORED_CHARS, STORED_TOKENS, STORED_DEPTH = 20_000, 800, 120
 
 _PLAIN = {
     "½": " 1/2", "¼": " 1/4", "¾": " 3/4", "⅛": " 1/8", "⅜": " 3/8", "⅝": " 5/8", "⅞": " 7/8",
@@ -115,7 +118,7 @@ def check_name(name: str, others: Iterable[str] = ()) -> str:
     name = name.strip()
     if not name:
         raise FormulaError("type a name, such as wall")
-    if not _NAME.fullmatch(name) or len(name) > 40:
+    if not _NAME.fullmatch(name) or not name.isidentifier() or len(name) > 40:  # a½ and a² have letters by some rules
         raise FormulaError(f"'{name}' cannot be a name: use letters, digits and _, and start with a letter")
     if name.lower() in _UNIT_WORDS or name.lower() in _OTHER_UNITS:
         raise FormulaError(f"'{name}' is a unit, so it cannot be a name")
@@ -150,6 +153,34 @@ def work_out(formulas: Mapping[str, Formula]) -> dict[str, float]:
     return done
 
 
+def work_out_each(formulas: Mapping[str, Formula]) -> tuple[dict[str, float], dict[str, str]]:
+    """Like ``work_out``, for a file that may be damaged: the lengths that can be worked out, and why the other names have none."""
+    done: dict[str, float] = {}
+    bad: dict[str, str] = {}
+    for start in formulas:
+        path = [start] if start not in done and start not in bad else []
+        while path:
+            name = path[-1]
+            missing = sorted(formulas[name].names - done.keys())
+            spoiled = next((n for n in missing if n in bad or n not in formulas), None)
+            if spoiled is not None:
+                bad[name] = f"it uses {spoiled}, which was left out" if spoiled in bad else f"there is no size with the name {spoiled}"
+                path.pop()
+            elif not missing:
+                try:
+                    done[name] = formulas[name].value_mm(done)
+                except FormulaError as exc:
+                    bad[name] = str(exc)
+                path.pop()
+            elif missing[0] in path:
+                loop = path[path.index(missing[0]):]
+                bad.update(dict.fromkeys(loop, _loop_text([*loop, missing[0]])))
+                del path[-len(loop):]
+            else:
+                path.append(missing[0])
+    return done, bad
+
+
 def _loop_text(loop: list[str]) -> str:
     if len(loop) == 2:
         return f"{loop[0]} cannot use itself"
@@ -174,11 +205,7 @@ def parse_formula(text: str, unit: str, known: Iterable[str] | None = None) -> F
         raise FormulaError(f"{dashed.group()} can mean two things: write {whole} {share} or {whole} - {share}")
     if _THOUSANDS.search(text):
         raise FormulaError(f"{_THOUSANDS.search(text).group()}: write the number without a comma")  # type: ignore[union-attr]
-    parser = _Parser(_tokens(text))
-    root = parser.sum(0)
-    if parser.rest:
-        what = parser.rest[0]
-        raise FormulaError("a bracket is closed that was never opened" if what == ")" else f"a sign such as + or * is missing before {_shown(what)}")
+    root = _read(_tokens(text), MAX_DEPTH)
     if known is not None:
         names = set(known)
         for name in _names_in(root):
@@ -190,7 +217,34 @@ def parse_formula(text: str, unit: str, known: Iterable[str] | None = None) -> F
         root = _as_length(root, _UNIT_WORDS[unit])
     elif kind == "number":
         raise FormulaError("the result is a number and not a length")
+    formula = Formula(root)
+    if read_formula(formula.text) != formula:  # what is kept must never mean something else later
+        raise FormulaError(f"this cannot be kept as a formula: put brackets around its parts, or write it in another way ({formula.text})")
+    return formula
+
+
+def read_formula(text: str) -> Formula:
+    """Read back the ``text`` of a ``Formula``, as it is kept in a file. Its lengths all have their unit."""
+    if len(text) > STORED_CHARS:
+        raise FormulaError("the formula is too long")
+    tokens = _tokens(text)
+    if len(tokens) > STORED_TOKENS:
+        raise FormulaError("the formula is too long")
+    if not tokens:
+        raise FormulaError("the formula is empty")
+    root, kind = _with_units(_read(tokens, STORED_DEPTH), "mm")
+    if kind != "length":
+        raise FormulaError("the result is not a length")
     return Formula(root)
+
+
+def _read(tokens: list[_Node | str], max_depth: int) -> _Node:
+    parser = _Parser(tokens, max_depth)
+    root = parser.sum(0)
+    if parser.rest:
+        what = parser.rest[0]
+        raise FormulaError("a bracket is closed that was never opened" if what == ")" else f"a sign such as + or * is missing before {_shown(what)}")
+    return root
 
 
 def _shown(token: _Node | str) -> str:
@@ -232,8 +286,9 @@ def _number(text: str) -> float:
 
 
 class _Parser:
-    def __init__(self, tokens: list[_Node | str]) -> None:
+    def __init__(self, tokens: list[_Node | str], max_depth: int) -> None:
         self.rest = tokens
+        self.max_depth = max_depth
 
     def _next_is(self, *ops: str) -> bool:
         return bool(self.rest) and isinstance(self.rest[0], str) and self.rest[0] in ops
@@ -251,7 +306,7 @@ class _Parser:
         return node
 
     def _one(self, depth: int) -> _Node:
-        if depth > MAX_DEPTH:
+        if depth > self.max_depth:
             raise FormulaError("there are too many brackets or signs inside each other")
         if not self.rest:
             raise FormulaError("the formula ends too early")
@@ -364,6 +419,8 @@ def _write(node: _Node) -> str:
     a, b = _write(node.a), _write(node.b)
     if product and isinstance(node.a, _Two) and node.a.op in "+-":
         a = f"({a})"
-    if isinstance(node.b, _Minus) or isinstance(node.b, _Two) and (product or node.b.op in "+-"):
+    # 9 / (4 mm): without the brackets that would be the length 9/4 mm
+    size_below = node.op == "/" and isinstance(node.b, _Num) and bool(node.b.unit)
+    if size_below or isinstance(node.b, _Minus) or isinstance(node.b, _Two) and (product or node.b.op in "+-"):
         b = f"({b})"
     return f"{a} {node.op} {b}"

@@ -11,7 +11,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Any
 
-from cad_core.modeling.formulas import Formula, FormulaError, check_name, parse_formula
+from cad_core.modeling.formulas import Formula, FormulaError, check_name, read_formula
 
 #: Lengths closer than this are the same: rounding on the way from mm to inches and back is not typing
 SAME_MM = 1e-6
@@ -78,7 +78,7 @@ class SizeLinks:
             return [e if isinstance(e, dict) else {} for e in found]
 
         def formula_of(entry: dict[str, Any]) -> Formula:
-            return parse_formula(str(entry.get("formula", "")), "mm")
+            return read_formula(str(entry.get("formula", "")))
 
         def ref_of(entry: dict[str, Any]) -> SizeRef:
             return SizeRef(str(entry.get("feature", "")), str(entry.get("size", "")))

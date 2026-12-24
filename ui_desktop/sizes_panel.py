@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QEvent, Qt, Signal
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import QAbstractItemView, QHBoxLayout, QHeaderView, QLabel, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget
 
@@ -52,6 +52,19 @@ def panel_rows(doc: PartDocument) -> list[PanelRow]:
     return rows
 
 
+class _Table(QTableWidget):
+    """Typing starts to edit the current cell, also for letters that are shortcuts of the window (H opens the Hole panel)."""
+
+    def event(self, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.ShortcutOverride:
+            item = self.currentItem()
+            plain = event.modifiers() in (Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.ShiftModifier)
+            if plain and event.text().strip() and event.text().isprintable() and item and item.flags() & Qt.ItemFlag.ItemIsEditable:
+                event.accept()
+                return True
+        return super().event(event)
+
+
 class SizesPanel(QWidget):
     """Shows the sizes of a part and says what was typed or asked for; the window tries it and answers with ``show_message``."""
 
@@ -59,7 +72,7 @@ class SizesPanel(QWidget):
     renamed = Signal(str, str)  # old name, new name
     name_requested = Signal(object)  # SizeRef
     delete_requested = Signal(str)  # name
-    unlink_requested = Signal(object)  # SizeRef
+    unlink_requested = Signal(object)  # the key of the row
     relink_requested = Signal(object)  # SizeRef
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -70,7 +83,7 @@ class SizesPanel(QWidget):
         self.lbl_hint.setWordWrap(True)
         self.lbl_hint.setStyleSheet(f"color:{_GREY};")
         box.addWidget(self.lbl_hint)
-        self.table = QTableWidget(0, 3, self)
+        self.table = _Table(0, 3, self)
         self.table.setHorizontalHeaderLabels(["Size", "Value", "Formula"])
         self.table.verticalHeader().hide()
         self.table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)  # long names wrap
@@ -106,7 +119,7 @@ class SizesPanel(QWidget):
 
     def set_rows(self, rows: Sequence[PanelRow]) -> None:
         """Show ``rows``; the selected one stays selected if it is still there."""
-        selected = self.selected_key()
+        selected, column = self.selected_key(), max(self.table.currentColumn(), 0)
         self._rows = list(rows)
         self.table.blockSignals(True)
         try:
@@ -127,7 +140,7 @@ class SizesPanel(QWidget):
                         self.table.setItem(i, col, item)
             i = self.row_of(selected) if selected is not None else -1
             if i >= 0:
-                self.table.setCurrentCell(i, COL_VALUE)
+                self.table.setCurrentCell(i, column)
             else:
                 self.table.setCurrentCell(-1, -1)
         finally:
@@ -190,9 +203,6 @@ class SizesPanel(QWidget):
         if item.column() == COL_SIZE:
             self.renamed.emit(str(row.key), text)
         elif item.column() == COL_FORMULA and not text:
-            if row.is_name or not row.linked:
-                self.value_typed.emit(row.key, row.value if row.is_name else "")
-            else:
-                self.unlink_requested.emit(row.key)
+            self.unlink_requested.emit(row.key)
         else:
             self.value_typed.emit(row.key, text.removeprefix(WAS) if row.was else text)

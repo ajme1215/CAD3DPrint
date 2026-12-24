@@ -44,7 +44,7 @@ state, the code map, known issues and the roadmap.
      - **3: done** (whole page for the naming question, better question, sizes that cannot fit are marked; numbers in `docs/SOLIDS_PLAN.md`).
      - **4: done** (rim, round and hex head, `8b0ba99`; review fixes `af4b936`). Left as it is: a fillet on the bottom edge of a blind hole is lost, with a
        message, when the hole changes; a hexagon head must be wider between its flat sides than the round part.
-     - **5: plan written**, `docs/NAMED_SIZES_PLAN.md` on the branch `named-sizes` (not here). The owner has said yes (2026-12-23): it is being built there in small steps;
+     - **5: built and reviewed** on the branch `named-sizes`, not pushed (`docs/NAMED_SIZES_PLAN.md`). The click test is open;
        the state of each step is at the top of the plan.
      - **The owner's first click test** is worked in (`c781a68`, §1). The test copy has it; the retest is open.
    - **Waiting for the owner:** the hand test of the solid parts (§1), and the rest of the hand test in
