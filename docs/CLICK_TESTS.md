@@ -1,6 +1,6 @@
 # Open click tests (start here)
 
-Last updated 2026-12-24. Start with part D. All of them can be done in the test copy, which has the newest version (`print-tools`):
+Last updated 2026-12-24. Start with part D, then F and G. All of them can be done in the test copy. F and G need the newest `print-tools`; ask Claude to move the test copy first:
 
     cd ~/Projects/CAD3DPrint/.claude/worktrees/test && ../../../.venv/bin/python -m ui_desktop.app
 
@@ -52,3 +52,12 @@ Report what is wrong by its letter and step, for example "B3: ...". Older hand t
 3. Choose **Cut into the part**, set "Turned by" to 90 and click OK. Press Ctrl+Z, then Ctrl+Y: the text goes and comes back.
 4. Save, open the file again, double-click **Text 1** in the history and change the text. It should be there as you left it.
 5. Export an STL and open it in your slicer. No repair message, and the letters are readable in the preview.
+
+## G. Threads (new, about 5 minutes, and a print if you like)
+1. Draw a 16 x 16 mm square and extrude it 6 mm. On its top, draw a circle 8 mm wide in the middle and extrude it 15 mm (add). Click **Solid > Thread...**, then the
+   side of the rod: M8 is chosen and the thread shows. Click OK.
+2. Press Ctrl+Z and Ctrl+Y, save, and open the file again. The thread should be there each time. Then change the rod to 20 mm long: the thread follows.
+3. In a new project, extrude a 16 x 16 mm square 8 mm high and put a hole through it with **Solid > Hole**, size M8, tap drill. Then **Solid > Thread...** and click
+   the wall of the hole. M8 should be chosen again. Click OK.
+4. On both parts, run **Tools > Check for Printing**. With the threads standing up, no row should be about the thread.
+5. Export both as STL and open them in your slicer: no repair message. If you print them and they are too tight or too loose, tell me; the gap is one number.

@@ -1,6 +1,6 @@
 # Print tools: print checks, text, threads (roadmap stage 4)
 
-**State (2026-12-24): parts 1 (print checks) and 2 (text) are built and reviewed on the branch `print-tools`. Part 3 (threads) is next.**
+**State (2026-12-24): all three parts (print checks, text, threads) are built and reviewed on the branch `print-tools`. The owner's click tests are open.**
 
 ## 1. Print checks (built first)
 **What the owner gets:** Tools > **Check for Printing** opens a panel. Every problem is one row in plain words, and is marked in red on the part. Click a
@@ -67,9 +67,31 @@ click puts the text in the middle of the face, further clicks move it, **Middle 
 chamfers, turned parts and mirrored copies looked into the part instead of out of it. Sketches and holes clicked on such faces were turned the wrong way too
 (`planes.outward_normal`). Files keep the planes they were saved with.
 
-## 3. Printable threads (last, the most risk)
-- On a round face: outside thread on a rod, inside thread in a hole. M4 to M30 coarse from a table, with a gap for printing (0.2 mm on each side to start with).
-- **Tried: a cut M20 thread is right, but for M8 the kernel removed the whole rod and still called the result valid.** So every thread is checked against the
-  volume worked out by formula, and is refused when it does not fit. Try first: a thread built as its own body, joined to a thinner core.
-- Below M4 the panel offers the heat-set insert or tap hole that the hole wizard already has.
-- Steps: thread body with volume checks for the whole table; feature with rebuild, save, load; panel; a printed bolt and nut by the owner before more sizes.
+## 3. Printable threads (built and reviewed, 2026-12-24)
+**What the owner gets:** Solid > **Thread...**: click the side of a rod or the wall of a hole. The size is suggested (M4 to M30, coarse), the gap is 0.2 mm. Along the
+whole face, or a length from the open end or the other end. Double-click it in the history to change it.
+
+**Rules**
+1. Nothing is cut along a screw line: for M8 the kernel once removed the whole rod and called it valid. The threaded stretch is computed as a body of its own that
+   runs out into a plain circle at both ends (`thread_ops.thread_body`), and joined at flat faces and circles. Its volume is compared with the formula.
+2. **Gap:** the shortest distance between a printed screw and a printed nut, on every side of the thread. Each part gives half. "The other part is metal": this part
+   gives all of it. A gap that leaves nothing to hold is refused, a weak one is a warning (M4 at 0.2 mm).
+3. The hole may be drawn as a tap hole or at the full width; the nut is the same. A 5 mm hole is taken as M6, because that is the tap hole of Solid > Hole.
+4. What is inside a rod or hole stays: a bore, a socket, a letter in the tip, a pin. Too close to the thread is refused, with the width that fits.
+5. Chamfers, points and countersinks at an open end are trimmed only as far as the other part needs. If a nut or screw cannot get to the thread, that is said.
+6. The thread follows the sketch point its rod or hole is drawn around. On an axis with several holes it stays in the same one of the row; when their number changes,
+   the nearest is taken and a warning asks to check.
+7. A mirrored thread is left-handed; that is said. Chamfer, Fillet and Shell after a thread are refused at once, with what to do instead.
+8. Below M4 the message points to the tap hole and the heat-set insert of Solid > Hole.
+
+**Speed:** M8 x 30 about 0.5 s, M8 x 140 about 3 s for the first preview; later changes of the part 0.1 to 0.2 s (`operations.analyze_shape` remembers threaded parts).
+
+**Not built:** fine threads, inches, left-handed threads, pipe threads, threads on rods or holes that something cuts into from the side.
+
+**What the review changed** (fresh subagent, 2026-12-24; 17 findings, all worked in): rules 4 to 7 (before, a bore under a chamfered tip was filled without a word), the
+metal tick, the M6 suggestion and the speed. It also found that thin round pins were no longer reported by the print checks (a mistake made the same day) and
+false alarms on threads. Now a sliver of the mesh is compared with the real face behind it. An older mistake was fixed on the way: a slope that starts on a floor,
+such as a funnel on a plate, was reported as starting in the air.
+
+**Not tried:** Windows, and a printed bolt and nut. The gap of 0.2 mm is a common value, not a measured one.
+

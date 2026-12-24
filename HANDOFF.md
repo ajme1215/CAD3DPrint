@@ -7,7 +7,7 @@ state, the code map, known issues and the roadmap.
 
 ## 0. Cold-start checklist
 1. Read `GEMINI.md` (hard rules) and this file.
-2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`9555 passed`** expected (~7.7k of them are the generated click matrix).
+2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`9716 passed`** expected (~7.7k of them are the generated click matrix).
    The generated sets (`test_sketch_click_matrix`, `test_sketch_random_actions`) carry the `slow` marker:
    `-m "not slow"` gives a quick check while iterating (814 tests, 7688 deselected), but the full `pytest -v` is what must pass before a commit.
    In one process the full run takes about 45 minutes, because every window a test leaves open slows the next ones. One process per
@@ -29,11 +29,11 @@ state, the code map, known issues and the roadmap.
    print([(d.kind, d.raw_text, d.provenance) for v in b.views for d in v.dimensions])
    PY
    ```
-4. **Current state (2026-12-24): start here.** The newest branch is **`print-tools`** (print checks), checked out in `.claude/worktrees/overnight`. It sits on
+4. **Current state (2026-12-24): start here.** The newest branch is **`print-tools`** (print checks, text, threads), checked out in `.claude/worktrees/overnight`. It sits on
    `named-sizes`, which has a review of everything since `main` with its fixes (§1), and that sits on `bracket-to-stl`. **Not pushed:** `print-tools`, and
    on `named-sizes` everything after `674f6b5`. The backup push waits for one answer from the owner (asked 2026-12-24); see what is still
    local with `git log --oneline print-tools --not --remotes=origin`. Nothing is half done: **next is what the owner reports from `docs/CLICK_TESTS.md`** (part D first), fixed before
-   anything new. **Text and threads (`docs/PRINT_TOOLS_PLAN.md` parts 2 and 3) start only after the owner has tested the print checks.** Nothing is
+   anything new. **Text and threads are built and reviewed too** (`docs/PRINT_TOOLS_PLAN.md` parts 2 and 3); the owner said to stop there. Nothing is
    **merged into `main`**; merging needs the owner's OK. The main project folder
    is still on the older `holes-and-edges`. The worktree has no venv of its own: run `../../../.venv/bin/python` from there.
    - **Test copy:** the owner runs the app only from `.claude/worktrees/test` (detached; start:
@@ -51,8 +51,8 @@ state, the code map, known issues and the roadmap.
      - **5: built and reviewed** on the branch `named-sizes`, pushed as a backup (`docs/NAMED_SIZES_PLAN.md`). The click test is open;
        the state of each step is at the top of the plan.
      - **The owner's first click test** is worked in (`c781a68`, §1). The retest is open.
-     - **Test copy:** at the newest `print-tools` commit, moved 2026-12-24 (`git -C ../test log -1 --oneline` shows which).
-   - **Waiting for the owner:** the click tests in `docs/CLICK_TESTS.md` (part D, print checks, first; then what the review changed, bracket and rim, Sizes panel, names and formulas), and the rest of the hand test in
+     - **Test copy:** at `12971a6` (print checks, without text and threads). The owner was asked on 2026-12-24 whether it may move to the newest `print-tools`.
+   - **Waiting for the owner:** the click tests in `docs/CLICK_TESTS.md` (part D, print checks, first; then F text and G threads; then what the review changed, bracket and rim, Sizes panel, names and formulas), and the rest of the hand test in
      `docs/OVERNIGHT.md` (parts A to E). Fix what is reported there first.
    - What the local model read on the owner's sketches is in `Sketch Pics/solid_reading_results.md` in the main project folder (git-ignored, text only).
      No real sizes go into the public repo.
@@ -88,6 +88,12 @@ state, the code map, known issues and the roadmap.
    **Never commit to `main` or push it without the owner's approval.**
 
 ## 1. Current Status
+- **Threads (2026-12-24, branch `print-tools`):** Solid > **Thread...** on a rod or in a hole, M4 to M30 coarse, with a gap. Rules, limits and what the review changed:
+  `docs/PRINT_TOOLS_PLAN.md` part 3. Code: `modeling/thread_ops.py`, `ThreadFeature` / `RoundPick` in `tool_features.py`. Tests: `tests/test_thread_core.py`,
+  `tests/test_ui_thread.py`. **Not tried:** Windows, a printed bolt and nut.
+- **Text (2026-12-24, branch `print-tools`):** Solid > **Text...**, raised or cut, with a font in the program (`cad_core/fonts`, Open Font License). Part 2 of the same
+  plan. Code: `modeling/font_outlines.py`, `modeling/text_ops.py`. Tests: `tests/test_font_outlines.py`, `tests/test_text_core.py`, `tests/test_ui_text.py`.
+  The review also found that flat faces of chamfers, turned parts and mirrored copies looked into the part (`planes.outward_normal`).
 - **Print checks (2026-12-24, branch `print-tools`):** Tools > **Check for Printing**. Too big for the printer, steep overhangs, thin walls, round holes too small.
   Every place is a row in plain words and is marked on the part. Rules, limits, what is not checked, and what two fresh reviewers changed:
   `docs/PRINT_TOOLS_PLAN.md` part 1. Tests: `tests/test_print_checks.py`, `tests/test_print_check_panel.py`.
@@ -280,7 +286,7 @@ everything with logic worth testing lives in GUI-free modules, and the Qt files 
       `up_to_face`, revolve `axis_ref`; `FeatureBuildStatus.warning` ("Not following its face: …"); plain error
       messages (other exceptions are logged and summarised).
     - Stage 2 tools: `modeling/tool_features.py` (the feature classes), `tool_edit.py` (`ToolSession`, the open tool without GUI),
-      `copy_ops.py` (mirror / pattern moves and copies), `shell_ops.py` (checked hollowing), `kernel_helper.py` (Shell, Fillet and Chamfer in a process of their own), `measure.py`, `face_picks.py` (a
+      `copy_ops.py` (mirror / pattern moves and copies), `shell_ops.py` (checked hollowing), `kernel_helper.py` (Shell, Fillet and Chamfer in a process of their own), `measure.py`, `text_ops.py`, `thread_ops.py`, `remember.py` (finished work of slow features), `face_picks.py` (a
       picked face found again after a change). An offset plane is a `FaceRef` with role `"plane"`.
     - `modeling/feature_edit.py` — `SolidFeatureSession` (create / edit an Extrude or Revolve on a copy of the
       document, preview, commit = one undo step, cancel = nothing), `axis_choices`, depth-arrow math
@@ -798,6 +804,6 @@ Start: `.\.venv\Scripts\python.exe -m ui_desktop.app`.
     to bind to (§5 item 6).
   - **Decide on removing `pytesseract` from `pyproject.toml`** — no longer imported (Tesseract runs as a batched
     subprocess from `sketch_ingest/label_ocr.py`).
-- **Phase 3C — print tools** (stage 4, `docs/PRINT_TOOLS_PLAN.md`): print checks are built on `print-tools`, awaiting the click test. Then raised and cut text, then
-  printable threads.
+- **Phase 3C — print tools** (stage 4, `docs/PRINT_TOOLS_PLAN.md`): print checks, raised and cut text, and printable threads are built on `print-tools`,
+  awaiting the click tests.
 - **Phase 3D — polish:** overall UX / visual polish and robustness (scope to be agreed with the owner).
