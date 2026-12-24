@@ -1,31 +1,42 @@
 # Print tools: print checks, text, threads (roadmap stage 4)
 
-**State: plan. Only part 1 (print checks) is built now; then the owner tests before text and threads.**
+**State: plan, challenged. Only part 1 (print checks) is built now; then the owner tests before text and threads.**
 
 ## 1. Print checks (built first)
-**What the owner gets:** Tools > **Check for Printing** opens a panel. Every problem is one row in plain words, and is coloured on the part. Click a row: that
-place lights up. The part itself is never changed.
+**What the owner gets:** Tools > **Check for Printing** opens a panel. Every problem is one row in plain words, and is marked in red on the part. Click a
+row: that place lights up, also through the part. The part itself is never changed.
 
-| Check | A problem when | How it is found |
+| Check | A row when | How it is found |
 |---|---|---|
-| Too big for the printer | the part does not fit the build space as it stands | turned on the plate in steps of 1 degree; the message says if turning it, or laying it on another side, helps |
-| Steep overhang | a face looking down leans out more than 45 degrees and does not lie on the plate | triangles of the mesh, joined into one area per place |
-| Thin wall | less than 0.8 mm of material between two opposite faces | short lines from many points of the surface straight into the part |
-| Hole too small | a round hole narrower than 2 mm | round inside faces of the exact part, not the mesh |
+| Too big for the printer | the part does not fit the build space as it stands | turned on the plate in steps of 1 degree, then laid on its other sides. If turning is enough, that is a note and not a problem |
+| Steep overhang | a face looks down, leans out more than 45 degrees, and reaches too far from what holds it up: a ledge of more than 2 mm, a ceiling of more than 10 mm between its walls, or a start in the air | triangles of the mesh, joined into one area per place |
+| Thin wall | less than 0.8 mm of material between two nearly parallel faces | a point about every millimeter of the surface, and a short line from there into the part. Shown as dots, because a flat face is only two big triangles |
+| Hole too small | a round, straight hole narrower than 1.5 mm | round inside faces of the exact part |
 
 **Rules**
 1. "Up" is Z, as the part is drawn, and it stands on its lowest point. The panel says so.
 2. The limits are in the panel, in the units of the part, and are remembered on this computer, not in the project. Start values: 220 x 220 x 250 mm, 0.8 mm,
-   45 degrees, 2 mm.
-3. A false alarm is as bad as a missed problem: sharp edges are not thin walls, 45 degrees exactly is fine, a round inside corner is not a hole.
-4. After a change of the part the old marks go away and the panel asks to check again. Nothing old is ever shown as true.
-5. A check that cannot be done says so. It never says "no problems" then.
-6. Export is not blocked.
+   45 degrees, 1.5 mm. The printer is not known, so these are common ones. The 2 mm and 10 mm of the overhangs are fixed.
+3. A false alarm is as bad as a missed problem. A little slack: 1 degree for overhangs, 0.05 mm for walls. A wedge of 30 degrees is not a thin wall; one of
+   15 degrees or sharper is listed, because its edge really is too thin.
+4. The result is forgotten when the part changes, and when a sketch, a feature or a tool is opened. The panel then asks to check again. A units switch keeps it
+   and writes the texts anew.
+5. A check that cannot be done says so. The panel never says "ready to print", only "Nothing found by these 4 checks".
+6. Steps that failed and bodies that are not shown are named: they were not checked.
+7. Export is not blocked.
 
-**Code:** `print_export/print_checks.py` (no window code; numbers in, problems with their triangles out), `ui_desktop/print_check_panel.py` (table and limits),
-coloured triangles in `viewport.py`.
-**Steps, one commit each, with tests:** too big and overhangs; thin walls; small holes; panel and colours; fresh review.
-**Not now:** turning the part for the owner, bridges measured exactly, narrow slots and gaps, supports, strength.
+**Code:** `print_export/print_checks.py` (no window code; numbers in, problems with their places out), `ui_desktop/print_check_panel.py` (table and limits),
+marks in `viewport.py`.
+**Steps, one commit each, with tests:** too big and overhangs; thin walls; small holes; panel and marks; fresh review.
+**Not checked:** tapered holes and holes drawn with lines, slots and gaps, how well the part sticks to the plate, strength. **Not built:** turning the part for the
+owner, supports.
+
+### What the challenge changed (fresh subagent, 2026-12-24)
+- One row per steep area gave 173 rows on the sample bracket, and one for every sideways screw hole and small fillet. With the reach rule the bracket has 2.
+- Colouring whole triangles for thin walls marked 40,400 mm2 where 800 mm2 were thin. So: dots.
+- The limit for holes was 2 mm, which marked the program's own M2 tap hole of 1.6 mm. So: 1.5 mm.
+- Round walls exactly on the limit measure up to 0.025 mm thin on the mesh. So: 0.05 mm slack.
+- Known misses: a flat ledge of 2 mm may droop; walls of 0.75 to 0.8 mm are not listed.
 
 ## 2. Raised and cut text (after the owner's test)
 - A feature like the others: click a flat face, type the text, height of the letters, raised or cut, depth, position, angle. Preview, OK, undo, save.
@@ -36,7 +47,7 @@ coloured triangles in `viewport.py`.
 - Steps: outlines and font; feature with rebuild, save, load; panel and preview; review.
 
 ## 3. Printable threads (last, the most risk)
-- On a round face: outside thread on a rod, inside thread in a hole. M4 to M30 coarse from a table, with a gap for printing (0.2 mm to start with).
+- On a round face: outside thread on a rod, inside thread in a hole. M4 to M30 coarse from a table, with a gap for printing (0.2 mm on each side to start with).
 - **Tried: a cut M20 thread is right, but for M8 the kernel removed the whole rod and still called the result valid.** So every thread is checked against the
   volume worked out by formula, and is refused when it does not fit. Try first: a thread built as its own body, joined to a thinner core.
 - Below M4 the panel offers the heat-set insert or tap hole that the hole wizard already has.
