@@ -927,6 +927,10 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
                 f"Faces: {m.face_count}, Edges: {m.edge_count}, Tris: {len(print_mesh.triangles)} | "
                 f"Rebuild: {result.total_elapsed_ms:.1f} ms"
             )
+            to_check = [s.feature_id for s in result.feature_statuses if not s.skipped and (s.warning or not s.success)]
+            names = [f.name for f in self.document.features if f.id in to_check]
+            if names:
+                self._status_label.setText(f"Check in the Feature History: {', '.join(names)} | {self._status_label.text()}")
         else:
             self._last_print_mesh = None
             self.viewport.clear_model()  # New / Open / Load of an empty part: no stale body on screen
@@ -1399,6 +1403,7 @@ class CadMainWindow(ToolModeMixin, QMainWindow):
             new_feat = session.build_feature(fid, old.name)
             new_feat.suppressed = old.suppressed
             new_feat.face_ref = old.face_ref  # a re-edited face sketch stays linked to its face
+            new_feat.origin_ref = old.origin_ref  # ... and its places stay measured from the same end
             idx = self.document.features.index(old)
             self.document.features[idx] = new_feat
             label = f"Edit {old.name}"

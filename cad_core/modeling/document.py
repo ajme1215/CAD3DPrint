@@ -272,6 +272,9 @@ class PartDocument:
                         feat.plane, warning = self._follow_face_ref(
                             feat.face_ref, idx, index_of, built_ok, descriptors, feat.plane, "the last known plane"
                         )
+                    if feat.origin_ref is not None:
+                        feat.plane, note = self._measured_from(feat, idx, index_of, built_ok, descriptors)
+                        warning = "; ".join(w for w in (warning, note) if w)
                     solve_res = feat.sketch.solve()
                     if not solve_res.is_valid:
                         raise FeatureError(solve_res.message)
@@ -388,10 +391,11 @@ class PartDocument:
                     target = bodies.get(feat.body_name)
                     if target is None:
                         raise FeatureError("A hole needs a body to cut into: extrude or revolve a solid first")
-                    hole = build_hole(sk_feat, feat, target)
+                    hole = build_hole(sk_feat, feat, target, units=self.units)
                     result = boolean_cut(target, hole.tool)
                     if _is_empty(result):
-                        raise FeatureError(f"The holes remove the whole body '{feat.body_name}' - nothing would be left")
+                        what = f"The holes remove the whole body '{feat.body_name}' - nothing would be left"
+                        raise FeatureError(f"{what}. {hole.warning}" if hole.warning else what)
                     bodies[feat.body_name] = result
                     active_body_name = feat.body_name
                     warning = hole.warning
@@ -695,7 +699,7 @@ class PartDocument:
         long = dataclasses.replace(
             feat, extent=ExtrudeExtent.BLIND, depth=Length.from_mm(reach_mm(target)), drill_point=False
         )
-        return ToolStep(True, tool, lambda: build_hole(sketch, long, target).tool)
+        return ToolStep(True, tool, lambda: build_hole(sketch, long, target, check_fit=False).tool)
 
     def _pattern_axis(
         self, feat: Any, target: TopoDS_Shape, descriptors: dict[str, list[FaceMatcher]], *, round_ok: bool
@@ -787,6 +791,25 @@ class PartDocument:
             _log.warning("Rebuild: following face reference %r failed", ref, exc_info=True)
             detail = str(exc).strip().strip("'\"") or type(exc).__name__
             raise FeatureError(f"Could not follow its face ({detail[:120]})") from exc
+
+    def _measured_from(
+        self, feat: SketchFeature, idx: int, index_of: dict[str, int], built_ok: set[str],
+        descriptors: dict[str, list[FaceMatcher]],
+    ) -> tuple[SketchPlane, str]:
+        """(plane, warning): the plane of ``feat`` with its origin moved, in the plane, onto the face of ``origin_ref``."""
+        assert feat.origin_ref is not None
+        face, warning = self._follow_face_ref(
+            feat.origin_ref, idx, index_of, built_ok, descriptors, feat.origin_ref.fallback_plane, "its last known place",
+        )
+        plane = feat.plane
+        across = sum(a * b for a, b in zip(face.normal, plane.normal))
+        way = [a - across * b for a, b in zip(face.normal, plane.normal)]  # the face's normal, laid into the plane
+        slope = sum(a * b for a, b in zip(way, face.normal))
+        if slope < 1e-6:
+            raise FeatureError("The face its places are measured from is now level with the sketch")
+        step = sum((f - o) * n for f, o, n in zip(face.origin_mm, plane.origin_mm, face.normal)) / slope
+        origin = tuple(o + step * w for o, w in zip(plane.origin_mm, way))
+        return SketchPlane(origin, plane.normal, plane.x_dir, plane.name), warning
 
     def _resolve_face_ref(
         self,

@@ -49,6 +49,7 @@ from sketch_ingest.solid_parts import (
     THROUGH,
     WITH_RIM,
     SolidPart,
+    hole_from_end,
     leg_hole_count,
     pointed_height,
     reasons_not_to_build_solid,
@@ -288,40 +289,69 @@ def _build_bent_bracket(doc: PartDocument, part: SolidPart) -> None:
         )
     )
     # Holes start on the inner faces, so "through" ends at the outer face of the same leg
-    _leg_holes(doc, part, "lying", SketchPlane.XY(thick), level[1].id)
-    _leg_holes(doc, part, "standing", SketchPlane.YZ(thick), upright[1].id)
+    _leg_holes(doc, part, "lying", SketchPlane.XY(thick), level[1].id, FaceRef(
+        "ext_base", "side", SketchPlane((lying, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0)), entity_id=upright[0].id
+    ))
+    _leg_holes(doc, part, "standing", SketchPlane.YZ(thick), upright[1].id, FaceRef(
+        "ext_base", "side", SketchPlane.XY(standing), entity_id=level[2].id
+    ))
 
 
-def _leg_holes(doc: PartDocument, part: SolidPart, leg: str, plane: SketchPlane, line_id: str) -> None:
-    count = leg_hole_count(part, leg)
-    if not count:
+def _leg_holes(
+    doc: PartDocument, part: SolidPart, leg: str, plane: SketchPlane, line_id: str, end_face: FaceRef
+) -> None:
+    """The holes of a leg: one feature for those measured from the corner, one for those measured from the end of the
+    leg. The sketch of the second has its origin on the end face, so its holes follow when the leg gets longer."""
+    numbers = range(1, leg_hole_count(part, leg) + 1)
+    _some_leg_holes(doc, part, leg, [n for n in numbers if not hole_from_end(part, leg, n)], plane, line_id, None)
+    _some_leg_holes(doc, part, leg, [n for n in numbers if hole_from_end(part, leg, n)], plane, line_id, end_face)
+
+
+def _some_leg_holes(
+    doc: PartDocument, part: SolidPart, leg: str, numbers: list[int], plane: SketchPlane, line_id: str, end_face: FaceRef | None
+) -> None:
+    if not numbers:
         return
-    sketch = _new_sketch(f"sk_{leg}_holes", f"Hole Positions, {leg.capitalize()} Leg")
+    tag, words = ("_end", ", from the End") if end_face is not None else ("", "")
+    sketch = _new_sketch(f"sk_{leg}{tag}_holes", f"Hole Positions, {leg.capitalize()} Leg{words}")
     diameter = _mm(part, f"{leg}_hole_diameter")
-    for n in range(1, count + 1):
-        along, aside = f"{leg}_{n}_from_corner", f"{leg}_{n}_from_side"
+    for n in numbers:
+        along, aside = f"{leg}_{n}_from_{'end' if end_face is not None else 'corner'}", f"{leg}_{n}_from_side"
         across_key, up_key = (along, aside) if leg == "lying" else (aside, along)
-        _place_hole(sketch, diameter, (_mm(part, across_key), _mm(part, up_key)), (across_key, up_key))
+        _place_hole(
+            sketch, diameter, (_mm(part, across_key), _mm(part, up_key)), (across_key, up_key),
+            backwards=along if end_face is not None else "",
+        )
+    if end_face is not None:
+        origin = end_face.fallback_plane.origin_mm
+        plane = SketchPlane(
+            (origin[0], 0.0, plane.origin_mm[2]) if leg == "lying" else (plane.origin_mm[0], 0.0, origin[2]),
+            plane.normal, plane.x_dir, plane.name,
+        )
     doc.add_feature(
         SketchFeature(
             id=sketch.id, name=sketch.name, plane=plane, sketch=sketch,
-            face_ref=FaceRef("ext_base", "side", plane, entity_id=line_id),
+            face_ref=FaceRef("ext_base", "side", plane, entity_id=line_id), origin_ref=end_face,
         )
     )
     doc.add_feature(
         HoleFeature(
-            id=f"hole_{leg}", name=f"Holes, {leg.capitalize()} Leg", sketch_id=sketch.id,
+            id=f"hole_{leg}{tag}", name=f"Holes, {leg.capitalize()} Leg{words}", sketch_id=sketch.id,
             diameter=Length.from_mm(diameter), depth=Length.from_mm(_mm(part, "thickness")),
             extent=ExtrudeExtent.THROUGH_ALL,
         )
     )
 
 
-def _place_hole(sketch: Sketch, diameter_mm: float, at: tuple[float, float], keys: tuple[str, str]) -> None:
-    """A hole position with its two distances from the origin as named dimensions."""
-    center = sketch.add_point(*at)
+def _place_hole(
+    sketch: Sketch, diameter_mm: float, at: tuple[float, float], keys: tuple[str, str], *, backwards: str = ""
+) -> None:
+    """A hole position with its two distances from the origin as named dimensions. ``backwards``: the key of the distance
+    that goes against the direction of the sketch, back from the end of the part."""
+    center = sketch.add_point(*(-mm if key == backwards else mm for mm, key in zip(at, keys)))
     for kind, distance_mm, key in zip((HorizontalDistanceConstraint, VerticalDistanceConstraint), at, keys):
-        sketch.add_constraint(kind(f"dim_{key}", ORIGIN_ID, center.id, Length.from_mm(distance_mm), name=key))
+        ends = (center.id, ORIGIN_ID) if key == backwards else (ORIGIN_ID, center.id)
+        sketch.add_constraint(kind(f"dim_{key}", *ends, Length.from_mm(distance_mm), name=key))
     sketch.add_circle(center, 0.5 * diameter_mm, construction=True)  # only its center places the hole
 
 

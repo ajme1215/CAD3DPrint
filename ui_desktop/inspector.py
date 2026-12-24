@@ -205,6 +205,7 @@ class PropertyInspectorWidget(QWidget):
         """The last rebuild's error (red) or warning (amber) for this feature, if any."""
         build = doc.last_build
         st = next((s for s in build.feature_statuses if s.feature_id == feature.id), None) if build else None
+        self._add_other_warnings(doc, feature)
         if st is None or st.skipped:
             return
         warning = str(getattr(st, "warning", "") or "")
@@ -219,6 +220,21 @@ class PropertyInspectorWidget(QWidget):
             return
         lbl.setWordWrap(True)
         self._form_layout.addRow("Build:", lbl)
+
+    def _add_other_warnings(self, doc: PartDocument, feature: Feature) -> None:
+        """Warnings and errors of other rows: changing one feature can spoil a later one, such as a hole near an edge."""
+        build = doc.last_build
+        names = {f.id: f.name for f in doc.features}
+        texts = [
+            f"{names[s.feature_id]}: {getattr(s, 'warning', '') or s.message}" for s in (build.feature_statuses if build else [])
+            if s.feature_id != feature.id and s.feature_id in names and not s.skipped
+            and (getattr(s, "warning", "") or not s.success)
+        ]
+        if texts:
+            lbl = QLabel("\n".join(texts), self._form_widget)
+            lbl.setStyleSheet("color:#FFB74D;")
+            lbl.setWordWrap(True)
+            self._form_layout.addRow("Other rows:", lbl)
 
     def _build_sketch_fields(self, feat: SketchFeature) -> None:
         self._form_layout.addRow("Plane:", QLabel(feat.plane.name, self._form_widget))

@@ -79,11 +79,15 @@ def short_size(mm: float, unit: str) -> str:
     return f"{mm / UNIT_MM['in']:.3f}".rstrip("0").rstrip(".") + '"'
 
 
-def limit_text(mm: float, unit: str) -> str:
-    """A size that others have to be larger than, rounded up, so that everything above the shown size is right."""
-    return size_text(math.ceil(mm * 100.0 - 1e-6) / 100.0, "mm") if unit != "in" else size_text(
-        math.ceil(mm / UNIT_MM["in"] * 1000.0 - 1e-6) / 1000.0 * UNIT_MM["in"], "in"
-    )
+def limit_text(mm: float, unit: str, *, most: bool = False) -> str:
+    """A size that others have to be larger than, rounded up, so that everything above the shown size is right.
+    ``most``: a size that others have to be smaller than, rounded down."""
+    step = 0.001 * UNIT_MM["in"] if unit == "in" else 0.01
+    steps = math.floor(mm / step + 1e-6) if most else math.ceil(mm / step - 1e-6)
+    fraction = mm / UNIT_MM["in"] * 64.0
+    if unit == "in" and abs(fraction - round(fraction)) < 1e-6:
+        return size_text(mm, "in")  # 7 5/8" is exact, 7.625 is what it would be rounded to
+    return size_text(steps * step, "in" if unit == "in" else "mm")
 
 
 def size_text(mm: float, unit: str) -> str:

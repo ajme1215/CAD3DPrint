@@ -31,12 +31,16 @@ from sketch_ingest.solid_parts import (
     KIND_NAMES,
     PYRAMID,
     RIM_OR_HEAD,
+    ChoiceBox,
     Prefill,
     SizeBox,
     SolidPart,
     SolidReading,
     cannot_build_reason,
     choice_boxes,
+    is_hole_place,
+    measured_choice,
+    place_note,
     pointed_height,
     prefill,
     reasons_not_to_build_solid,
@@ -333,30 +337,43 @@ class SolidPartDialog(QDialog):
         if part.kind in (CONE, PYRAMID):
             self._form.addRow("", SlopePicture(part.kind, part.choices.get("slope", ""), self._body))
         for question in choice_boxes(part):
-            combo = _Question(self._body)
-            combo.addItem("Choose...", "")
-            for value, text in question.options:
-                combo.addItem(text, value)
-            combo.setCurrentIndex(max(0, combo.findData(part.choices.get(question.key, ""))))
-            combo.currentIndexChanged.connect(self._on_choice)
-            self._choices[question.key] = combo
-            self._form.addRow(f"{question.label}:", combo)
+            self._add_choice(question, part)
             if question.key == "slope" and self.reading is not None:
                 hint = QLabel(slope_hint(self.reading, part.kind), self._body)
                 hint.setWordWrap(True)
                 hint.setStyleSheet(f"color:{_AMBER}; font-size:8.5pt;")
                 self._form.addRow("", hint)
-        for box in extra:
-            self._add_size(box)
-        places = {key: _side_across(key) for key in self._edits if _side_across(key)}
+        places = {box.key: _side_across(box.key) for box in extra if _side_across(box.key)}
         if places:
+            # First what the empty boxes below are about, and the quick way to fill some of them
+            if self.reading is not None:
+                self.lbl_places = QLabel(place_note(self.reading), self._body)
+                self.lbl_places.setWordWrap(True)
+                self.lbl_places.setStyleSheet(f"color:{_AMBER};")
+                self._form.addRow(self.lbl_places)
             what = "the Hole" if part.kind == BOX else "All Holes"
             where = "in the Middle" if part.kind == BOX else "in the Middle of the Strip"
             middle = QPushButton(f"Put {what} {where}", self._body)
             middle.setAutoDefault(False)
             middle.clicked.connect(lambda: self._center_holes(places))
             self._form.addRow("", middle)
+        for box in extra:
+            question = measured_choice(chosen, box.key)
+            if question is not None:
+                self._add_choice(question, part)
+            self._add_size(box)
         self._refresh()
+
+    def _add_choice(self, question: ChoiceBox, part: SolidPart) -> None:
+        combo = _Question(self._body)
+        if not question.default:
+            combo.addItem("Choose...", "")
+        for value, text in question.options:
+            combo.addItem(text, value)
+        combo.setCurrentIndex(max(0, combo.findData(part.choices.get(question.key, question.default))))
+        combo.currentIndexChanged.connect(self._on_choice)
+        self._choices[question.key] = combo
+        self._form.addRow(f"{question.label}:", combo)
 
     def _add_size(self, box: SizeBox) -> None:
         mm, bare = self._values.get(box.key, (None, None))
@@ -392,7 +409,7 @@ class SolidPartDialog(QDialog):
         lines.addWidget(edit)
         text = self._fill.notes.get(key, "") if self._fill is not None else ""
         if self.reading is not None and not text:
-            text = "Not found on the sketch"
+            text = "Not on the sketch" if is_hole_place(key) else "Not found on the sketch"
         note = QLabel(text, cell)
         note.setWordWrap(True)
         note.setStyleSheet(f"color:{_AMBER if self._fill is not None and key in self._fill.doubtful else _GREY}; font-size:8.5pt;")

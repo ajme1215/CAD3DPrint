@@ -385,3 +385,126 @@ def test_the_photo_of_a_bushing_with_a_rim_becomes_the_part(studio):
     m = dlg.generated_document.last_build.metrics
     assert [m.bbox_max_mm[i] - m.bbox_min_mm[i] for i in range(3)] == pytest.approx([52, 52, 45], abs=1e-3)
     assert m.volume_mm3 == pytest.approx(np.pi / 4 * (52**2 * 7 + 31**2 * 38 - 17**2 * 45), rel=1e-6)
+
+
+# ---- From the owner's click test of the bracket --------------------------------------------------------------
+
+BRACKET_READ = [
+    said('11"', 11, "standing_leg", "in"), said('14"', 14, "lying_leg", "in"), said('9 3/4"', 9.75, "hole_diameter", "in"),
+    said('11"', 11, "hole_position", "in"),
+]
+
+
+def texts_of(dlg) -> list[str]:
+    from PySide6.QtWidgets import QLabel
+
+    return [w.text() for w in dlg._body.findChildren(QLabel) if w.isVisibleTo(dlg._body)]
+
+
+def rows_of(dlg) -> list[object]:
+    """The boxes, questions and buttons of the form from top to bottom."""
+    out = []
+    for row in range(dlg._form.rowCount()):
+        for role in (dlg._form.ItemRole.SpanningRole, dlg._form.ItemRole.FieldRole):
+            item = dlg._form.itemAt(row, role)
+            if item is not None and item.widget() is not None:
+                out.append(item.widget())
+                break
+    return out
+
+
+def test_a_hole_that_cannot_fit_the_legs_is_left_empty_with_the_reason(form):
+    dlg = form(reading_of(BENT_BRACKET, *BRACKET_READ, unit="in"))
+    answer(dlg, "lying_holes", "1")
+    answer(dlg, "standing_holes", "1")
+    for leg in ("lying", "standing"):
+        assert dlg.edit(f"{leg}_hole_diameter").text() == ""
+    notes = [t for t in texts_of(dlg) if "Not used" in t]
+    assert len(notes) == 2 and all("9 3/4" in t and "cannot fit" in t and "3/4" in t for t in notes)
+    assert "hole diameter" in dlg.lbl_problem.text() and not dlg.btn_build.isEnabled()
+
+
+def test_the_hole_section_starts_with_what_is_missing_and_the_button(form):
+    dlg = form(reading_of(BENT_BRACKET, *BRACKET_READ, unit="in"))
+    answer(dlg, "lying_holes", "2")
+    rows = rows_of(dlg)
+    button = next(w for w in rows if isinstance(w, QPushButton) and "Middle of the Strip" in w.text())
+    note = rows.index(dlg.lbl_places)
+    first_box = min(i for i, w in enumerate(rows) if dlg.edit("lying_hole_diameter") in w.findChildren(type(dlg.edit("lying_leg"))))
+    assert note < rows.index(button) < first_box
+    assert "does not say where the holes go" in dlg.lbl_places.text()
+    assert texts_of(dlg).count("Not on the sketch") == 4
+
+
+def test_a_place_that_is_on_the_sketch_is_named(form):
+    sizes = [*BRACKET_READ, said('2 1/8"', 2.125, "hole_position", "in")]
+    dlg = form(reading_of(BENT_BRACKET, *sizes, unit="in"))
+    answer(dlg, "lying_holes", "1")
+    assert "2 1/8" in dlg.lbl_places.text() and "'11\"'" not in dlg.lbl_places.text()
+
+
+def test_each_hole_can_be_measured_from_the_corner_or_from_the_end(form):
+    dlg = form()
+    choose(dlg, BENT_BRACKET)
+    for key, text in {"lying_leg": "50", "standing_leg": "45", "strip_width": "30", "thickness": "3", "bend_radius": "0"}.items():
+        type_into(dlg, key, text)
+    answer(dlg, "standing_holes", "0")
+    answer(dlg, "lying_holes", "2")
+    assert dlg.choice("lying_1_measured").currentData() == "corner"
+    type_into(dlg, "lying_hole_diameter", "6")
+    type_into(dlg, "lying_1_from_corner", "12")
+    dlg.choice("lying_2_measured").setCurrentIndex(dlg.choice("lying_2_measured").findData("end"))
+    QCoreApplication.sendPostedEvents(None, 0)
+    type_into(dlg, "lying_2_from_end", "2")
+    _press(dlg, "Put All Holes in the Middle of the Strip")
+    assert dlg.edit("lying_1_from_corner").mm == 12 and "over the end" in dlg.lbl_problem.text()
+    type_into(dlg, "lying_2_from_end", "8")
+    assert dlg.btn_build.isEnabled(), dlg.lbl_problem.text()
+    from sketch_ingest.solid_builder import build_solid_part
+
+    doc = build_solid_part(dlg.part)
+    assert [f.name for f in doc.features if f.id.startswith("hole")] == ["Holes, Lying Leg", "Holes, Lying Leg, from the End"]
+
+
+def test_the_warning_is_on_the_row_in_the_inspector_and_in_the_status_line():
+    from PySide6.QtWidgets import QLabel
+
+    from test_solid_builder import bracket
+    from sketch_ingest.solid_builder import build_solid_part
+    from ui_desktop import main_window as mw
+
+    win = mw.CadMainWindow(init_vtk=False)
+    win.accept_imported_document(build_solid_part(bracket(0.0, [(40.0, 15.0)])))
+    win.document.update_sketch_dimension("sk_base", "lying_leg", 42.0)
+    win.rebuild_document()
+    row = win.feature_tree.item_for_feature("hole_lying")
+    assert row.text(1) == "Warning" and "just under 38 mm" in row.toolTip(1)
+    assert "Holes, Lying Leg" in win._status_label.text()
+    for fid in ("hole_lying", "sk_base"):  # on its own row, and on the row that was changed
+        win.inspector.set_feature(win.document, win.document.get_feature(fid))
+        shown = [w.text() for w in win.inspector._form_widget.findChildren(QLabel) if not w.isHidden()]
+        assert any("just under 38 mm" in t for t in shown), shown
+    win.close()
+
+
+def test_editing_the_sketch_of_an_end_hole_keeps_it_on_the_end():
+    from test_solid_builder import bracket
+    from sketch_ingest.solid_builder import build_solid_part
+    from ui_desktop import main_window as mw
+
+    part = bracket(0.0, [(10.0, 15.0)])
+    part.sizes["lying_1_from_end"] = part.sizes.pop("lying_1_from_corner")
+    part.choices["lying_1_measured"] = "end"
+    win = mw.CadMainWindow(init_vtk=False)
+    win.accept_imported_document(build_solid_part(part))
+    win.edit_sketch("sk_lying_end_holes")
+    win.set_sketch_dimension_value("dim_lying_1_from_end", 12.0)
+    win.finish_sketch()
+    assert win.document.get_feature("sk_lying_end_holes").origin_ref is not None
+    win.document.update_sketch_dimension("sk_base", "lying_leg", 70.0)
+    win.rebuild_document()
+    assert win.document.get_feature("sk_lying_end_holes").plane.origin_mm[0] == pytest.approx(70.0)
+    assert win.undo()
+    assert win.document.get_feature("sk_lying_end_holes").sketch.get_dimension_value("lying_1_from_end").mm == 10.0
+    assert win.document.get_feature("sk_lying_end_holes").origin_ref is not None
+    win.close()

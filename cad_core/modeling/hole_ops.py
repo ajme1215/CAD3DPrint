@@ -26,6 +26,7 @@ Geometry notes:
 
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass, field
 from typing import Any
@@ -49,7 +50,10 @@ from OCP.gp import gp_Ax1, gp_Dir, gp_Lin, gp_Pnt
 from cad_core.modeling.errors import FeatureError
 from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.features import ExtrudeDirection, ExtrudeExtent, HoleFeature, HoleType, SketchFeature
+from cad_core.modeling.hole_fit import WALL_TOL_MM, HoleRoom, describe_misfit
 from cad_core.modeling.solid_ops import _linear_range
+
+_log = logging.getLogger(__name__)
 
 #: Included angle (deg) of a drill point
 DRILL_POINT_DEG = 118.0
@@ -85,17 +89,22 @@ def hole_centers(sketch_feature: SketchFeature) -> list[tuple[float, float]]:
     """Hole centres of a sketch, in sketch coordinates: the centre of every circle (construction circles too), then
     every standalone point (a point no entity uses, other than the sketch origin), in sketch order. Centres closer
     than ``CENTER_MERGE_TOL_MM`` to an earlier one are dropped."""
+    return [(x, y) for x, y, _ in _centers_with_points(sketch_feature)]
+
+
+def _centers_with_points(sketch_feature: SketchFeature) -> list[tuple[float, float, str]]:
+    """``hole_centers`` with the id of the sketch point of each centre."""
     from cad_core.sketch.editor import ORIGIN_POINT_ID
     from cad_core.sketch.entities import SketchCircle
 
     sk = sketch_feature.sketch
-    out: list[tuple[float, float]] = []
+    out: list[tuple[float, float, str]] = []
 
-    def add(x: float, y: float) -> None:
-        for ox, oy in out:
+    def add(x: float, y: float, pid: str) -> None:
+        for ox, oy, _ in out:
             if abs(ox - x) <= CENTER_MERGE_TOL_MM and abs(oy - y) <= CENTER_MERGE_TOL_MM:
                 return
-        out.append((float(x), float(y)))
+        out.append((float(x), float(y), pid))
 
     used: set[str] = {ORIGIN_POINT_ID}
     for ent in sk.entities.values():
@@ -108,10 +117,10 @@ def hole_centers(sketch_feature: SketchFeature) -> list[tuple[float, float]]:
         if isinstance(ent, SketchCircle):
             c = sk.points.get(ent.center_id)
             if c is not None:
-                add(c.x, c.y)
+                add(c.x, c.y, ent.center_id)
     for pid, p in sk.points.items():
         if pid not in used:
-            add(p.x, p.y)
+            add(p.x, p.y, pid)
     return out
 
 
@@ -421,12 +430,42 @@ def _combine(tools: list[TopoDS_Shape], centers_3d: list[tuple[float, float, flo
     return parts[0] if len(parts) == 1 else _compound(parts)
 
 
-def build_hole(sketch_feature: SketchFeature, feature: HoleFeature, target: TopoDS_Shape | None) -> HoleBuild:
+def _misfits(
+    sketch: SketchFeature, feature: HoleFeature, target: TopoDS_Shape, axis: tuple[float, float, float], end: float,
+    hits: list[tuple[float, float]], units: Any,
+) -> str:
+    """Every hole that does not fit, by its number in the sketch, or "". A check that fails is no reason to fail the hole."""
+    centers = _centers_with_points(sketch)
+    try:
+        room = HoleRoom(target, sketch.plane, axis, end, _tool_radius(feature), 0.5 * feature.diameter.mm)
+        found = []
+        for n, (u, v, pid) in enumerate(centers, start=1):
+            which = "The hole" if len(centers) == 1 else f"Hole {n}"
+            missed = (u, v) not in hits
+            text = describe_misfit(room, sketch, (u, v), pid, which, missed=missed, text=lambda mm: _fmt_len(mm, units))
+            if not text and feature.extent == ExtrudeExtent.BLIND:
+                bottom = next((stop for start, stop in room.material((u, v)) if start <= _FUZZY_MM), math.inf)
+                if feature.depth.mm >= bottom - WALL_TOL_MM:
+                    text = f"{which} goes all the way through: the largest depth that does not is just under {_fmt_len(bottom, units)}"
+            if text:
+                found.append(text)
+        return "; ".join(found)
+    except Exception:
+        _log.warning("Could not check if the holes of '%s' fit", feature.name, exc_info=True)
+        return ""
+
+
+def build_hole(
+    sketch_feature: SketchFeature, feature: HoleFeature, target: TopoDS_Shape | None, *, check_fit: bool = True, units: Any = None
+) -> HoleBuild:
     """The tool solid of ``feature`` on ``sketch_feature`` (solved, plane already resolved) for body ``target``.
 
     Raises ``FeatureError`` when the dimensions are invalid (``validate_hole``), the sketch has no hole centres,
     there is no body, or every hole misses the body. When only some miss, they are left out and ``warning`` says
     how many ("2 of 4 holes miss the body").
+
+    ``check_fit``: also say which holes touch or cross an edge, and which distance would fit (``hole_fit``), with lengths
+    in ``units`` (a ``DocumentUnits``) when given, else mm.
     """
     validate_hole(feature)
     centers = hole_centers(sketch_feature)
@@ -465,8 +504,10 @@ def build_hole(sketch_feature: SketchFeature, feature: HoleFeature, target: Topo
             tools.append(tool)
             used.append((u, v))
             used_3d.append(c)
+    misfits = _misfits(sketch_feature, feature, target, axis, end, used, units) if check_fit else ""
     if not tools:
-        raise FeatureError("None of the holes touch the body: check the sketch's position and the hole direction")
+        what = "None of the holes touch the body: check the sketch's position and the hole direction"
+        raise FeatureError(f"{what}. {misfits}" if misfits else what)
     missed = len(centers) - len(tools)
     warning = f"{missed} of {len(centers)} holes miss the body" if missed else ""
     if sketch_feature.face_ref is not None and sketch_feature.face_ref.is_linked:
@@ -476,6 +517,7 @@ def build_hole(sketch_feature: SketchFeature, feature: HoleFeature, target: Topo
             what = "The hole is" if len(centers) == 1 else f"{covered} of {len(centers)} holes are"
             note = f"{what} not open at the start: material of the body covers the place"
             warning = f"{warning}; {note}" if warning else note
+    warning = "; ".join(w for w in (warning, misfits) if w)
     return HoleBuild(tool=_combine(tools, used_3d, _tool_radius(feature)), centers_2d=used, warning=warning)
 
 

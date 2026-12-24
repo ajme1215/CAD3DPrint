@@ -61,15 +61,18 @@ class SizeBox:
 
 @dataclass(frozen=True, slots=True)
 class ChoiceBox:
-    """One question with fixed answers. It starts unanswered, and the answer decides which sizes are needed."""
+    """One question with fixed answers. It starts unanswered unless it has a default, and the answer decides which sizes are needed."""
 
     key: str
     label: str
     options: tuple[tuple[str, str], ...]  # (value, text)
+    default: str = ""  # only where the answer changes no size of the part, just what the next box asks for
 
 
 _TO_THE_MIDDLE = "Type the size, to the middle of the hole"
 _HOLE = ChoiceBox("hole", "Hole", ((NO_HOLE, "No hole"), (THROUGH, "All the way through"), (BLIND, "To a depth")))
+FROM_CORNER, FROM_END = "corner", "end"
+_MEASURED = ((FROM_CORNER, "From the outside corner"), (FROM_END, "From the end of the leg (follows its length)"))
 MAX_LEG_HOLES = 4
 _HOLE_COUNT = tuple((str(n), str(n) if n else "None") for n in range(MAX_LEG_HOLES + 1))
 _CHOICES: dict[str, tuple[ChoiceBox, ...]] = {
@@ -264,9 +267,31 @@ def size_boxes(part: SolidPart) -> list[SizeBox]:
                 boxes.append(_LEG_HOLE_DIAMETER[leg])
             for n in range(1, count + 1):
                 which = f"{leg.capitalize()} leg, hole {n}" if count > 1 else f"{leg.capitalize()} leg, hole"
-                boxes.append(SizeBox(f"{leg}_{n}_from_corner", f"{which} from outside corner", hint=_TO_THE_MIDDLE))
+                if hole_from_end(part, leg, n):
+                    boxes.append(SizeBox(f"{leg}_{n}_from_end", f"{which} from the end", hint=_TO_THE_MIDDLE))
+                else:
+                    boxes.append(SizeBox(f"{leg}_{n}_from_corner", f"{which} from outside corner", hint=_TO_THE_MIDDLE))
                 boxes.append(SizeBox(f"{leg}_{n}_from_side", f"{which} from strip side", hint=_TO_THE_MIDDLE))
     return boxes
+
+
+def is_hole_place(key: str) -> bool:
+    """Is this box the place of a hole, not a size of the part or of the hole?"""
+    return key.endswith(("_from_corner", "_from_end", "_from_side")) or key in ("hole_from_left", "hole_from_front")
+
+
+def hole_from_end(part: SolidPart, leg: str, n: int) -> bool:
+    """Is hole ``n`` of a leg measured from the end of the leg, so that it follows when the length is changed?"""
+    return part.choices.get(f"{leg}_{n}_measured") == FROM_END
+
+
+def measured_choice(part: SolidPart, key: str) -> ChoiceBox | None:
+    """The question that belongs right above the box ``key``: from where this hole is measured."""
+    if part.kind != BENT_BRACKET or not key.endswith(("_from_corner", "_from_end")):
+        return None
+    leg, n = key.split("_")[:2]
+    which = f"{leg.capitalize()} leg, hole {n}" if leg_hole_count(part, leg) > 1 else f"{leg.capitalize()} leg, hole"
+    return ChoiceBox(f"{leg}_{n}_measured", f"{which} is measured", _MEASURED, FROM_CORNER)
 
 
 def leg_hole_count(part: SolidPart, leg: str) -> int:
@@ -387,12 +412,17 @@ def fit_problems(part: SolidPart) -> list[str]:
         wrong.append("The hole is as wide as the part or wider.")
     if too_big("hole_depth", length):
         wrong.append(f"The hole is as deep as the part or deeper. If it goes through, choose \"{dict(_HOLE.options)[THROUGH]}\".")
+    boxes = {box.key: box for box in size_boxes(part)}
     if part.kind == BOX and given.get("hole_diameter") is not None:
         radius = 0.5 * given["hole_diameter"]  # type: ignore[operator]
         for place, side, name in (("hole_from_left", "width", "left or right side"), ("hole_from_front", "depth", "front or back")):
             at, full = given.get(place), given.get(side)
             if at is not None and full is not None and not radius + _TOL_MM < at < full - radius - _TOL_MM:
-                wrong.append(f"The hole runs into the {name}.")
+                wrong.append(
+                    f"The hole runs into the {name}: {boxes[place].label} must be more than {limit_text(radius, part.unit)} "
+                    f"and less than {limit_text(full - radius, part.unit, most=True)}."
+                    if full > 2.0 * radius + 2.0 * _TOL_MM else f"The hole runs into the {name}: it is too wide for this box."
+                )
     return wrong
 
 
@@ -420,27 +450,48 @@ def _bracket_problems(part: SolidPart, given: dict[str, float | None]) -> list[s
     thick, radius, width = given["thickness"], given["bend_radius"], given["strip_width"]
     for leg in LEGS:
         name, length = f"{leg} leg", given[f"{leg}_leg"]
-        if thick is None:
-            continue
-        bend = thick + (radius or 0.0)  # the leg is flat from here on
-        if length is not None and bend >= length - _TOL_MM:
+        bend = (thick or 0.0) + (radius or 0.0)  # the leg is flat from here on
+        if thick is not None and length is not None and bend >= length - _TOL_MM:
             wrong.append(f"The {name} is too short: it needs a straight piece after the thickness and the bend.")
             continue
         across = given.get(f"{leg}_hole_diameter")
         if across is None:
             continue
-        places = [(given[f"{leg}_{n}_from_corner"], given[f"{leg}_{n}_from_side"]) for n in range(1, leg_hole_count(part, leg) + 1)]
-        for n, (along, aside) in enumerate(places, start=1):
-            which = f"Hole {n} in the {name}" if len(places) > 1 else f"The hole in the {name}"
-            if along is not None and along <= bend + 0.5 * across + _TOL_MM:
-                wrong.append(f"{which} runs into the bend.")
-            if along is not None and length is not None and along >= length - 0.5 * across - _TOL_MM:
-                wrong.append(f"{which} runs over the end of the leg.")
-            if aside is not None and width is not None and not 0.5 * across + _TOL_MM < aside < width - 0.5 * across - _TOL_MM:
-                wrong.append(f"{which} runs over the side of the strip.")
-            for m, other in enumerate(places[: n - 1], start=1):
+        half, size = 0.5 * across, short_size(across, part.unit)
+        if width is not None and across >= width - 2.0 * _TOL_MM:
+            wrong.append(f"The hole in the {name} ({size}) runs over the side of the strip: the strip is {short_size(width, part.unit)} wide.")
+            continue
+        if length is not None and across >= length - bend - 2.0 * _TOL_MM:
+            wrong.append(f"The hole in the {name} ({size}) is too wide for the flat part of the leg.")
+            continue
+        places: list[tuple[float | None, float | None]] = []
+        for n in range(1, leg_hole_count(part, leg) + 1):
+            which = f"Hole {n} in the {name}" if leg_hole_count(part, leg) > 1 else f"The hole in the {name}"
+            from_end = hole_from_end(part, leg, n)
+            typed, aside = given[f"{leg}_{n}_from_{'end' if from_end else 'corner'}"], given[f"{leg}_{n}_from_side"]
+            least, most = (half, None if length is None else length - bend - half) if from_end else (
+                bend + half, None if length is None else length - half
+            )
+            too_low, too_high = ("runs over the end of the leg", "runs into the bend") if from_end else (
+                "runs into the bend", "runs over the end of the leg"
+            )
+            start = "the end" if from_end else "the corner"
+            if typed is not None and typed <= least + _TOL_MM:
+                wrong.append(f"{which} {too_low}: it must be more than {limit_text(least, part.unit)} from {start}.")
+            if typed is not None and most is not None and typed >= most - _TOL_MM:
+                wrong.append(f"{which} {too_high}: it must be less than {limit_text(most, part.unit, most=True)} from {start}.")
+            if aside is not None and aside <= half + _TOL_MM:
+                wrong.append(f"{which} runs over the side of the strip: it must be more than {limit_text(half, part.unit)} from the side.")
+            if aside is not None and width is not None and aside >= width - half - _TOL_MM:
+                wrong.append(
+                    f"{which} runs over the side of the strip: it must be less than "
+                    f"{limit_text(width - half, part.unit, most=True)} from the side."
+                )
+            along = typed if not from_end or typed is None else None if length is None else length - typed
+            for m, other in enumerate(places, start=1):
                 if None not in (along, aside, *other) and math.dist((along, aside), other) <= across + _TOL_MM:  # type: ignore[arg-type]
                     wrong.append(f"Holes {m} and {n} in the {name} run into each other.")
+            places.append((along, aside))
     return wrong
 
 
@@ -524,7 +575,7 @@ def prefill(reading: SolidReading, kind: str | None = None) -> Prefill:
         if inside and first.text.lstrip().startswith("9") and "/" in inside:
             notes[key] = f"{notes[key].rstrip('.')}. A Ø can look like a 9. If the sketch says Ø {inside}, type {inside}."
             doubtful.add(key)
-    _mark_sizes_that_cannot_fit(part, reading, notes, doubtful)
+    _mark_sizes_that_cannot_fit(part, reading, notes, doubtful, bare)
     return Prefill(part, notes, frozenset(doubtful), bare)
 
 
@@ -555,30 +606,52 @@ def _behind_a_sign(text: str) -> str:
     return found[1].strip() if found else ""
 
 
-def _mark_sizes_that_cannot_fit(part: SolidPart, reading: SolidReading, notes: dict[str, str], doubtful: set[str]) -> None:
+def _mark_sizes_that_cannot_fit(
+    part: SolidPart, reading: SolidReading, notes: dict[str, str], doubtful: set[str], bare: dict[str, float]
+) -> None:
     """Mark both boxes when one size is too big for the other. Nothing is corrected: either label can be the wrong one.
 
+    A hole that cannot fit is not filled in at all: its box stays empty and says what was read and why it was not used.
     If the small size was in doubt already, that explains it and the other box is left alone.
     """
     boxes = _every_box(part.kind)
     marked: set[str] = set()
+    rejected: list[str] = []
     for small, large, share in _MUST_FIT.get(part.kind, ()):
         a, b = part.sizes.get(small), part.sizes.get(large)
         if a is None or b is None or a < share * b - _TOL_MM or small in marked:
             continue
         marked.add(small)
-        both = share == 1.0 and small not in doubtful
-        big = "Too big for" if share == 1.0 else "Very big next to"
-        notes[small] = f"{notes[small].rstrip('.')}. {big} {boxes[large].label}. Check {'both' if both else 'it'}."
         measure = _ALSO_FILLS.get((part.kind, small), small)
         text = next(s.text for s in reading.sizes if s.measures == measure)
         inside = _behind_a_sign(text) if measure in _DIAMETERS else ""
+        if measure in ("hole_diameter", "hole_depth"):
+            large_text = f"{boxes[large].label} ({short_size(b, 'in' if reading.unit == 'in' else 'mm')})"
+            why = f"is not smaller than {large_text}" if share == 1.0 else f"is more than half of {large_text}"
+            notes[small] = f"Read: '{text}'. Not used, because it cannot fit: it {why}."
+            if inside:
+                notes[small] += (
+                    f" The {text.strip()[0]} may be a Ø or the circle of the hole drawn next to the number. "
+                    f"If the sketch says {inside} or Ø {inside}, type {inside}."
+                )
+            rejected.append(small)
+            if share == 1.0 and small not in doubtful:
+                notes[large] = f"{notes[large].rstrip('.')}. Smaller than the hole that was read ('{text}'). Check it."
+                doubtful.add(large)
+            doubtful.add(small)
+            continue
+        both = share == 1.0 and small not in doubtful
+        big = "Too big for" if share == 1.0 else "Very big next to"
+        notes[small] = f"{notes[small].rstrip('.')}. {big} {boxes[large].label}. Check {'both' if both else 'it'}."
         if inside and "A Ø can" not in notes[small]:
             notes[small] += f" A Ø can look like a {text.strip()[0]}. If the sketch says Ø {inside}, type {inside}."
         doubtful.add(small)
         if both:
             notes[large] = f"{notes[large].rstrip('.')}. Smaller than {boxes[small].label}. Check both."
             doubtful.add(large)
+    for key in rejected:
+        del part.sizes[key]
+        bare.pop(key, None)
 
 
 def _two_base_sides(reading: SolidReading) -> list[ReadSize]:
@@ -588,6 +661,18 @@ def _two_base_sides(reading: SolidReading) -> list[ReadSize]:
         if s.measures == "base_side" and all(abs(s.mm(reading.unit) - d.mm(reading.unit)) > 0.01 for d in different):
             different.append(s)
     return different if len(different) > 1 else []
+
+
+def place_note(reading: SolidReading) -> str:
+    """What to say about the place of a hole, which the sketch often leaves out."""
+    used = {s.text for s in reading.sizes if s.measures != "hole_position"}
+    places = list(dict.fromkeys(s.text for s in reading.sizes if s.measures == "hole_position" and s.text not in used))
+    if not places:
+        return "The sketch does not say where the holes go. Type the places, or use the button."
+    return (
+        "The sketch may give places for holes (" + ", ".join(f"'{t}'" for t in places) + "), but not clearly for which. "
+        "Type the places, or use the button."
+    )
 
 
 def slope_hint(reading: SolidReading, kind: str) -> str:

@@ -18,20 +18,22 @@ def fill(kind, *sizes, unit="in"):
     return prefill(SolidReading(kind, unit=unit, sizes=[ReadSize(text, value, unit, key) for text, value, key in sizes]))
 
 
-def test_a_hole_wider_than_the_part_marks_both_boxes():
+def test_a_hole_wider_than_the_part_is_left_empty_and_both_boxes_are_marked():
     got = fill(CYLINDER, ("OD 20 mm", 20, "outer_diameter"), ("ID 32 mm", 32, "hole_diameter"), unit="mm")
     assert {"outer_diameter", "hole_diameter"} <= got.doubtful
-    assert "Too big for" in got.notes["hole_diameter"] and "Smaller than" in got.notes["outer_diameter"]
+    assert "hole_diameter" not in got.part.sizes and got.part.sizes["outer_diameter"] == 20
+    assert "'ID 32 mm'. Not used" in got.notes["hole_diameter"] and "Outer diameter (20 mm)" in got.notes["hole_diameter"]
+    assert "Smaller than" in got.notes["outer_diameter"]
     assert ".." not in got.notes["hole_diameter"] + got.notes["outer_diameter"]
-    assert got.part.sizes["hole_diameter"] == 32  # shown as read, never corrected
 
 
 def test_a_diameter_sign_read_as_a_nine_is_named():
     got = fill(BENT_BRACKET, ('9 3/4"', 9.75, "hole_diameter"), ('11"', 11, "standing_leg"), ('14"', 14, "lying_leg"))
     for key in ("standing_hole_diameter", "lying_hole_diameter"):
         assert key in got.doubtful
-        assert 'Ø 3/4"' in got.notes[key] and "Very big next to" in got.notes[key]
-        assert got.notes[key].count("A Ø can") == 1
+        assert key not in got.part.sizes and key not in got.bare
+        assert "'9 3/4\"'. Not used" in got.notes[key] and "more than half of" in got.notes[key]
+        assert 'Ø 3/4"' in got.notes[key] and "circle of the hole" in got.notes[key]
 
 
 def test_a_nine_in_front_of_a_fraction_is_marked_without_other_sizes():

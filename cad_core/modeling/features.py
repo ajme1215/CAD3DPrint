@@ -79,6 +79,9 @@ class SketchFeature:
     # Phase 3B: the face this sketch sits on (None = a datum / fixed plane). When linked, the rebuild re-derives
     # ``plane`` from the producing feature so the sketch follows its face.
     face_ref: FaceRef | None = None
+    # The face the places in this sketch are measured from: the origin of ``plane`` stays on it (None: the origin stays
+    # where it was when the sketch was made). Holes measured from the end of a part follow that end this way.
+    origin_ref: FaceRef | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -91,6 +94,8 @@ class SketchFeature:
         }
         if self.face_ref is not None:
             data["face_ref"] = self.face_ref.to_dict()
+        if self.origin_ref is not None:
+            data["origin_ref"] = self.origin_ref.to_dict()
         return data
 
     @classmethod
@@ -102,6 +107,7 @@ class SketchFeature:
             sketch=Sketch.from_dict(data["sketch"]),
             suppressed=bool(data.get("suppressed", False)),
             face_ref=FaceRef.from_dict(data["face_ref"]) if data.get("face_ref") else None,
+            origin_ref=FaceRef.from_dict(data["origin_ref"]) if data.get("origin_ref") else None,
         )
 
 

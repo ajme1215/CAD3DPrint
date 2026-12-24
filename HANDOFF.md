@@ -7,7 +7,7 @@ state, the code map, known issues and the roadmap.
 
 ## 0. Cold-start checklist
 1. Read `GEMINI.md` (hard rules) and this file.
-2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`8971 passed`** expected (~7.7k of them are the generated click matrix).
+2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`9066 passed`** expected (~7.7k of them are the generated click matrix).
    The generated sets (`test_sketch_click_matrix`, `test_sketch_random_actions`) carry the `slow` marker:
    `-m "not slow"` gives a quick check while iterating (814 tests, 7688 deselected), but the full `pytest -v` is what must pass before a commit.
    In one process the full run takes about 45 minutes, because every window a test leaves open slows the next ones. One process per
@@ -43,7 +43,7 @@ state, the code map, known issues and the roadmap.
        rewrite these local commits before the push, or push as they are.
      - **2: done** (`395db8c` form and sizes, `d25fa82` geometry and history). §1 "Reviews of the solid parts" has what was left out.
      - **3: done** (whole page for the naming question, better question, sizes that cannot fit are marked; numbers in `docs/SOLIDS_PLAN.md`).
-     - **4 and 5: open.**
+     - **4: built** (rim, round and hex head, `d019621`), fresh review running. **5: plan drafted**, not shown yet.
    - **Waiting for the owner:** the answer about the push, the hand test of the solid parts (§1), and the rest of the hand test in
      `docs/OVERNIGHT.md` (parts A to E). Fix what is reported there first.
    - What the local model read on the owner's sketches is in `Sketch Pics/solid_reading_results.md` in the main project folder (git-ignored, text only).
@@ -156,6 +156,13 @@ state, the code map, known issues and the roadmap.
   - Known: the 8B model takes a bushing with a rim for a bent bracket, and mixes up a corner edge and the middle of a face.
   - To add a shape: `BUILDABLE_KINDS`, `_SIZES`, `_CHOICES` and `fit_problems` in `solid_parts.py`, a function in `solid_builder._BUILDERS`, a row in
     `PARTS` of `test_solid_builder`.
+- **First click test of the bracket** (owner, 2026-12-23; tests in `test_hole_fit` and `test_ui_solid_form`):
+  - `cad_core/modeling/hole_fit.py` checks every hole of every part at each rebuild. If it touches or crosses an edge, breaks out at the side, goes through
+    although it has a depth, or misses the part, its row says "Warning" with the largest (or smallest) distance that fits. The inspector shows the
+    warnings of other rows too, and the status line names the rows. The hole is never moved.
+  - A hole size that cannot fit is not filled into the form; the note says what was read and why. On a bracket the limit is half a leg.
+  - Each bracket hole is measured from the outside corner or from the end of its leg. Those from the end are a feature of their own; their
+    sketch has `SketchFeature.origin_ref`, the face its origin stays on. An older version of the program ignores that field.
 - **Reviews of the solid parts** (2026-12-23): three fresh reviews; tests in `test_solid_form_review` and `test_solid_history_review`. The first
   build was right in about 2,300 random parts compared with separate formulas. Left as it is, on purpose:
   - Changing "Strip Width" of a bracket to Symmetric or Normal moves the body, not the holes: a sketch keeps its place from the origin, and
@@ -175,7 +182,7 @@ state, the code map, known issues and the roadmap.
   when two looks of the model agree and they fit one drawing scale; everything else is flagged as not written. 3D drawings
   (`is_drawn_at_an_angle`) only get their sizes listed. Leg and front view read live with 8B; the small frame has no readable sizes.
   Details, limits and click test: `docs/OVERNIGHT.md`.
-- **Tests:** **`8971 passed`** on `bracket-to-stl` (`test_solid_reading_checks`, `test_solid_form_review`, `test_solid_history_review`, `test_solid_reading`, `test_solid_builder`, `test_ui_solid_form`, `test_extrude_to_point`; made-up
+- **Tests:** **`9066 passed`** on `bracket-to-stl` (`test_hole_fit`, `test_solid_reading_checks`, `test_solid_form_review`, `test_solid_history_review`, `test_solid_reading`, `test_solid_builder`, `test_ui_solid_form`, `test_extrude_to_point`; made-up
   sheets in `tests/solid_sheets.py`). **`8594 passed`** on `tools-hand-test-fixes` (`test_model_picking`). **`8572 passed`** on `sketch-reading-frame-leg-front` (`test_panel_reader`). **`8557 passed`** on `cad-stage-2` (2026-12-22, Linux; stage 2 tools: `test_tools_core`, `test_tools_ui`). **`8506 passed`** on `text-reading-fixes` (2026-12-22, Linux). **8502 tests** on `holes-and-edges`, the merge of run 2 with the drawing studio work (2026-12-22, Linux: 8499 passed, the 3 known OCR
   photo tests failed as before; not run on Windows).
   **8356 tests** after the desk top reader, the Wayland start fix (`use_x11_for_the_3d_view` in `ui_desktop/app.py`: VTK needs X11
@@ -734,8 +741,7 @@ Start: `.\.venv\Scripts\python.exe -m ui_desktop.app`.
 - **Phase 3B run 2 — merged into `holes-and-edges`, awaiting the owner's hand test:** items 3 (**hole wizard**:
   simple / counterbore / countersink, M2–M8 clearance / tap / heat-set insert presets, click placement on a face) and
   4 (**fillet / chamfer on picked edges** with live preview and persistent edge references). See §4.
-- **Solid parts from sketches** (`docs/SOLIDS_PLAN.md`): form, box, cylinder, bent bracket, cone and pyramid are built, waiting for the hand test.
-  **NEXT, when the owner says so:** step 5, rims and hex heads.
+- **Solid parts from sketches** (`docs/SOLIDS_PLAN.md`): form, box, cylinder, bent bracket, cone, pyramid and rim or head are built.
 - **Phase 3B run 3** (Shell, Mirror, Linear / Circular pattern, Measure and Offset Plane are built on `cad-stage-2`, awaiting the hand test): items 5 (**Shell**, **Mirror / Linear /
   Circular pattern** of features) and 6 (**Measure** tool, **reference planes**: offset, through 3 points). Every
   feature: editable from the history tree, rebuilds downstream, a clear error, undo works. Also from 3A.5: **linked
