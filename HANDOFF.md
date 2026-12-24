@@ -38,23 +38,22 @@ state, the code map, known issues and the roadmap.
    - **Running list of goals (owner, 2026-12-23):** 1 test copy and backup push; 2 three reviews of everything since `23a0eb1`, with fixes;
      3 better reading; 4 step 5 of `docs/SOLIDS_PLAN.md` (rim and hex head); 5 plan for named sizes on a new branch `named-sizes`.
      Never touch `main`. After the push of goal 1, push nothing.
-     - **1: push not done.** No photos or private files in the commits, but `ad30378`, `94495f4` and `85b05fd` have test lines with sizes the
-       local model read on the owner's sketches. `003925e` replaces them, the old commits still show them. The owner has to choose:
-       rewrite these local commits before the push, or push as they are.
-     - **2: done** (`395db8c` form and sizes, `d25fa82` geometry and history). §1 "Reviews of the solid parts" has what was left out.
+     - **1: done.** The unpushed commits were cleaned of sizes read on the owner's sketches (owner's OK), checked and pushed as a backup. The commits from
+       before are in the local branches `backup/*-before-cleanup`: **never push those**. Push nothing more until the owner says so.
+     - **2: done** (`28867fc` form and sizes, `353e679` geometry and history). §1 "Reviews of the solid parts" has what was left out.
      - **3: done** (whole page for the naming question, better question, sizes that cannot fit are marked; numbers in `docs/SOLIDS_PLAN.md`).
-     - **4: done** (rim, round and hex head, `d019621`; review fixes `309331c`). Left as it is: a fillet on the bottom edge of a blind hole is lost, with a
+     - **4: done** (rim, round and hex head, `8b0ba99`; review fixes `af4b936`). Left as it is: a fillet on the bottom edge of a blind hole is lost, with a
        message, when the hole changes; a hexagon head must be wider between its flat sides than the round part.
-     - **5: plan written**, `docs/NAMED_SIZES_PLAN.md` on the branch `named-sizes` (not here). Build it only after the owner's OK.
-     - **The owner's first click test** is worked in (`529ec15`, §1). The test copy still has to be moved when the app is closed, then the retest.
-   - **Waiting for the owner:** the answer about the push, the hand test of the solid parts (§1), and the rest of the hand test in
+     - **5: plan written**, `docs/NAMED_SIZES_PLAN.md` on the branch `named-sizes` (not here). The owner has said yes (2026-12-23): it is being built there in small steps.
+     - **The owner's first click test** is worked in (`c781a68`, §1). The test copy has it; the retest is open.
+   - **Waiting for the owner:** the hand test of the solid parts (§1), and the rest of the hand test in
      `docs/OVERNIGHT.md` (parts A to E). Fix what is reported there first.
    - What the local model read on the owner's sketches is in `Sketch Pics/solid_reading_results.md` in the main project folder (git-ignored, text only).
      No real sizes go into the public repo.
    - Do not ask the owner for more sample sketches. The desk sheets were only a reading test: build nothing more for them.
    - **Working with subagents:**
      - Branch every slice from the local `bracket-to-stl`, never from `main` or `origin/main`: those do not have this work. Check with
-       `git merge-base --is-ancestor b76ecd7 HEAD` in each worktree. Agent isolation may start from `origin/main`, so make the worktrees by hand:
+       `git merge-base --is-ancestor fdc1b88 HEAD` in each worktree. Agent isolation may start from `origin/main`, so make the worktrees by hand:
        `git worktree add ../<slice> -b <slice> bracket-to-stl`.
      - Give every agent the photo rule of step 3 in its prompt. It is not in `CLAUDE.md`.
      - `CLAUDE.md` says team mode merges into `main`. The owner said for the solid parts not to touch `main`: ask which branch to merge into.
