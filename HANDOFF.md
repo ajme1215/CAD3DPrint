@@ -7,7 +7,7 @@ state, the code map, known issues and the roadmap.
 
 ## 0. Cold-start checklist
 1. Read `GEMINI.md` (hard rules) and this file.
-2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`8877 passed`** expected (~7.7k of them are the generated click matrix).
+2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`8942 passed`** expected (~7.7k of them are the generated click matrix).
    The generated sets (`test_sketch_click_matrix`, `test_sketch_random_actions`) carry the `slow` marker:
    `-m "not slow"` gives a quick check while iterating (814 tests, 7688 deselected), but the full `pytest -v` is what must pass before a commit.
    In one process the full run takes about 45 minutes, because every window a test leaves open slows the next ones. One process per
@@ -32,12 +32,19 @@ state, the code map, known issues and the roadmap.
 4. **Current state (2026-12-23): start here.** The newest branch is **`bracket-to-stl`**, checked out in `.claude/worktrees/overnight`. It contains
    all the branches below and is on GitHub as a backup, up to the plan for solid parts. It is **not merged into `main`**; merging needs the owner's OK. The main project folder
    is still on the older `holes-and-edges`. The worktree has no venv of its own: run `../../../.venv/bin/python` from there.
-   - **Done last:** solid parts from sketches, steps 1 to 4 of `docs/SOLIDS_PLAN.md` (`85b05fd` to `e863961`, §1). **Not pushed yet**, and not
-     hand-tested. The newest pushed commit is `23a0eb1`.
-   - **Waiting for the owner:** the hand test of the solid parts (§1), and the rest of the hand test in `docs/OVERNIGHT.md` (parts A to E). Fix what is
-     reported there first.
-   - **Next task:** step 5 of `docs/SOLIDS_PLAN.md`, rims and hex heads. Start only when the owner says so, after the other shapes work on the
-     owner's real sketches.
+   - **Test copy:** the owner runs the app only from `.claude/worktrees/test` (detached; start:
+     `cd ~/Projects/CAD3DPrint/.claude/worktrees/test && ../../../.venv/bin/python -m ui_desktop.app`). Move it to a new commit
+     (`git -C ../test checkout --detach <commit>`) only after the owner says the app is closed, or when they sleep.
+   - **Running list of goals (owner, 2026-12-23):** 1 test copy and backup push; 2 three reviews of everything since `23a0eb1`, with fixes;
+     3 better reading; 4 step 5 of `docs/SOLIDS_PLAN.md` (rim and hex head); 5 plan for named sizes on a new branch `named-sizes`.
+     Never touch `main`. After the push of goal 1, push nothing.
+     - **1: push not done.** No photos or private files in the commits, but `ad30378`, `94495f4` and `85b05fd` have test lines with sizes the
+       local model read on the owner's sketches. `003925e` replaces them, the old commits still show them. The owner has to choose:
+       rewrite these local commits before the push, or push as they are.
+     - **2: done** (`395db8c` form and sizes, `d25fa82` geometry and history). §1 "Reviews of the solid parts" has what was left out.
+     - **3 to 5: open.**
+   - **Waiting for the owner:** the answer about the push, the hand test of the solid parts (§1), and the rest of the hand test in
+     `docs/OVERNIGHT.md` (parts A to E). Fix what is reported there first.
    - What the local model read on the owner's sketches is in `Sketch Pics/solid_reading_results.md` in the main project folder (git-ignored, text only).
      No real sizes go into the public repo.
    - Do not ask the owner for more sample sketches. The desk sheets were only a reading test: build nothing more for them.
@@ -143,10 +150,19 @@ state, the code map, known issues and the roadmap.
   (`ui_desktop/solid_form.py`); the button **Choose Shape...** in the studio opens it too, also without AI. Build stays off until every box is filled and
   the sizes fit (`solid_parts.py`). `solid_builder.py` builds box, cylinder / bushing, bent bracket, cone and pyramid from sketches and features.
   - Nothing has a default. Holes and the line a slanted size belongs to always start on "Choose..."; the AI's opinion is only a hint.
-  - New Extrude extent **To a Point** (circle or straight lines, tip over the middle). Its slanted faces cannot carry a linked sketch yet.
+  - New Extrude extent **To a Point** (circle or straight lines, tip over the middle). Sketches, shells and fillets follow its flat slanted faces;
+    the round side of a cone is not followed.
   - Known: the 8B model takes a bushing with a rim for a bent bracket, and mixes up a corner edge and the middle of a face.
   - To add a shape: `BUILDABLE_KINDS`, `_SIZES`, `_CHOICES` and `fit_problems` in `solid_parts.py`, a function in `solid_builder._BUILDERS`, a row in
     `PARTS` of `test_solid_builder`.
+- **Reviews of the solid parts** (2026-12-23): three fresh reviews; tests in `test_solid_form_review` and `test_solid_history_review`. The first
+  build was right in about 2,300 random parts compared with separate formulas. Left as it is, on purpose:
+  - Changing "Strip Width" of a bracket to Symmetric or Normal moves the body, not the holes: a sketch keeps its place from the origin, and
+    moving it would change old files.
+  - A fillet on a bracket's bend arc is lost when the radius or thickness changes, with a clear message (the arc's middle moves).
+  - New, Open and closing the window still ask nothing about unsaved work (older than this; ask the owner). A new part from a sketch
+    can be undone now.
+  - Two outlines that touch in one sketch, drawn with separate corner points: one can get lost (older, in the profile finder).
 - **Size box in a sketch** (branch `bracket-to-stl`, 2026-12-23, hand-test bug): on a scaled desktop (1.45x) the box with W / H went off the
   view. The mouse and VTK use display pixels, Qt widgets use larger ones: place widgets over the 3D view only with
   `CadViewportWidget.widget_point`. `HudWidget` changes sides at the borders. Tests: `test_ui_size_box`.
@@ -158,7 +174,7 @@ state, the code map, known issues and the roadmap.
   when two looks of the model agree and they fit one drawing scale; everything else is flagged as not written. 3D drawings
   (`is_drawn_at_an_angle`) only get their sizes listed. Leg and front view read live with 8B; the small frame has no readable sizes.
   Details, limits and click test: `docs/OVERNIGHT.md`.
-- **Tests:** **`8877 passed`** on `bracket-to-stl` (`test_solid_reading`, `test_solid_builder`, `test_ui_solid_form`, `test_extrude_to_point`; made-up
+- **Tests:** **`8942 passed`** on `bracket-to-stl` (`test_solid_form_review`, `test_solid_history_review`, `test_solid_reading`, `test_solid_builder`, `test_ui_solid_form`, `test_extrude_to_point`; made-up
   sheets in `tests/solid_sheets.py`). **`8594 passed`** on `tools-hand-test-fixes` (`test_model_picking`). **`8572 passed`** on `sketch-reading-frame-leg-front` (`test_panel_reader`). **`8557 passed`** on `cad-stage-2` (2026-12-22, Linux; stage 2 tools: `test_tools_core`, `test_tools_ui`). **`8506 passed`** on `text-reading-fixes` (2026-12-22, Linux). **8502 tests** on `holes-and-edges`, the merge of run 2 with the drawing studio work (2026-12-22, Linux: 8499 passed, the 3 known OCR
   photo tests failed as before; not run on Windows).
   **8356 tests** after the desk top reader, the Wayland start fix (`use_x11_for_the_3d_view` in `ui_desktop/app.py`: VTK needs X11
