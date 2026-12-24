@@ -18,6 +18,7 @@ from cad_core.modeling.features import (
     PlaneFeature,
     RevolveFeature,
     SketchFeature,
+    TextFeature,
 )
 from cad_core.modeling.tool_edit import TOOL_KINDS
 
@@ -28,7 +29,7 @@ EDITABLE_KINDS = ("extrude", "revolve", "hole", "fillet", "chamfer", *TOOL_KINDS
 #: Tree prefix of the stage 2 tools
 TOOL_PREFIXES = {
     "measure": "[Measure]", "mirror": "[Mirror]", "linear_pattern": "[Pattern]", "circular_pattern": "[Pattern]",
-    "shell": "[Shell]", "plane": "[Plane]",
+    "shell": "[Shell]", "plane": "[Plane]", "text": "[Text]",
 }
 
 
@@ -160,6 +161,11 @@ class FeatureTreeWidget(QWidget):
                 child = QTreeWidgetItem(item, [f"  {row.label}", row.format(doc.units)])
                 child.setData(0, Qt.ItemDataRole.UserRole, feat.id)
             if measured is not None:
+                item.setExpanded(True)
+
+            if isinstance(feat, TextFeature):
+                child = QTreeWidgetItem(item, [f"  \"{feat.text}\"", "Cut" if feat.cut else "Raised"])
+                child.setData(0, Qt.ItemDataRole.UserRole, feat.id)
                 item.setExpanded(True)
 
             if selected_id and feat.id == selected_id:

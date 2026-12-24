@@ -14,7 +14,7 @@ from PySide6.QtWidgets import QDockWidget, QMenu
 
 from cad_core.modeling.feature_edit import PreviewResult, kind_of
 from cad_core.modeling.features import PlaneFeature
-from cad_core.modeling.tool_edit import TOOL_KINDS, ToolSession, axis_line, plane_outline
+from cad_core.modeling.tool_edit import PLANE_FIELDS, TOOL_KINDS, ToolSession, axis_line, plane_outline
 from cad_core.tessellation import tessellate_shape
 from ui_desktop.crash_guard import log_handled_exception
 from ui_desktop.tool_panel import ToolPanel
@@ -28,11 +28,13 @@ TOOL_MENU: dict[str, tuple[str, str]] = {
     "circular_pattern": ("Circular Pattern...", "Choose what to copy and the axis, or click a round edge"),
     "shell": ("Shell...", "Hollow the part: click the face(s) to leave open and type the wall thickness"),
     "plane": ("Offset Plane...", "Choose a plane or click a flat face, and type the offset"),
+    "text": ("Text...", "Click a flat face and type the text: raised letters, or cut into the part"),
 }
 #: What a tool picks on the model: "auto" (edges and faces), "face" or "edge"
-PICK_MODES = {"measure": "auto", "mirror": "face", "linear_pattern": "edge", "circular_pattern": "edge", "shell": "face", "plane": "face"}
+PICK_MODES = {"measure": "auto", "mirror": "face", "linear_pattern": "edge", "circular_pattern": "edge", "shell": "face", "plane": "face",
+              "text": "face"}
 #: Tools that need a body to start
-NEED_BODY = ("measure", "mirror", "linear_pattern", "circular_pattern", "shell")
+NEED_BODY = ("measure", "mirror", "linear_pattern", "circular_pattern", "shell", "text")
 
 
 class ToolModeMixin:
@@ -55,6 +57,7 @@ class ToolModeMixin:
         self.tool_panel.cancel_requested.connect(self.cancel_tool)
         self.tool_panel.remove_pick_requested.connect(self.remove_tool_pick)
         self.tool_panel.clear_picks_requested.connect(self.clear_tool_picks)
+        self.tool_panel.center_requested.connect(self.center_tool_text)
 
     def _add_tool_actions(self, menu: QMenu) -> None:
         """The tools in the Solid menu."""
@@ -186,7 +189,8 @@ class ToolModeMixin:
         return lines + ([axis_line(session, *axis)] if axis is not None else [])
 
     def _tool_plane_lines(self) -> list[np.ndarray]:
-        plane = self.tool_session.used_plane() if self.tool_session is not None else None
+        session = self.tool_session
+        plane = session.used_plane() if session is not None and session.kind in PLANE_FIELDS else None
         return [] if plane is None else [plane_outline(plane, self.tool_session.last_preview.shape)]
 
     def update_tool_preview(self) -> PreviewResult | None:
@@ -237,8 +241,23 @@ class ToolModeMixin:
             if sel.kind == "edge":
                 session.click_edge(sel.entity_id)
             else:
-                session.click_face(sel.entity_id)
+                session.click_face(sel.entity_id, sel.world_mm)
         except (ValueError, IndexError) as exc:
+            self._status_label.setText(f"{session.feature.name}: {exc}")
+            return
+        self.tool_panel.refresh_picks(session)
+        self.update_tool_preview()
+        if session.kind == "text" and not session.feature.text:
+            self.tool_panel.focus_value()  # the click took the focus: typing goes into the box again
+
+    def center_tool_text(self) -> None:
+        """"Middle of the Face" of a text."""
+        session = self.tool_session
+        if session is None:
+            return
+        try:
+            session.center_text()
+        except ValueError as exc:
             self._status_label.setText(f"{session.feature.name}: {exc}")
             return
         self.tool_panel.refresh_picks(session)

@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QPushButton,
@@ -27,6 +28,7 @@ from PySide6.QtWidgets import (
 
 from cad_core.modeling.feature_edit import PreviewResult
 from cad_core.modeling.measure import Measurement
+from cad_core.modeling.text_ops import MAX_CHARACTERS
 from cad_core.modeling.tool_edit import AXIS_KINDS, PLANE_FIELDS, ToolSession
 from cad_core.modeling.tool_features import MAX_COPIES, MIN_COPIES
 from cad_core.units import DocumentUnits, Length, Unit
@@ -45,6 +47,7 @@ class ToolPanel(QWidget):
     cancel_requested = Signal()
     remove_pick_requested = Signal(int)  # row of the pick list
     clear_picks_requested = Signal()
+    center_requested = Signal()  # a text: to the middle of its face
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -99,6 +102,18 @@ class ToolPanel(QWidget):
     # -- rows -------------------------------------------------------------------------------------------------------
 
     def _build_rows(self) -> None:
+        self.edit_text = QLineEdit(self)
+        self.edit_text.setMaxLength(MAX_CHARACTERS)
+        self.edit_text.setPlaceholderText("For example M3")
+        self.edit_text.setToolTip("One line. The font comes with the program")
+        self.edit_text.textChanged.connect(lambda *_: self._touch("text"))
+        self._add_row("text", "Text:", self.edit_text)
+        self.cmb_cut = QComboBox(self)
+        self.cmb_cut.addItem("Raised", False)
+        self.cmb_cut.addItem("Cut into the part", True)
+        self.cmb_cut.currentIndexChanged.connect(self._on_cut_chosen)
+        self._add_row("cut", "Letters:", self.cmb_cut)
+
         self.source_list = QListWidget(self)
         self.source_list.setMaximumHeight(130)
         self.source_list.setToolTip("Tick the features to copy, or Whole body")
@@ -126,6 +141,22 @@ class ToolPanel(QWidget):
         self._add_length("spacing", "Spacing:", "From one to the next")
         self._add_length("thickness", "Wall thickness:", "Measured to the inside: the outside stays as it is")
         self._add_length("offset", "Offset:", "Away from the face or plane; a negative number goes the other way")
+        self._add_length("height", "Letter height:", "Of a capital letter")
+        self._add_length("depth", "Stands out:", "How far the letters stand out of the face, or go into it")
+        where = "The middle of the text on its face, counted like in a sketch on that face"
+        self._add_length("x", "Position X:", where)
+        self._add_length("y", "Position Y:", where)
+        self.btn_center = QPushButton("Middle of the Face", self)
+        self.btn_center.clicked.connect(self.center_requested.emit)
+        self._add_row("center", "", self.btn_center)
+        self.spin_turn = QDoubleSpinBox(self)
+        self.spin_turn.setDecimals(2)
+        self.spin_turn.setRange(-360.0, 360.0)
+        self.spin_turn.setSingleStep(15.0)
+        self.spin_turn.setSuffix(" deg")
+        self.spin_turn.setToolTip("Turns the text about its middle, against the clock")
+        self.spin_turn.valueChanged.connect(lambda *_: self._touch("turn"))
+        self._add_row("turn", "Turned by:", self.spin_turn)
         self.spin_angle = QDoubleSpinBox(self)
         self.spin_angle.setDecimals(2)
         self.spin_angle.setRange(0.01, 360.0)
@@ -242,6 +273,36 @@ class ToolPanel(QWidget):
         self.show_plane(session)
         self._load_length("offset", session.feature.offset, lowest_mm=-100000.0)
 
+    def _load_text(self, session: ToolSession) -> None:
+        f = session.feature
+        self._show_rows("text", "cut", "height", "depth", "x", "y", "center", "turn")
+        self.edit_text.setText(f.text)
+        self.cmb_cut.setCurrentIndex(self.cmb_cut.findData(f.cut))
+        self._label_depth()
+        self._load_length("height", f.height)
+        self._load_length("depth", f.depth)
+        self.spin_turn.setValue(f.angle.degrees)
+        self.show_place(session)
+
+    def show_place(self, session: ToolSession) -> None:
+        """Where the text is now (after a click on the face). There is no place before the first click."""
+        was, self._loading = self._loading, True
+        try:
+            f = session.feature
+            for key, value in (("x", f.x), ("y", f.y)):
+                self._load_length(key, value, lowest_mm=-100000.0)
+                self.spins[key].setEnabled(f.face is not None)
+            self.btn_center.setEnabled(f.face is not None)
+        finally:
+            self._loading = was
+
+    def _label_depth(self) -> None:
+        self.form.labelForField(self.spins["depth"]).setText("Depth:" if self.cmb_cut.currentData() else "Stands out:")
+
+    def _on_cut_chosen(self, *_: Any) -> None:
+        self._label_depth()
+        self._touch("cut")
+
     def show_axis(self, session: ToolSession) -> None:
         """The axis list with the session's axis selected (after a click on an edge)."""
         was, self._loading = self._loading, True
@@ -313,6 +374,9 @@ class ToolPanel(QWidget):
         elif self.kind in AXIS_KINDS:
             self._touched.discard("axis")
             self.show_axis(session)
+        elif self.kind == "text":
+            self._touched -= {"x", "y"}
+            self.show_place(session)
 
     def show_picks(self, session: ToolSession) -> None:
         """The pick list (after a click)."""
@@ -348,6 +412,12 @@ class ToolPanel(QWidget):
             out["count"] = self.spin_count.value()
         if "angle" in self._touched:
             out["angle"] = self.spin_angle.value()
+        if "text" in self._touched:
+            out["text"] = self.edit_text.text()
+        if "cut" in self._touched:
+            out["cut"] = bool(self.cmb_cut.currentData())
+        if "turn" in self._touched:
+            out["angle"] = self.spin_turn.value()
         for key, spin in self.spins.items():
             if key in self._touched:
                 out[key] = Length.from_value(spin.value(), self._units.display_unit).mm
@@ -367,16 +437,16 @@ class ToolPanel(QWidget):
         self.btn_ok.setEnabled(result.ok)
 
     def focus_value(self) -> None:
-        """The tool's main number takes the focus, its text selected."""
+        """The tool's main number (or the text) takes the focus, selected."""
         spin = {"linear_pattern": self.spin_count, "circular_pattern": self.spin_count,
-                "shell": self.spins["thickness"], "plane": self.spins["offset"]}.get(self.kind)
+                "shell": self.spins["thickness"], "plane": self.spins["offset"], "text": self.edit_text}.get(self.kind)
         if spin is not None:
             spin.setFocus(Qt.FocusReason.OtherFocusReason)
             spin.selectAll()
 
     def flush_edits(self) -> None:
         """Read text still being typed in the number fields (Enter = OK reads the typed value)."""
-        for spin in (self.spin_count, self.spin_angle, *self.spins.values()):
+        for spin in (self.spin_count, self.spin_angle, self.spin_turn, *self.spins.values()):
             spin.interpretText()
 
     @property
