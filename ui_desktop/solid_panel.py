@@ -46,6 +46,8 @@ from cad_core.modeling.features import (
 )
 from cad_core.modeling.hole_standards import FITS, SIZES
 from cad_core.units import DocumentUnits, Length, Unit
+from ui_desktop.theme import main_button
+from ui_desktop.window_layout import scrolling
 
 PREVIEW_DEBOUNCE_MS = 120
 
@@ -98,17 +100,17 @@ class SolidFeaturePanel(QWidget):
         self.title_label = QLabel("<b>Extrude</b>", self)
         layout.addWidget(self.title_label)
         self.sketch_label = QLabel("", self)
-        self.sketch_label.setStyleSheet("color:#9AA5B1;")
+        self.sketch_label.setStyleSheet("color:#A3AEBD;")
         layout.addWidget(self.sketch_label)
         self.note_label = QLabel("", self)  # e.g. "Suppressed: kept suppressed on OK"
         self.note_label.setWordWrap(True)
-        self.note_label.setStyleSheet("color:#9AA5B1; font-style:italic;")
+        self.note_label.setStyleSheet("color:#A3AEBD; font-style:italic;")
         layout.addWidget(self.note_label)
 
         form_host = QWidget(self)
         self.form = QFormLayout(form_host)
         self.form.setContentsMargins(0, 4, 0, 4)
-        layout.addWidget(form_host)
+        layout.addWidget(scrolling(form_host), 1)  # OK and Cancel stay in sight
 
         # Extrude rows
         self.cmb_extent = QComboBox(self)
@@ -176,7 +178,7 @@ class SolidFeaturePanel(QWidget):
         self.form.addRow("Fit:", self.cmb_fit)
         self.custom_label = QLabel("", self)
         self.custom_label.setWordWrap(True)
-        self.custom_label.setStyleSheet("color:#E8D58A; font-style:italic;")
+        self.custom_label.setStyleSheet("color:#A3AEBD; font-style:italic;")
         self.form.addRow("", self.custom_label)
         self.hole_spins: dict[str, QDoubleSpinBox] = {}
         for key, label in (("diameter", "Diameter:"),):
@@ -248,27 +250,26 @@ class SolidFeaturePanel(QWidget):
         ev.addLayout(eb)
         self.edge_hint_label = QLabel(EDGE_HINT, edges_row)
         self.edge_hint_label.setWordWrap(True)
-        self.edge_hint_label.setStyleSheet("color:#9AA5B1;")
+        self.edge_hint_label.setStyleSheet("color:#A3AEBD;")
         ev.addWidget(self.edge_hint_label)
         self.edges_row = edges_row
         self.form.addRow("Edges:", edges_row)
 
         self.error_label = QLabel("", self)
         self.error_label.setWordWrap(True)
-        self.error_label.setStyleSheet("color:#EF5350; font-weight:600;")
+        self.error_label.setStyleSheet("color:#F0706A; font-weight:600;")
         layout.addWidget(self.error_label)
         self.warning_label = QLabel("", self)
         self.warning_label.setWordWrap(True)
-        self.warning_label.setStyleSheet("color:#FFB74D;")
+        self.warning_label.setStyleSheet("color:#F2B457;")
         layout.addWidget(self.warning_label)
         self.hint_label = QLabel("Enter = OK, Esc = Cancel", self)
-        self.hint_label.setStyleSheet("color:#E8D58A;")
+        self.hint_label.setStyleSheet("color:#A3AEBD;")
         self.hint_label.setWordWrap(True)
         layout.addWidget(self.hint_label)
-        layout.addStretch(1)
 
         row = QHBoxLayout()
-        self.btn_ok = QPushButton("OK", self)
+        self.btn_ok = main_button(QPushButton("OK", self))
         self.btn_ok.clicked.connect(self.ok_requested.emit)
         self.btn_cancel = QPushButton("Cancel", self)
         self.btn_cancel.clicked.connect(self.cancel_requested.emit)

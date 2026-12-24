@@ -14,7 +14,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QPushButton,
-    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -44,6 +43,8 @@ from cad_core.modeling.operations import EdgeInfo, FaceInfo
 from cad_core.modeling.sizes import followed
 from cad_core.modeling.tool_edit import TOOL_KINDS
 from cad_core.units import Angle, DocumentUnits, Length
+from ui_desktop.theme import main_button
+from ui_desktop.window_layout import scrolling
 
 
 #: Readable extent names (Phase 3B)
@@ -55,8 +56,23 @@ EXTENT_TEXT = {
 }
 
 
+#: What a face or an edge is called, by the kind of its surface or curve
+FACE_WORDS = {"Plane": "Flat face", "Cylinder": "Round face", "Cone": "Cone", "Sphere": "Ball", "Torus": "Rounded face"}
+EDGE_WORDS = {"Line": "Straight edge", "Circle/Arc": "Round edge", "Ellipse": "Oval edge"}
+_DIRECTIONS = {(1, 0, 0): "right (+X)", (-1, 0, 0): "left (-X)", (0, 1, 0): "back (+Y)", (0, -1, 0): "front (-Y)", (0, 0, 1): "up (+Z)", (0, 0, -1): "down (-Z)"}
+
+
+def _direction_words(normal: tuple[float, float, float]) -> str:
+    """"up (+Z)", or the numbers of a slanted direction."""
+    x, y, z = normal
+    exact = tuple(round(v) for v in normal)
+    if max(abs(a - b) for a, b in zip(normal, exact)) < 1e-6 and exact in _DIRECTIONS:
+        return _DIRECTIONS[exact]
+    return f"slanted ({x:.3f}, {y:.3f}, {z:.3f})"
+
+
 class PropertyInspectorWidget(QWidget):
-    """Parametric feature editor + analytical B-Rep face/edge geometry inspector."""
+    """The sizes of the selected step, and what the selected face or edge of the part measures."""
 
     feature_modified = Signal()
     add_fillet_on_edge_requested = Signal(int, float)  # edge_index, radius_mm
@@ -75,19 +91,15 @@ class PropertyInspectorWidget(QWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(4, 4, 4, 4)
 
-        scroll = QScrollArea(self)
-        scroll.setWidgetResizable(True)
-        outer.addWidget(scroll)
-
         container = QWidget()
-        scroll.setWidget(container)
+        outer.addWidget(scrolling(container))
         self._root_layout = QVBoxLayout(container)
         self._root_layout.setSpacing(10)
 
         # Card 1: Parametric Feature & Dimension Editor
-        self._feat_group = QGroupBox("Feature && Dimension Parameters", container)
+        self._feat_group = QGroupBox("Selected step", container)
         feat_vbox = QVBoxLayout(self._feat_group)
-        self._feat_header = QLabel("Select a feature in the Feature Tree.", self._feat_group)
+        self._feat_header = QLabel("Click a step in Feature History to see its sizes.", self._feat_group)
         self._feat_header.setWordWrap(True)
         feat_vbox.addWidget(self._feat_header)
 
@@ -96,17 +108,17 @@ class PropertyInspectorWidget(QWidget):
         self._form_layout.setContentsMargins(0, 4, 0, 4)
         feat_vbox.addWidget(self._form_widget)
 
-        self._apply_btn = QPushButton("Apply && Rebuild", self._feat_group)
+        self._apply_btn = main_button(QPushButton("Apply", self._feat_group))
         self._apply_btn.setEnabled(False)
         self._apply_btn.clicked.connect(self._on_apply_clicked)
         feat_vbox.addWidget(self._apply_btn)
         self._root_layout.addWidget(self._feat_group)
 
         # Card 2: Selected Face / Edge B-Rep Inspector
-        self._sel_group = QGroupBox("Selected B-Rep Geometry", container)
+        self._sel_group = QGroupBox("Selected face or edge", container)
         sel_vbox = QVBoxLayout(self._sel_group)
         self._sel_form = QFormLayout()
-        self._sel_placeholder = QLabel("Click a face or edge in the 3D viewport.", self._sel_group)
+        self._sel_placeholder = QLabel("Click a face or an edge of the part.", self._sel_group)
         self._sel_placeholder.setWordWrap(True)
         sel_vbox.addWidget(self._sel_placeholder)
         sel_vbox.addLayout(self._sel_form)
@@ -126,8 +138,8 @@ class PropertyInspectorWidget(QWidget):
         ea_layout.addLayout(row1)
 
         row2 = QHBoxLayout()
-        self._btn_edge_fillet = QPushButton("Add Fillet on Edge", self._edge_action_box)
-        self._btn_edge_chamfer = QPushButton("Add Chamfer on Edge", self._edge_action_box)
+        self._btn_edge_fillet = QPushButton("Round It (Fillet)", self._edge_action_box)
+        self._btn_edge_chamfer = QPushButton("Bevel It (Chamfer)", self._edge_action_box)
         self._btn_edge_fillet.clicked.connect(self._on_add_fillet)
         self._btn_edge_chamfer.clicked.connect(self._on_add_chamfer)
         row2.addWidget(self._btn_edge_fillet)
@@ -158,17 +170,17 @@ class PropertyInspectorWidget(QWidget):
         self._clear_form(self._form_layout)
 
         if feature is None:
-            self._feat_header.setText("Select a feature in the Feature Tree.")
+            self._feat_header.setText("Click a step in Feature History to see its sizes.")
             self._apply_btn.setEnabled(False)
             return
 
-        self._feat_header.setText(f"<b>{feature.name}</b> <span style='color:#9AA5B1;'>({feature.id})</span>")
+        self._feat_header.setText(f"<b>{feature.name}</b>")
         self._apply_btn.setEnabled(True)
 
         # Common Suppressed checkbox
         chk_sup = QCheckBox(self._form_widget)
         chk_sup.setChecked(feature.suppressed)
-        self._form_layout.addRow("Suppressed:", chk_sup)
+        self._form_layout.addRow("Switched off:", chk_sup)
         self._apply_callbacks.append(lambda f=feature, c=chk_sup: setattr(f, "suppressed", c.isChecked()))
         self._add_build_status_row(doc, feature)
         formulas = [f"{label} = {formula}" for _ref, label, formula in followed(doc, feature.id)]
@@ -219,10 +231,10 @@ class PropertyInspectorWidget(QWidget):
         if not st.success:
             # a failure caused by e.g. a lost face link carries the reason in the warning
             lbl = QLabel(st.message + (f" ({warning})" if warning else ""), self._form_widget)
-            lbl.setStyleSheet("color:#EF5350; font-weight:600;")
+            lbl.setStyleSheet("color:#F0706A; font-weight:600;")
         elif warning:
             lbl = QLabel(f"Warning: {warning}", self._form_widget)
-            lbl.setStyleSheet("color:#FFB74D;")
+            lbl.setStyleSheet("color:#F2B457;")
         else:
             return
         lbl.setWordWrap(True)
@@ -239,9 +251,9 @@ class PropertyInspectorWidget(QWidget):
         ]
         if texts:
             lbl = QLabel("\n".join(texts), self._form_widget)
-            lbl.setStyleSheet("color:#FFB74D;")
+            lbl.setStyleSheet("color:#F2B457;")
             lbl.setWordWrap(True)
-            self._form_layout.addRow("Other rows:", lbl)
+            self._form_layout.addRow("Other steps:", lbl)
 
     def _build_sketch_fields(self, feat: SketchFeature) -> None:
         self._form_layout.addRow("Plane:", QLabel(feat.plane.name, self._form_widget))
@@ -256,7 +268,7 @@ class PropertyInspectorWidget(QWidget):
             self._form_layout.addRow("On plane:" if on_plane else "On face:", face_lbl)
         dims = feat.sketch.get_named_dimensions()
         if not dims:
-            self._form_layout.addRow("Dimensions:", QLabel("(No named dimensions)", self._form_widget))
+            self._form_layout.addRow("Dimensions:", QLabel("All sizes are in the Sizes panel.", self._form_widget))
             return
 
         for dim in dims:
@@ -424,7 +436,7 @@ class PropertyInspectorWidget(QWidget):
                 self._form_layout.addRow("", labels)
             hint = QLabel("Double-click in Feature History to pick other edges.", self._form_widget)
             hint.setWordWrap(True)
-            hint.setStyleSheet("color:#9AA5B1; font-style:italic;")
+            hint.setStyleSheet("color:#A3AEBD; font-style:italic;")
             self._form_layout.addRow("", hint)
             return
         self._form_layout.addRow("Selector:", QLabel(feat.edge_selector.value, self._form_widget))
@@ -438,7 +450,7 @@ class PropertyInspectorWidget(QWidget):
             self._form_layout.addRow(f"{row.label}:", QLabel(row.format(self._units), self._form_widget))
         hint = QLabel("Double-click it in Feature History to edit it.", self._form_widget)
         hint.setWordWrap(True)
-        hint.setStyleSheet("color:#9AA5B1; font-style:italic;")
+        hint.setStyleSheet("color:#A3AEBD; font-style:italic;")
         self._form_layout.addRow("", hint)
 
     def _build_hole_fields(self, feat: HoleFeature) -> None:
@@ -474,7 +486,7 @@ class PropertyInspectorWidget(QWidget):
             self._form_layout.addRow("Countersink:", QLabel(text, self._form_widget))
         hint = QLabel("Double-click the hole in Feature History to edit it.", self._form_widget)
         hint.setWordWrap(True)
-        hint.setStyleSheet("color:#9AA5B1; font-style:italic;")
+        hint.setStyleSheet("color:#A3AEBD; font-style:italic;")
         self._form_layout.addRow("", hint)
 
     @staticmethod
@@ -498,7 +510,7 @@ class PropertyInspectorWidget(QWidget):
         for op in BooleanOp:
             cmb_op.addItem(op.value, op.value)
         cmb_op.setCurrentIndex(cmb_op.findData(feat.op.value))
-        self._form_layout.addRow("Boolean Op:", cmb_op)
+        self._form_layout.addRow("How:", cmb_op)
         self._form_layout.addRow("Target:", QLabel(feat.target_body, self._form_widget))
         self._form_layout.addRow("Tool:", QLabel(feat.tool_body, self._form_widget))
         self._apply_callbacks.append(lambda: setattr(feat, "op", BooleanOp(cmb_op.currentData())))
@@ -516,15 +528,13 @@ class PropertyInspectorWidget(QWidget):
         cx, cy, cz = (units.to_display(c) for c in info.centroid_mm)
         suf = units.display_unit.value
 
-        self._sel_form.addRow("Selection:", QLabel(f"Face #{info.face_index}", self._sel_group))
-        self._sel_form.addRow("Surface:", QLabel(info.surface_type, self._sel_group))
-        self._sel_form.addRow("Area:", QLabel(f"{area_disp:.3f} {units.area_suffix()}", self._sel_group))
+        self._sel_form.addRow("Selection:", QLabel(FACE_WORDS.get(info.surface_type, "Curved face"), self._sel_group))
+        self._sel_form.addRow("Area:", QLabel(f"{area_disp:.3f} {units.area_suffix().replace('^2', '²')}", self._sel_group))
         if info.radius_mm is not None:
             self._sel_form.addRow("Radius:", QLabel(units.format_length(info.radius_mm), self._sel_group))
         if info.normal is not None:
-            nx, ny, nz = info.normal
-            self._sel_form.addRow("Normal:", QLabel(f"({nx:.3f}, {ny:.3f}, {nz:.3f})", self._sel_group))
-        self._sel_form.addRow("Centroid:", QLabel(f"({cx:.2f}, {cy:.2f}, {cz:.2f}) {suf}", self._sel_group))
+            self._sel_form.addRow("Faces:", QLabel(_direction_words(info.normal), self._sel_group))
+        self._sel_form.addRow("Middle:", QLabel(f"({cx:.2f}, {cy:.2f}, {cz:.2f}) {suf}", self._sel_group))
 
     def show_edge_info(self, info: EdgeInfo, units: DocumentUnits) -> None:
         self._units = units
@@ -538,8 +548,7 @@ class PropertyInspectorWidget(QWidget):
         sx, sy, sz = (units.to_display(c) for c in info.start_mm)
         ex, ey, ez = (units.to_display(c) for c in info.end_mm)
 
-        self._sel_form.addRow("Selection:", QLabel(f"Edge #{info.edge_index}", self._sel_group))
-        self._sel_form.addRow("Curve:", QLabel(info.curve_type, self._sel_group))
+        self._sel_form.addRow("Selection:", QLabel(EDGE_WORDS.get(info.curve_type, "Curved edge"), self._sel_group))
         self._sel_form.addRow("Length:", QLabel(units.format_length(info.length_mm), self._sel_group))
         if info.radius_mm is not None:
             self._sel_form.addRow("Radius:", QLabel(units.format_length(info.radius_mm), self._sel_group))

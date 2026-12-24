@@ -449,7 +449,7 @@ def test_new_extrude_modes_set_fields_and_report_cleanly():
     assert win.viewport.preview_operation == "cut"
     assert _volume(win) == pytest.approx(8000 - 400, rel=1e-6)
     assert win.commit_solid_feature() == "ext_2"
-    assert win.feature_tree.item_for_feature("ext_2").text(0).startswith("[Cut]")
+    assert win.feature_tree.step_text("ext_2")[0] == "Cut"
     win.close()
 
 

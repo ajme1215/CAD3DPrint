@@ -43,7 +43,7 @@ def test_a_thread_from_the_menu_and_edited(win, tmp_path):
     p.btn_ok.click()
     want = 16 * 16 * 6 + thread_volume(thread_form("M8", 0.2, False), 12.0, False)
     assert volume(win) == pytest.approx(want, rel=1e-4)
-    assert win.feature_tree.item_for_feature("thr_1").text(0) == "[Thread] Thread 1"
+    assert win.feature_tree.step_text("thr_1") == ("Thread", "Thread 1")
     assert children(win, "thr_1") == [("M8", "On a rod")]
     check_undo_redo_reload(win, "thr_1", tmp_path)
 

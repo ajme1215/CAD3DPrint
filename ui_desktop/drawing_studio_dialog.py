@@ -89,6 +89,7 @@ from ui_desktop.length_box import LengthBox
 from ui_desktop.local_ai_settings_dialog import LocalAiSettingsDialog
 from ui_desktop.solid_form import BUILD, CANCEL, SolidFormFn, SolidPartDialog
 from ui_desktop.worker_utils import release_worker
+from ui_desktop.theme import main_button
 
 _LOG = logging.getLogger("cad3dprint.drawing_studio")
 
@@ -641,7 +642,6 @@ class BaseDrawingStudioDialog(QDialog):
         self.btn_clear_photos = QPushButton("Clear", top_frame)
         self.btn_clear_photos.clicked.connect(self.clear_photos)
         self.btn_analyze = QPushButton("Analyze Drawing", top_frame)
-        self.btn_analyze.setStyleSheet("background:#2B6CA3; font-weight:600;")
         self.btn_analyze.clicked.connect(self.analyze_loaded_photos)
 
         self.btn_cancel_analysis = QPushButton("Cancel", top_frame)
@@ -839,8 +839,7 @@ class BaseDrawingStudioDialog(QDialog):
         self.btn_load_bp.clicked.connect(self._load_blueprint_dialog)
         self.btn_export_svg = QPushButton("Export 2D SVG...", self)
         self.btn_export_svg.clicked.connect(self._export_svg_dialog)
-        self.btn_build_3d = QPushButton("Send to 3D CAD (Build Part)", self)
-        self.btn_build_3d.setStyleSheet("background:#23754C; border-color:#34A36C; font-weight:600;")
+        self.btn_build_3d = main_button(QPushButton("Send to 3D CAD (Build Part)", self))
         self.btn_build_3d.clicked.connect(lambda: self.send_to_3d(open_in_sketch_mode=False))
         self.btn_build_edit = QPushButton("Send && Edit in Sketch Mode", self)
         self.btn_build_edit.clicked.connect(lambda: self.send_to_3d(open_in_sketch_mode=True))

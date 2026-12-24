@@ -52,7 +52,7 @@ def test_move_from_the_menu_and_edited(win, tmp_path):
     assert low(win) == [0, 0, 0]  # nothing is changed before OK
     p.btn_ok.click()
     assert low(win) == [22, -10, 0] and volume(win) == pytest.approx(8000)
-    assert win.feature_tree.item_for_feature("mv_1").text(0) == "[Move] Move 1"
+    assert win.feature_tree.step_text("mv_1") == ("Move", "Move 1")
     check_undo_redo_reload(win, "mv_1", tmp_path)
 
     open_from_history(win, "mv_1")

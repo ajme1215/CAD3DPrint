@@ -20,6 +20,7 @@ from print_export.better_side import BetterSide, better_side, support_places
 from print_export.print_checks import CannotCheck, Problem, check_part
 from ui_desktop.crash_guard import log_handled_exception
 from ui_desktop.print_check_panel import save_limits
+from ui_desktop.sketch_ui import command_icon
 from ui_desktop.viewport import SelectionInfo
 
 _NO_AREAS, _NO_POINTS = np.zeros((0, 3, 3)), np.zeros((0, 3))
@@ -45,10 +46,10 @@ class StandModeMixin:
         panel.better_requested.connect(self.lay_on_better_side)
 
     def _add_stand_actions(self, menu: QMenu) -> None:
-        self.act_lay_flat = QAction("Lay Flat...", self)
+        self.act_lay_flat = QAction(command_icon("lay_flat"), "Lay Flat...", self)
         self.act_lay_flat.setToolTip("Click the face the part stands on when it is printed. The design does not change")
         self.act_lay_flat.triggered.connect(lambda: self.start_lay_flat())
-        self.act_as_drawn = QAction("Stand as Drawn", self)
+        self.act_as_drawn = QAction(command_icon("as_drawn"), "Stand as Drawn", self)
         self.act_as_drawn.setToolTip("Take Lay Flat back: the part is printed standing as it is drawn")
         self.act_as_drawn.triggered.connect(lambda: self.stand_as_drawn())
         for act in (self.act_lay_flat, self.act_as_drawn):
@@ -56,7 +57,7 @@ class StandModeMixin:
             self._sketch_locked.append(act)
 
     def _add_bed_action(self, menu: QMenu) -> None:
-        self.act_on_bed = QAction("Show on the Printer Bed", self)
+        self.act_on_bed = QAction(command_icon("bed"), "Show on the Printer Bed", self)
         self.act_on_bed.setCheckable(True)
         self.act_on_bed.setToolTip("See the part as it stands on the printer; off shows it where it is drawn")
         self.act_on_bed.toggled.connect(self.show_on_bed)

@@ -136,7 +136,7 @@ def test_hole_from_a_sketch_with_circles_preview_enter_ok_one_undo_step():
     assert win._last_build.metrics.volume_mm3 == pytest.approx(expected, rel=1e-3)
     assert win.doc_history.undo_depth == depth + 1 and win.doc_history.undo_label == "Add Hole 1"
     item = win.feature_tree.item_for_feature("hole_1")
-    assert item.text(0) == "[Hole] Hole 1" and item.toolTip(0) == "Double-click to edit this feature"
+    assert item.text(0) == "Hole 1" and item.toolTip(0) == "Hole: double-click to edit"
 
     win.act_undo.trigger()  # Ctrl+Z
     assert win.document.get_feature("hole_1") is None
@@ -173,7 +173,7 @@ def test_hole_click_placement_on_a_face():
     assert win.hole_picking_face  # still waiting
     win._on_entity_selected(SelectionInfo(kind="face", entity_id=top, display_xy=(1.0, 1.0)))
     assert not win.hole_picking_face and s.placement is not None and s.placement.face_index == top
-    assert p.positions_label.text() == f"On Face #{top}: 0 positions - click to add"
+    assert p.positions_label.text() == "On the face you picked: 0 positions - click to add" and win.feature_session.placement.face_index == top
     assert s.feature.direction == ExtrudeDirection.REVERSE  # into the body
     assert not p.btn_ok.isEnabled() and "where each hole goes" in p.hint_label.text()
 
@@ -184,11 +184,11 @@ def test_hole_click_placement_on_a_face():
         win._on_entity_selected(SelectionInfo(kind="face", entity_id=top, display_xy=xy))
     placed = [s.placement.plane.to_world(np.asarray(uv)) for uv in s.centers_uv()]
     assert np.allclose(placed, [(10, 10, 10), (30, 10, 10), (20, 5, 10)], atol=1e-6)
-    assert p.positions_label.text() == f"On Face #{top}: 3 positions - click to add"
+    assert p.positions_label.text() == "On the face you picked: 3 positions - click to add" and win.feature_session.placement.face_index == top
     # a click on another face only gives a hint
     side = _face_at(shape, -1.0, 0.0)
     win._on_entity_selected(SelectionInfo(kind="face", entity_id=side, display_xy=(5.0, 5.0)))
-    assert len(s.centers_uv()) == 3 and f"click on face #{top}" in win._status_label.text()
+    assert len(s.centers_uv()) == 3 and s.placement.face_index == top and "click on the face you picked" in win._status_label.text()
     p.btn_remove_last.click()
     assert len(s.centers_uv()) == 2 and p.positions_label.text().endswith("2 positions - click to add")
     p.btn_clear_positions.click()
@@ -362,7 +362,7 @@ def test_fillet_edges_by_index_and_by_face_highlight_and_enter_ok():
     assert fil.radius.mm == pytest.approx(2.0)
     assert win._last_build.metrics.volume_mm3 < PLATE_MM3
     assert win.doc_history.undo_depth == depth + 1 and win.doc_history.undo_label == "Add Fillet 1"
-    assert win.feature_tree.item_for_feature("fil_1").text(0) == "[Fillet] Fillet 1"
+    assert win.feature_tree.step_text("fil_1") == ("Fillet", "Fillet 1")
 
     # edit it from the tree: the panel shows its edges, highlighted
     menu = win.feature_tree.context_menu_for(win.feature_tree.item_for_feature("fil_1"))
@@ -530,7 +530,7 @@ def test_hole_in_the_tree_and_inspector():
                                 fit="normal", extent=ExtrudeExtent.THROUGH_ALL))
     win = _window(doc)
     item = win.feature_tree.item_for_feature("hole_1")
-    assert item.text(0) == "[Hole] Hole 1" and item.text(1) == "OK"
+    assert item.text(0) == "Hole 1" and item.data(0, win.feature_tree.WORD_ROLE) == "Hole" and item.text(1) == "OK"
     menu = win.feature_tree.context_menu_for(item)
     assert "Edit Feature..." in [a.text() for a in menu.actions()]
     win.inspector.set_feature(win.document, win.document.get_feature("hole_1"))

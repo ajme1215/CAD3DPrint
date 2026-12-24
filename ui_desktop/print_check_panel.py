@@ -28,6 +28,7 @@ from print_export.better_side import BetterSide
 from print_export.print_checks import Limits, Problem, problem_text
 from sketch_ingest.size_text import short_size
 from ui_desktop.length_box import LengthBox
+from ui_desktop.theme import main_button
 
 ASK = "Not checked yet. Click Check for Printing."
 CHANGED = "The part was changed or is being changed. Click Check for Printing to check it again."
@@ -37,7 +38,7 @@ ABOUT = (
     "Not checked: tapered holes, slots and gaps, how well it sticks to the plate, strength."
 )
 _SETTINGS = "print_checks/"
-_GREY, _AMBER = "#9AA5B1", "#FFB74D"
+_GREY, _AMBER = "#A3AEBD", "#F2B457"
 _SMALLEST_MM = 0.1
 _LIST_HEIGHT = 110  # room for two or three problems, also when the panel has to scroll
 #: The largest value of each limit. A size typed in the wrong unit is no wall limit, and one would take a lot of memory
@@ -88,7 +89,7 @@ class PrintCheckPanel(QWidget):
         scroll.setWidget(inside)
         box = QVBoxLayout(inside)
         box.setContentsMargins(6, 6, 6, 6)
-        self.btn_check = QPushButton("Check for Printing", self)
+        self.btn_check = main_button(QPushButton("Check for Printing", self))
         self.btn_check.clicked.connect(self.check_requested)
         box.addWidget(self.btn_check)
         self.lbl_result = QLabel(ASK, self)

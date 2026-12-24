@@ -57,8 +57,11 @@ from cad_core.sketch.constraints import (
 )
 from cad_core.sketch.editor import SketchEditSession, constraint_references, dimension_value, entity_polyline
 from cad_core.sketch.tool_state import HudView, PreviewState
+from cad_core.modeling.sizes import plain_dimension_name
 from cad_core.units import DocumentUnits, Length, MM_PER_INCH, Unit
 from ui_desktop.viewport import fill_polyline_polydata
+from ui_desktop.theme import main_button
+from ui_desktop.window_layout import scrolling
 
 COLOR_CONSTRAINED = (0.40, 0.80, 0.45)
 COLOR_FREE = (0.35, 0.78, 1.00)
@@ -398,6 +401,14 @@ class SketchOverlay:
         self._plane = None
 
 
+FULLY_SET = "Fully set: nothing can move"
+
+
+def free_text(count: int) -> str:
+    """How many sizes and positions of the sketch are still open."""
+    return FULLY_SET if count == 0 else f"Still free: {count} size{'' if count == 1 else 's'} or position{'' if count == 1 else 's'}"
+
+
 class SketchPanel(QWidget):
     """Right-dock panel shown while sketching."""
 
@@ -408,32 +419,36 @@ class SketchPanel(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(6, 6, 6, 6)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 6)
+        inside = QWidget(self)
+        outer.addWidget(scrolling(inside), 1)  # the buttons below stay in sight
+        layout = QVBoxLayout(inside)
+        layout.setContentsMargins(6, 6, 6, 0)
         self.title_label = QLabel("<b>Sketch</b>", self)
         layout.addWidget(self.title_label)
         self.plane_label = QLabel("", self)
-        self.plane_label.setStyleSheet("color:#9AA5B1;")
+        self.plane_label.setStyleSheet("color:#A3AEBD;")
         layout.addWidget(self.plane_label)
-        self.dof_label = QLabel("DOF remaining: 0", self)
+        self.dof_label = QLabel(FULLY_SET, self)
         self.dof_label.setStyleSheet("font-size:11pt; font-weight:600;")
         layout.addWidget(self.dof_label)
         self.status_label = QLabel("", self)
         self.status_label.setWordWrap(True)
         layout.addWidget(self.status_label)
         legend = QLabel(
-            "<span style='color:#66CC73;'>&#9632; fully constrained</span> &nbsp; "
-            "<span style='color:#59C7FF;'>&#9632; under-constrained</span> &nbsp; "
-            "<span style='color:#8C94A3;'>&#9632; construction</span>",
+            "<span style='color:#6CCB7F;'>&#9632; fixed</span> &nbsp; "
+            "<span style='color:#59C7FF;'>&#9632; can still move</span> &nbsp; "
+            "<span style='color:#8C94A3;'>&#9632; helper line</span>",
             self,
         )
         layout.addWidget(legend)
         self.prompt_label = QLabel("", self)
         self.prompt_label.setWordWrap(True)
-        self.prompt_label.setStyleSheet("color:#E8D58A;")
+        self.prompt_label.setStyleSheet("color:#A3AEBD;")
         layout.addWidget(self.prompt_label)
 
-        layout.addWidget(QLabel("Dimensions (edit a value to drive the sketch):", self))
+        layout.addWidget(QLabel("Dimensions (type a value to change the sketch):", self))
         self.table = QTableWidget(0, 3, self)
         self.table.setHorizontalHeaderLabels(["Name", "Type", "Value"])
         self.table.verticalHeader().setVisible(False)
@@ -441,14 +456,18 @@ class SketchPanel(QWidget):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.table.itemChanged.connect(self._on_item_changed)
+        self.table.setMinimumHeight(110)
         layout.addWidget(self.table, 1)
 
+        layout = QVBoxLayout()
+        layout.setContentsMargins(6, 0, 6, 0)
+        outer.addLayout(layout)
         self.btn_delete_dim = QPushButton("Delete Dimension", self)
         self.btn_delete_dim.clicked.connect(self._on_delete_dim)
         layout.addWidget(self.btn_delete_dim)
 
         row = QHBoxLayout()
-        self.btn_finish = QPushButton("Finish Sketch", self)
+        self.btn_finish = main_button(QPushButton("Finish Sketch", self))
         self.btn_finish.clicked.connect(self.finish_requested.emit)
         self.btn_cancel = QPushButton("Cancel Sketch", self)
         self.btn_cancel.clicked.connect(self.cancel_requested.emit)
@@ -465,9 +484,9 @@ class SketchPanel(QWidget):
         dof = session.dof_analysis()
         self.title_label.setText(f"<b>{title}</b>")
         self.plane_label.setText(f"Plane: {session.plane.name}")
-        self.dof_label.setText(f"DOF remaining: {dof.dof}")
+        self.dof_label.setText(free_text(dof.dof))
         self.dof_label.setStyleSheet(
-            "font-size:11pt; font-weight:600; color:%s;" % ("#66CC73" if dof.dof == 0 else "#59C7FF")
+            "font-size:11pt; font-weight:600; color:%s;" % ("#6CCB7F" if dof.dof == 0 else "#59C7FF")
         )
         if status:
             self.status_label.setText(status)
@@ -477,7 +496,7 @@ class SketchPanel(QWidget):
             self.table.setRowCount(len(dims))
             for r, c in enumerate(dims):
                 formula = (formulas or {}).get(c.id, "")
-                name_it = QTableWidgetItem((getattr(c, "name", None) or c.id) + (f" = {formula}" if formula else ""))
+                name_it = QTableWidgetItem((getattr(c, "name", None) or plain_dimension_name(c)) + (f" = {formula}" if formula else ""))
                 if formula:
                     name_it.setToolTip(f"Follows {formula}. A number typed here ends the formula; change it in the Sizes panel")
                 name_it.setFlags(name_it.flags() & ~Qt.ItemFlag.ItemIsEditable)
@@ -499,7 +518,7 @@ class SketchPanel(QWidget):
             self._loading = False
 
     def set_status_error(self, error: bool) -> None:
-        self.status_label.setStyleSheet("color:#EF5350; font-weight:600;" if error else "")
+        self.status_label.setStyleSheet("color:#F0706A; font-weight:600;" if error else "")
 
     def set_prompt(self, text: str) -> None:
         self.prompt_label.setText(text)

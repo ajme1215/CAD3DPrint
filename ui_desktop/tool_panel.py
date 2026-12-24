@@ -21,7 +21,6 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QPushButton,
-    QScrollArea,
     QSpinBox,
     QVBoxLayout,
     QWidget,
@@ -35,6 +34,8 @@ from cad_core.modeling.tool_edit import AXIS_KINDS, PLANE_FIELDS, ToolSession
 from cad_core.modeling.tool_features import MAX_COPIES, MIN_COPIES
 from cad_core.units import DocumentUnits, Length, Unit
 from ui_desktop.solid_panel import PREVIEW_DEBOUNCE_MS
+from ui_desktop.theme import main_button
+from ui_desktop.window_layout import scrolling
 
 SLOW_PREVIEW_MS = 500
 
@@ -66,36 +67,31 @@ class ToolPanel(QWidget):
         layout.addWidget(self.title_label)
         self.note_label = QLabel("", self)
         self.note_label.setWordWrap(True)
-        self.note_label.setStyleSheet("color:#9AA5B1; font-style:italic;")
+        self.note_label.setStyleSheet("color:#A3AEBD; font-style:italic;")
         layout.addWidget(self.note_label)
 
         host = QWidget(self)
         self.form = QFormLayout(host)
         self.form.setContentsMargins(0, 4, 0, 4)
         # The rows of all tools together are taller than a screen: only they scroll, OK and Cancel stay in sight
-        scroll = QScrollArea(self)
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll.setWidget(host)
-        layout.addWidget(scroll, 1)
+        layout.addWidget(scrolling(host), 1)
         self._rows: dict[str, QWidget] = {}
         self._build_rows()
 
         self.error_label = QLabel("", self)
         self.error_label.setWordWrap(True)
-        self.error_label.setStyleSheet("color:#EF5350; font-weight:600;")
+        self.error_label.setStyleSheet("color:#F0706A; font-weight:600;")
         layout.addWidget(self.error_label)
         self.warning_label = QLabel("", self)
         self.warning_label.setWordWrap(True)
-        self.warning_label.setStyleSheet("color:#FFB74D;")
+        self.warning_label.setStyleSheet("color:#F2B457;")
         layout.addWidget(self.warning_label)
         self.hint_label = QLabel(KEYS_HINT, self)
         self.hint_label.setWordWrap(True)
-        self.hint_label.setStyleSheet("color:#E8D58A;")
+        self.hint_label.setStyleSheet("color:#A3AEBD;")
         layout.addWidget(self.hint_label)
         buttons = QHBoxLayout()
-        self.btn_ok = QPushButton("OK", self)
+        self.btn_ok = main_button(QPushButton("OK", self))
         self.btn_ok.clicked.connect(self.ok_requested.emit)
         self.btn_cancel = QPushButton("Cancel", self)
         self.btn_cancel.clicked.connect(self.cancel_requested.emit)

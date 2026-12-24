@@ -77,6 +77,7 @@ from sketch_ingest.editing import (
     step_snaps_to_endpoints,
 )
 from ui_desktop.length_box import LengthBox
+from ui_desktop.theme import main_button
 
 
 _ACTIVE_THREADS: set[QThread] = set()
@@ -913,7 +914,7 @@ class SketchImportDialog(QDialog):
         self._btn_edit_sketch.setToolTip("Build the part, then open the imported sketch in the main sketcher")
         self._btn_edit_sketch.setEnabled(False)
         self._btn_edit_sketch.clicked.connect(self._on_edit_in_sketch_mode)
-        self._btn_generate = QPushButton("Generate 3D Model", self)
+        self._btn_generate = main_button(QPushButton("Generate 3D Model", self))
         self._btn_generate.setEnabled(False)
         self._btn_generate.clicked.connect(self._on_generate_3d)
         bottom_row.addWidget(btn_cancel)
@@ -2132,7 +2133,7 @@ class SketchImportDialog(QDialog):
 
         self._start_worker(
             _run_build,
-            status_text="Solving sketch & building 3D B-Rep solid...",
+            status_text="Solving sketch & building the solid...",
             on_ok=_on_ok,
             on_err=_on_err,
         )

@@ -49,10 +49,11 @@ from sketch_ingest.solid_parts import (
     slope_hint,
     whole_length,
 )
+from ui_desktop.theme import main_button
 
 BUILD, FLAT, CANCEL = "build", "flat", "cancel"
 
-_GREY, _AMBER, _RED = "#9FB0C4", "#E8B04B", "#F06464"
+_GREY, _AMBER, _RED = "#A3AEBD", "#F2B457", "#F0706A"
 
 
 def _side_across(key: str) -> str:
@@ -234,8 +235,7 @@ class SolidPartDialog(QDialog):
         side.addWidget(self.lbl_problem)
         buttons = QHBoxLayout()
         buttons.addStretch(1)
-        self.btn_build = QPushButton(self)
-        self.btn_build.setStyleSheet("QPushButton:enabled { background:#23754C; font-weight:600; }")
+        self.btn_build = main_button(QPushButton(self))
         self.btn_build.clicked.connect(self._on_build)
         self.btn_cancel = QPushButton("Cancel", self)
         self.btn_cancel.clicked.connect(self.reject)

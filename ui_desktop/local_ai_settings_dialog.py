@@ -50,6 +50,7 @@ from sketch_ingest.local_ai import (
     recommend_model_tier,
 )
 from ui_desktop.worker_utils import release_worker
+from ui_desktop.theme import main_button
 
 _LOG = logging.getLogger("cad3dprint.local_ai_settings")
 
@@ -243,7 +244,7 @@ class LocalAiSettingsDialog(QDialog):
         dl_box = QGroupBox("Setup && SHA-256 Verification", self)
         dl_vbox = QVBoxLayout(dl_box)
         btn_row = QHBoxLayout()
-        self.btn_download = QPushButton("Download / Setup Selected Model", dl_box)
+        self.btn_download = main_button(QPushButton("Download / Setup Selected Model", dl_box))
         self.btn_download.clicked.connect(self.start_download)
         self.btn_cancel_download = QPushButton("Cancel Download", dl_box)
         self.btn_cancel_download.setEnabled(False)

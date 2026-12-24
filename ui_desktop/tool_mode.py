@@ -17,6 +17,7 @@ from cad_core.modeling.features import PlaneFeature
 from cad_core.modeling.tool_edit import PLANE_FIELDS, TOOL_KINDS, ToolSession, axis_line, plane_outline
 from cad_core.tessellation import tessellate_shape
 from ui_desktop.crash_guard import log_handled_exception
+from ui_desktop.sketch_ui import command_icon
 from ui_desktop.tool_panel import ToolPanel
 from ui_desktop.viewport import SelectionInfo
 
@@ -32,6 +33,8 @@ TOOL_MENU: dict[str, tuple[str, str]] = {
     "thread": ("Thread...", "Click the side of a rod or the wall of a hole: a metric thread that can be printed"),
     "move": ("Move / Rotate...", "Type how far the part moves along X, Y and Z, and how far it turns"),
 }
+#: Icons that are not named like their tool: the plain names belong to the sketch tools
+TOOL_ICONS = {"mirror": "mirror_body", "linear_pattern": "linear_pattern_body", "circular_pattern": "circular_pattern_body"}
 #: What a tool picks on the model: "auto" (edges and faces), "face" or "edge"
 PICK_MODES = {"measure": "auto", "mirror": "face", "linear_pattern": "edge", "circular_pattern": "edge", "shell": "face", "plane": "face",
               "text": "face", "thread": "face", "move": "face"}
@@ -49,7 +52,6 @@ class ToolModeMixin:
         self.tool_dock = QDockWidget("Tool", self)
         self.tool_dock.setObjectName("dock_tool")
         self.tool_dock.setWidget(self.tool_panel)
-        self.tool_dock.setMinimumWidth(315)
         self.tool_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetMovable)
         self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.tool_dock)
         self.tabifyDockWidget(self.inspector_dock, self.tool_dock)
@@ -66,7 +68,7 @@ class ToolModeMixin:
         self.tool_actions: dict[str, QAction] = {}
         menu.addSeparator()
         for kind, (text, tip) in TOOL_MENU.items():
-            act = QAction(text, self)
+            act = QAction(command_icon(TOOL_ICONS.get(kind, kind)), text, self)
             act.setToolTip(tip)
             act.setStatusTip(tip)
             act.triggered.connect(lambda _=False, k=kind: self.start_tool(k))

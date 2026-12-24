@@ -74,10 +74,19 @@ class SizeTrial:
     warnings: list[str] = field(default_factory=list)
 
 
+def plain_dimension_name(constraint: object) -> str:
+    """What a sketch dimension without a name is called: its id ("c_w_13") says nothing to the user."""
+    cid = str(getattr(constraint, "id", ""))
+    for start, word in (("c_w_", "Width"), ("c_ht_", "Height")):  # the sides of a rectangle
+        if cid.startswith(start):
+            return word
+    return {"length": "Length", "radius": "Radius", "diameter": "Diameter"}.get(_length_field(constraint), "Distance")
+
+
 def _keys(feature: Feature) -> list[tuple[str, str]]:
     """(key, label) of the lengths ``feature`` uses."""
     if isinstance(feature, SketchFeature):
-        return [(DIM + c.id, getattr(c, "name", None) or c.id) for c in feature.sketch.constraints if _length_field(c)]
+        return [(DIM + c.id, getattr(c, "name", None) or plain_dimension_name(c)) for c in feature.sketch.constraints if _length_field(c)]
     if isinstance(feature, ExtrudeFeature):
         return [("distance", "Distance")] if feature.extent in (ExtrudeExtent.BLIND, ExtrudeExtent.TO_POINT) else []
     if isinstance(feature, FilletFeature):

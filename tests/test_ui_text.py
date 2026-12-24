@@ -49,7 +49,7 @@ def test_raised_text_from_the_menu_then_cut(win, tmp_path):
     p.btn_ok.click()
     area = letters_area("M3", 8.0)
     assert volume(win) - before == pytest.approx(0.8 * area, rel=2e-3)
-    assert win.feature_tree.item_for_feature("txt_1").text(0) == "[Text] Text 1"
+    assert win.feature_tree.step_text("txt_1") == ("Text", "Text 1")
     assert children(win, "txt_1") == [('"M3"', "Raised")]
     check_undo_redo_reload(win, "txt_1", tmp_path)
 

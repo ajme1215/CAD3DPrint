@@ -15,7 +15,7 @@ from sketch_ingest.size_text import size_text
 
 COL_SIZE, COL_VALUE, COL_FORMULA = range(3)
 WAS = "was "
-_RED, _AMBER, _GREY, _BLUE = "#EF5350", "#FFB74D", "#9AA5B1", "#64B5F6"
+_RED, _AMBER, _GREY, _BLUE = "#F0706A", "#F2B457", "#A3AEBD", "#64B5F6"
 
 
 @dataclass(frozen=True, slots=True)

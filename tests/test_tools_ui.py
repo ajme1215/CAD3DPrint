@@ -121,7 +121,7 @@ def test_mirror_body_then_edit_to_one_hole(win, tmp_path):
     assert p.cmb_plane.currentText().startswith("Face: Extrude 1") and p.btn_ok.isEnabled()
     assert len(win.tool_guide_lines()) == 1
     p.btn_ok.click()
-    assert volume(win) == pytest.approx(2 * vol) and win.feature_tree.item_for_feature("mir_1").text(0) == "[Mirror] Mirror 1"
+    assert volume(win) == pytest.approx(2 * vol) and win.feature_tree.step_text("mir_1") == ("Mirror", "Mirror 1")
     check_undo_redo_reload(win, "mir_1", tmp_path)
 
     open_from_history(win, "mir_1")
@@ -155,7 +155,7 @@ def test_linear_pattern_type_edit_undo_reload(win, tmp_path):
     assert p.preview_pending and win.update_tool_preview().ok
     p.btn_ok.click()
     assert volume(win) == pytest.approx(vol - 3 * hole)
-    assert win.feature_tree.item_for_feature("lin_1").text(0) == "[Pattern] Linear Pattern 1"
+    assert win.feature_tree.step_text("lin_1") == ("Pattern", "Linear Pattern 1")
     check_undo_redo_reload(win, "lin_1", tmp_path)
 
     open_from_history(win, "lin_1")
@@ -216,7 +216,7 @@ def test_shell_click_type_edit_undo_reload(win, tmp_path):
     p.spins["thickness"].setValue(1.0)
     p.btn_ok.click()
     assert volume(win) == pytest.approx(8000 - 38 * 18 * 9)
-    assert win.feature_tree.item_for_feature("she_1").text(0) == "[Shell] Shell 1"
+    assert win.feature_tree.step_text("she_1") == ("Shell", "Shell 1")
     check_undo_redo_reload(win, "she_1", tmp_path)
 
     open_from_history(win, "she_1")
@@ -242,7 +242,7 @@ def test_offset_plane_sketch_on_it_edit_undo_reload(win, tmp_path):
     p.spins["offset"].setValue(15.0)
     p.btn_ok.click()
     item = win.feature_tree.item_for_feature("pln_1")
-    assert item.text(0) == "[Plane] Plane 1" and len(win.plane_lines()) == 1
+    assert item.text(0) == "Plane 1" and item.data(0, win.feature_tree.WORD_ROLE) == "Plane" and len(win.plane_lines()) == 1
     assert win.plane_lines()[0][:, 2] == pytest.approx([25.0] * 5)
     check_undo_redo_reload(win, "pln_1", tmp_path)
 
