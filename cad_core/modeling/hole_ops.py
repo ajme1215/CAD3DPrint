@@ -42,7 +42,7 @@ from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
 from OCP.TopAbs import TopAbs_IN
 from OCP.TopoDS import TopoDS_Shape
 from OCP.TopTools import TopTools_ListOfShape
-from OCP.gp import gp_Ax1, gp_Dir, gp_Lin, gp_Pnt
+from OCP.gp import gp_Ax1, gp_Dir, gp_Lin, gp_Pnt, gp_Trsf, gp_Vec
 
 from cad_core.modeling.errors import FeatureError
 from cad_core.modeling.planes import SketchPlane
@@ -413,6 +413,44 @@ def _combine(tools: list[TopoDS_Shape], centers_3d: list[tuple[float, float, flo
     return parts[0] if len(parts) == 1 else _compound(parts)
 
 
+def _first_bottom(room: HoleRoom, at: tuple[float, float]) -> float:
+    """Where the material a hole starts in ends (mm deep); infinite when it does not start in material."""
+    return next((stop for start, stop in room.material(at) if start <= _FUZZY_MM), math.inf)
+
+
+def _seat_depth_mm(feature: HoleFeature) -> float:
+    """How deep the place for the screw head goes; 0 without one."""
+    if feature.hole_type == HoleType.COUNTERBORE and feature.cbore_depth is not None:
+        return feature.cbore_depth.mm
+    return countersink_depth_mm(feature) if feature.hole_type == HoleType.COUNTERSINK else 0.0
+
+
+def copied_misfits(sketch: SketchFeature, feature: HoleFeature, target: TopoDS_Shape, move: gp_Trsf) -> tuple[int, int, int]:
+    """(copies, copies that touch or cross an edge, copies that start under material) of the holes of ``feature``."""
+    def turned(v: tuple[float, float, float]) -> tuple[float, float, float]:
+        t = gp_Vec(*v).Transformed(move)
+        return (t.X(), t.Y(), t.Z())
+
+    p = gp_Pnt(*sketch.plane.origin_mm).Transformed(move)
+    plane = SketchPlane((p.X(), p.Y(), p.Z()), turned(sketch.plane.normal), turned(sketch.plane.x_dir))
+    axis = turned(_hole_dir(sketch, feature.direction))
+    through = feature.extent == ExtrudeExtent.THROUGH_ALL
+    end = max(_linear_range(target, plane.origin_mm, axis)[1], 0.0) + THROUGH_ALL_MARGIN_MM if through else feature.depth.mm
+    radius = _tool_radius(feature)
+    room = HoleRoom(target, plane, axis, end, radius, 0.5 * feature.diameter.mm)
+    classifier = BRepClass3d_SolidClassifier(target)
+    centers = hole_centers(sketch)
+    crossing = covered = 0
+    for u, v in centers:
+        c = sketch.plane.to_3d(u, v).Transformed(move)
+        at = plane.project_3d(c)
+        if _is_covered(classifier, (c.X(), c.Y(), c.Z()), axis, plane, radius):
+            covered += 1
+        elif -2.0 * radius < room.margin(at, in_a_hole=True) <= WALL_TOL_MM:  # farther out it misses the body
+            crossing += 1
+    return len(centers), crossing, covered
+
+
 def _misfits(
     sketch: SketchFeature, feature: HoleFeature, target: TopoDS_Shape, axis: tuple[float, float, float], end: float,
     hits: list[tuple[float, float]], units: Any,
@@ -427,11 +465,21 @@ def _misfits(
             missed = (u, v) not in hits
             text = describe_misfit(room, sketch, (u, v), pid, which, missed=missed, text=lambda mm: _fmt_len(mm, units))
             if not text and feature.extent == ExtrudeExtent.BLIND:
-                bottom = next((stop for start, stop in room.material((u, v)) if start <= _FUZZY_MM), math.inf)
-                if feature.depth.mm >= bottom - WALL_TOL_MM:
-                    text = f"{which} goes all the way through: the largest depth that does not is just under {_fmt_len(bottom, units)}"
+                bottom = _first_bottom(room, (u, v))
+                point = drill_point_depth_mm(feature.diameter.mm) if feature.drill_point else 0.0
+                if feature.depth.mm + point >= bottom - WALL_TOL_MM:
+                    text = f"{which} goes all the way through"
+                    if bottom > point:
+                        text += f": the largest depth that does not is just under {_fmt_len(bottom - point, units)}"
+            if not text and _seat_depth_mm(feature) >= _first_bottom(room, (u, v)) - WALL_TOL_MM:
+                text = f"{which} is as wide as the screw head all the way: nothing is left for the screw head to rest on"
             if text:
                 found.append(text)
+        reach = 2.0 * _tool_radius(feature) + WALL_TOL_MM
+        for i, (u, v, _pid) in enumerate(centers):
+            for j, (u2, v2, _pid2) in enumerate(centers[i + 1:], start=i + 1):
+                if math.dist((u, v), (u2, v2)) <= reach:
+                    found.append(f"Hole {i + 1} and Hole {j + 1} touch or overlap")
         return "; ".join(found)
     except Exception:
         _log.warning("Could not check if the holes of '%s' fit", feature.name, exc_info=True)
@@ -493,8 +541,10 @@ def build_hole(
         raise FeatureError(f"{what}. {misfits}" if misfits else what)
     missed = len(centers) - len(tools)
     warning = f"{missed} of {len(centers)} holes miss the body" if missed else ""
-    if sketch_feature.face_ref is not None and sketch_feature.face_ref.is_linked:
+    linked = sketch_feature.face_ref is not None and sketch_feature.face_ref.is_linked
+    if linked or feature.extent == ExtrudeExtent.THROUGH_ALL:
         # A hole starts on its face. If the body has grown over that place, the hole ends under the new material.
+        # And one through everything is meant to be open at both ends.
         covered = sum(_is_covered(classifier, c, axis, plane, _tool_radius(feature)) for c in used_3d)
         if covered:
             what = "The hole is" if len(centers) == 1 else f"{covered} of {len(centers)} holes are"

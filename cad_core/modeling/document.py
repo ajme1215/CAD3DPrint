@@ -62,7 +62,7 @@ from cad_core.modeling.copy_ops import (
 from cad_core.modeling.edge_refs import EdgeRef, describe_edge_ref, resolve_edge_refs
 from cad_core.modeling.errors import FeatureError
 from cad_core.modeling.face_picks import FacePick, find_face
-from cad_core.modeling.hole_ops import build_hole
+from cad_core.modeling.hole_ops import build_hole, copied_misfits
 from cad_core.modeling.measure import Measurement, measure
 from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.references import (
@@ -715,12 +715,15 @@ class PartDocument:
 
     @staticmethod
     def _hole_step(feat: HoleFeature, sketch: SketchFeature, tool: TopoDS_Shape, target: TopoDS_Shape) -> ToolStep:
+        def fit(body: TopoDS_Shape, move: Any) -> tuple[int, int, int]:
+            return copied_misfits(sketch, feat, body, move)
+
         if feat.extent != ExtrudeExtent.THROUGH_ALL:
-            return ToolStep(True, tool)
+            return ToolStep(True, tool, fit=fit)
         long = dataclasses.replace(
             feat, extent=ExtrudeExtent.BLIND, depth=Length.from_mm(reach_mm(target)), drill_point=False
         )
-        return ToolStep(True, tool, lambda: build_hole(sketch, long, target, check_fit=False).tool)
+        return ToolStep(True, tool, lambda: build_hole(sketch, long, target, check_fit=False).tool, fit)
 
     def _pattern_axis(
         self, feat: Any, target: TopoDS_Shape, descriptors: dict[str, list[FaceMatcher]], *, round_ok: bool

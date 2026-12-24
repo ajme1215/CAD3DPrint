@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
+import logging
 import math
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Sequence
 
@@ -11,7 +14,7 @@ from OCP.BRep import BRep_Builder, BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
 from OCP.BRepAlgoAPI import BRepAlgoAPI_Common, BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
 from OCP.BRepBndLib import BRepBndLib
-from OCP.BRepBuilderAPI import BRepBuilderAPI_Transform
+from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy, BRepBuilderAPI_Transform
 from OCP.BRepCheck import BRepCheck_Analyzer
 from OCP.BRepFilletAPI import BRepFilletAPI_MakeChamfer, BRepFilletAPI_MakeFillet
 from OCP.BRepGProp import BRepGProp
@@ -38,6 +41,7 @@ from OCP.TopoDS import TopoDS, TopoDS_Compound, TopoDS_Edge, TopoDS_Face, TopoDS
 from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape, TopTools_IndexedMapOfShape
 from OCP.gp import gp_Ax1, gp_Dir, gp_Pnt, gp_Trsf, gp_Vec
 
+from cad_core.modeling import kernel_helper
 from cad_core.modeling.errors import FeatureError
 from cad_core.modeling.features import EdgeSelector, ExtrudeDirection
 from cad_core.modeling.planes import SketchPlane
@@ -246,7 +250,7 @@ def select_edges(
         if not ef_map.Contains(edge):
             return False
         faces_list = ef_map.FindFromKey(edge)
-        if faces_list.Extent() < 2:
+        if faces_list.Extent() != 2:  # more: two bodies that touch along a line
             return False
         first_face = TopoDS.Face_s(faces_list.First())
         return not BRep_Tool.IsClosed_s(edge, first_face)
@@ -297,6 +301,10 @@ def select_edges(
 #: to this many edges: every try is a full fillet / chamfer, and a failing preview pays for them; past it, and for a
 #: single edge, the message stays general)
 BLEND_DIAGNOSE_MAX_EDGES = 12
+#: A fillet exactly as big as the material crashes the kernel or is refused (a full round): then this little less is tried
+_FILLET_LESS_MM = 1e-6
+_BLENDS_REMEMBERED = 32
+_log = logging.getLogger("cad3dprint.kernel")
 
 
 def _try_blend(
@@ -322,6 +330,44 @@ def _try_blend(
         return None
 
 
+_blended: OrderedDict[tuple, TopoDS_Shape | None] = OrderedDict()
+
+
+def _safe_blend(
+    make: type[BRepFilletAPI_MakeFillet] | type[BRepFilletAPI_MakeChamfer],
+    shape: TopoDS_Shape,
+    edges: Sequence[TopoDS_Edge],
+    size_mm: float,
+) -> TopoDS_Shape | None:
+    """``_try_blend`` where a crash of the kernel does no harm, worked out once for the same body, edges and size."""
+    body = kernel_helper.as_text(shape)
+    emap = TopTools_IndexedMapOfShape()
+    TopExp.MapShapes_s(shape, TopAbs_EDGE, emap)
+    picked = tuple(emap.FindIndex(e) - 1 for e in edges)
+    if min(picked) < 0:  # not an edge of this body
+        return None
+    fillet = make is BRepFilletAPI_MakeFillet
+    key = (hashlib.sha256(body).hexdigest(), fillet, picked, float(size_mm))
+    if key not in _blended:
+        _blended[key] = None
+        for size in (size_mm, size_mm - _FILLET_LESS_MM) if fillet else (size_mm,):
+            try:
+                _blended[key] = kernel_helper.ask("blend", body, picked, size, fillet=fillet)
+            except kernel_helper.HelperCrashed:
+                pass
+            except kernel_helper.NoHelper as exc:
+                _log.warning("Fillet / chamfer without a helper process: %s", exc)
+                _blended[key] = _try_blend(make, shape, edges, size)
+            if _blended[key] is not None:
+                break
+        if len(_blended) > _BLENDS_REMEMBERED:
+            _blended.popitem(last=False)
+    _blended.move_to_end(key)
+    result = _blended[key]
+    # a copy: whoever gets it may put a display mesh on it, which must not come back with the next one
+    return None if result is None else BRepBuilderAPI_Copy(result, True, False).Shape()
+
+
 def _blend_failure(
     make: type[BRepFilletAPI_MakeFillet] | type[BRepFilletAPI_MakeChamfer],
     shape: TopoDS_Shape,
@@ -343,7 +389,7 @@ def _blend_failure(
         return FeatureError(f"Could not {verb} this edge{name} at {size} (try a smaller {what})")
     if n > BLEND_DIAGNOSE_MAX_EDGES:
         return FeatureError(f"Could not {verb} the {n} edges at {size} (try a smaller {what} or fewer edges)")
-    bad = [i for i, edge in enumerate(edges) if _try_blend(make, shape, [edge], size_mm) is None]
+    bad = [i for i, edge in enumerate(edges) if _safe_blend(make, shape, [edge], size_mm) is None]
     names = ""
     if bad and edge_labels is not None and len(edge_labels) == n:
         names = ": " + "; ".join(str(edge_labels[i]) for i in bad)
@@ -375,7 +421,7 @@ def apply_fillet(
         raise FeatureError(f"Fillet radius must be positive, got {radius_mm}")
     if not edges:
         raise FeatureError("No edges selected for fillet")
-    res = _try_blend(BRepFilletAPI_MakeFillet, shape, edges, radius_mm)
+    res = _safe_blend(BRepFilletAPI_MakeFillet, shape, edges, radius_mm)
     if res is None:
         raise _blend_failure(BRepFilletAPI_MakeFillet, shape, edges, radius_mm, edge_labels)
     return res
@@ -396,7 +442,7 @@ def apply_chamfer(
         raise FeatureError(f"Chamfer distance must be positive, got {distance_mm}")
     if not edges:
         raise FeatureError("No edges selected for chamfer")
-    res = _try_blend(BRepFilletAPI_MakeChamfer, shape, edges, distance_mm)
+    res = _safe_blend(BRepFilletAPI_MakeChamfer, shape, edges, distance_mm)
     if res is None:
         raise _blend_failure(BRepFilletAPI_MakeChamfer, shape, edges, distance_mm, edge_labels)
     return res

@@ -7,10 +7,12 @@ whole body is copied and joined.
 
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass
 from typing import Callable, Sequence
 
+import numpy as np
 from OCP.Bnd import Bnd_Box
 from OCP.BRepAdaptor import BRepAdaptor_Curve
 from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
@@ -30,6 +32,7 @@ from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.tool_features import MAX_COPIES, MIN_COPIES
 
 Vec3 = tuple[float, float, float]
+_log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,6 +45,8 @@ class ToolStep:
     cut: bool
     shape: TopoDS_Shape
     long_shape: Callable[[], TopoDS_Shape] | None = None
+    #: For holes: (body, move) -> (copies, how many touch or cross an edge, how many start under material)
+    fit: Callable[[TopoDS_Shape, gp_Trsf], tuple[int, int, int]] | None = None
 
     def tool(self) -> TopoDS_Shape:
         return self.long_shape() if self.long_shape is not None else self.shape
@@ -146,11 +151,26 @@ def _shape_list(shapes: Sequence[TopoDS_Shape]) -> TopTools_ListOfShape:
     return out
 
 
+def _overlap(shapes: Sequence[TopoDS_Shape]) -> bool:
+    """Do the boxes of any two of them overlap?"""
+    lo, hi = (np.asarray(c) for c in zip(*(_bounds(s) for s in shapes)))
+    meet = np.all((lo[:, None] <= hi[None]) & (lo[None] <= hi[:, None]), axis=2)
+    return bool(meet.sum() > len(shapes))
+
+
+def _joined(shapes: Sequence[TopoDS_Shape]) -> list[TopoDS_Shape]:
+    """One shape of them all, joined two by two: many that overlap each other in one step take the kernel minutes."""
+    left = list(shapes)
+    while len(left) > 1:
+        left = [_combine(a, left[i + 1:i + 2], False) if left[i + 1:i + 2] else a for i, a in enumerate(left) if i % 2 == 0]
+    return left
+
+
 def _combine(target: TopoDS_Shape, tools: Sequence[TopoDS_Shape], cut: bool) -> TopoDS_Shape:
     """Add / cut all ``tools`` in one step (they may overlap each other)."""
     algo = BRepAlgoAPI_Cut() if cut else BRepAlgoAPI_Fuse()
     algo.SetArguments(_shape_list([target]))
-    algo.SetTools(_shape_list(tools))
+    algo.SetTools(_shape_list(_joined(tools) if len(tools) > 2 and _overlap(tools) else tools))
     return _run_boolean(algo, "Cut" if cut else "Fuse")
 
 
@@ -164,8 +184,8 @@ class CopyResult:
 
 def copy_steps(target: TopoDS_Shape, steps: Sequence[ToolStep], moves: Sequence[gp_Trsf]) -> CopyResult:
     """Repeat ``steps`` on ``target`` at every one of ``moves`` (the original stays where it is)."""
-    tools = [ToolStep(s.cut, s.tool()) for s in steps]
-    copies = [ToolStep(s.cut, moved(s.shape, m)) for m in moves for s in tools]
+    tools = [ToolStep(s.cut, s.tool(), fit=s.fit) for s in steps]
+    copies = [ToolStep(s.cut, moved(s.shape, m), fit=_moved_fit(s.fit, m)) for m in moves for s in tools]
     kinds = {s.cut for s in copies}
     if len(kinds) == 1:
         result = _combine(target, [s.shape for s in copies], kinds.pop())
@@ -183,10 +203,36 @@ def copy_steps(target: TopoDS_Shape, steps: Sequence[ToolStep], moves: Sequence[
         if _volume(target) - _volume(result) <= 1e-6:
             why = "they miss the body" if outside == len(copies) else "there is no material where they land"
             warnings.append(f"the copies cut nothing ({why})")
-        elif outside:
-            warnings.append(f"{outside} of {len(copies)} copies miss the body")
+        else:
+            if outside:
+                warnings.append(f"{outside} of {len(copies)} copies miss the body")
+            warnings.extend(_holes_warning(target, tools, moves))
     warnings.extend(_pieces_warning(target, result))
     return CopyResult(result, "; ".join(warnings), [*tools, *copies])
+
+
+def _moved_fit(fit, first: gp_Trsf):
+    return None if fit is None else lambda body, move: fit(body, move.Multiplied(first))
+
+
+def _holes_warning(target: TopoDS_Shape, tools: Sequence[ToolStep], moves: Sequence[gp_Trsf]) -> list[str]:
+    """What is wrong with copied holes. A check that fails is no reason to fail the copies."""
+    try:
+        counts = [s.fit(target, m) for s in tools if s.fit is not None for m in moves]
+    except Exception:
+        _log.warning("Could not check if the copied holes fit", exc_info=True)
+        return []
+    if not counts:
+        return []
+    n, crossing, covered = (sum(c) for c in zip(*counts))
+    out = []
+    if crossing:
+        what = "touches or crosses" if crossing == 1 else "touch or cross"
+        out.append(f"{crossing} of {n} copied holes {what} an edge")
+    if covered:
+        what = "is" if covered == 1 else "are"
+        out.append(f"{covered} of {n} copied holes {what} not open at the start: material of the body covers the place")
+    return out
 
 
 def copy_body(target: TopoDS_Shape, moves: Sequence[gp_Trsf]) -> CopyResult:

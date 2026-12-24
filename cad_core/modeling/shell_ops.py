@@ -42,11 +42,11 @@ from OCP.TopAbs import TopAbs_EDGE, TopAbs_IN, TopAbs_REVERSED, TopAbs_SHELL, To
 from OCP.TopoDS import TopoDS, TopoDS_Face, TopoDS_Shape
 from OCP.gp import gp_Pnt, gp_Trsf, gp_Vec
 
-from cad_core.modeling import shell_worker
+from cad_core.modeling import kernel_helper
 from cad_core.modeling.copy_ops import _combine, _shape_list, moved
 from cad_core.modeling.errors import FeatureError
 from cad_core.modeling.operations import _compound, _parts, _volume, get_indexed_faces
-from cad_core.tessellation import tessellate_shape
+from cad_core.tessellation import _signed_volume, tessellate_shape
 
 _log = logging.getLogger("cad3dprint.shell")
 
@@ -151,15 +151,20 @@ def _is_shell(
         return False
     if _wall(hollow, kept) < thickness_mm - WALL_TOL_MM:
         return False
+    # In a wrong one the faces do not end where the solid says: its mesh, which is what gets printed, is another body.
+    # Good ones differ by less than 0.04 %, wrong ones by more than 1 %.
+    mesh = tessellate_shape(BRepBuilderAPI_Copy(result, True, False).Shape(), angular_deflection_deg=6.0)[1]
+    if abs(_signed_volume(mesh.vertices, mesh.triangles) - _volume(result)) > 0.004 * _volume(result):
+        return False
     inside = BRepClass3d_SolidClassifier(result)
     return all(_state(inside, p) != TopAbs_IN for p in deep)
 
 
 def _kernel_shell(
-    solid: TopoDS_Shape, open_faces: Sequence[TopoDS_Face], thickness_mm: float, meet: bool
+    solid: TopoDS_Shape, open_faces: Sequence[TopoDS_Face], thickness_mm: float, meet: bool, joins: Sequence
 ) -> Iterator[TopoDS_Shape]:
     """The kernel's own shells, not checked. ``meet``: look for walls that meet far away, which can take seconds."""
-    for join in (GeomAbs_Arc, GeomAbs_Intersection):
+    for join in joins:
         try:
             maker = BRepOffsetAPI_MakeThickSolid()
             maker.MakeThickSolidByJoin(
@@ -210,7 +215,7 @@ def _without_small_rounds(solid: TopoDS_Shape, radius_mm: float) -> TopoDS_Shape
     return found[0] if len(found) == 1 and BRepCheck_Analyzer(found[0]).IsValid() else None
 
 
-def _smaller(solid: TopoDS_Shape, by_mm: float) -> TopoDS_Shape | None:
+def _smaller(solid: TopoDS_Shape, by_mm: float, joins: Sequence) -> TopoDS_Shape | None:
     """Everything inside ``solid`` that is at least ``by_mm`` away from its surface, or None.
 
     The kernel's ways differ in what they manage and may leave a part out: the first answer that keeps the distance
@@ -220,7 +225,7 @@ def _smaller(solid: TopoDS_Shape, by_mm: float) -> TopoDS_Shape | None:
     sharp = _without_small_rounds(solid, by_mm)
     best, best_volume = None, 0.0
     for meet in (False, True):
-        for source, join in ((sharp, GeomAbs_Arc), (sharp, GeomAbs_Intersection), (solid, GeomAbs_Arc), (solid, GeomAbs_Intersection)):
+        for source, join in ((source, join) for source in (sharp, solid) for join in joins):
             if source is None:
                 continue
             try:
@@ -259,7 +264,7 @@ def _outward(face: TopoDS_Face) -> gp_Vec | None:
     return n if pos.Direct() != (face.Orientation() == TopAbs_REVERSED) else n.Reversed()
 
 
-def _opening(face: TopoDS_Face, others: Sequence[TopoDS_Face], thickness_mm: float) -> TopoDS_Shape | None:
+def _opening(face: TopoDS_Face, others: Sequence[TopoDS_Face], thickness_mm: float, joins: Sequence) -> TopoDS_Shape | None:
     """What to cut away below the flat open ``face``: as deep as the wall, a wall away from the edges of the face
     (not from an edge it shares with another open face)."""
     normal = _outward(face)
@@ -279,7 +284,7 @@ def _opening(face: TopoDS_Face, others: Sequence[TopoDS_Face], thickness_mm: flo
                 grown.append(BRepPrimAPI_MakePrism(side, way.Multiplied(2.0 * thickness_mm)).Shape())
     shape = grown[0] if len(grown) == 1 else _unified(_combine(grown[0], grown[1:], False))
     found = _solids(shape)
-    inner = _smaller(found[0], thickness_mm) if len(found) == 1 else None
+    inner = _smaller(found[0], thickness_mm, joins) if len(found) == 1 else None
     if inner is None:
         return None
     up = gp_Trsf()
@@ -294,14 +299,14 @@ def _unified(shape: TopoDS_Shape) -> TopoDS_Shape:
 
 
 def _shell_by_parts(
-    solid: TopoDS_Shape, open_faces: Sequence[TopoDS_Face], thickness_mm: float
+    solid: TopoDS_Shape, open_faces: Sequence[TopoDS_Face], thickness_mm: float, joins: Sequence
 ) -> Iterator[TopoDS_Shape]:
     """The hollow and the openings made on their own and cut away, not checked. The kernel's cut can go wrong for one
     order of the steps and not for another."""
-    inner = _smaller(solid, thickness_mm)
+    inner = _smaller(solid, thickness_mm, joins)
     if inner is None:
         return
-    openings = [_opening(f, [o for o in open_faces if o is not f], thickness_mm) for f in open_faces]
+    openings = [_opening(f, [o for o in open_faces if o is not f], thickness_mm, joins) for f in open_faces]
     if any(o is None for o in openings):
         return
 
@@ -337,26 +342,31 @@ def _runs_smoothly_on(solid: TopoDS_Shape, open_faces: Sequence[TopoDS_Face]) ->
 
 
 def _try_shell(
-    solid: TopoDS_Shape, open_faces: Sequence[TopoDS_Face], thickness_mm: float, kernel_ways: bool = True
+    solid: TopoDS_Shape, open_faces: Sequence[TopoDS_Face], thickness_mm: float, care: int = 0
 ) -> TopoDS_Shape | None:
-    """The hollowed solid, or None when no way gives a real shell. ``kernel_ways``: try the kernel's own shells too."""
+    """The hollowed solid, or None when no way gives a real shell. ``care``, after the kernel crashed: 1 leaves out the
+    walls that are made longer until they meet, which it was in most crashes, 2 also the kernel's own shells."""
     faces = [f for f in get_indexed_faces(solid) if not any(f.IsSame(o) for o in open_faces)]
     if not faces:
         return None
     kept = _compound(faces)
+    # Clearly no room inside: the kernel would look for it for half a minute and longer. (The grid of points is coarse.)
+    if not _deep_points(solid, kept, 0.8 * thickness_mm):
+        return None
+    joins = (GeomAbs_Arc, GeomAbs_Intersection) if care == 0 else (GeomAbs_Arc,)
     # a sharp inner corner may be up to 1.5 walls away from the outside
     deep = _deep_points(solid, kept, 1.5 * thickness_mm)
-    by_kernel = kernel_ways and not _runs_smoothly_on(solid, open_faces)
+    by_kernel = care < 2 and not _runs_smoothly_on(solid, open_faces)
 
     def ways() -> Iterator[TopoDS_Shape]:
         if by_kernel:
-            yield from _kernel_shell(solid, open_faces, thickness_mm, False)
+            yield from _kernel_shell(solid, open_faces, thickness_mm, False, joins)
         try:
-            yield from _shell_by_parts(solid, open_faces, thickness_mm)
+            yield from _shell_by_parts(solid, open_faces, thickness_mm, joins)
         except Exception:  # a kernel failure: the next way
             pass
         if by_kernel:
-            yield from _kernel_shell(solid, open_faces, thickness_mm, True)
+            yield from _kernel_shell(solid, open_faces, thickness_mm, True, joins)
 
     for result in ways():
         try:
@@ -375,12 +385,14 @@ _NO_HELPER = object()
 
 def _in_helper(body: bytes, opened: Sequence[int], thickness_mm: float) -> TopoDS_Shape | None | object:
     """``_try_shell`` in a process of its own, where a crash of the kernel does no harm; ``_NO_HELPER`` when there is none."""
-    for kernel_ways in (True, False):  # it is mostly the kernel's own shell that crashes
+    for care in (0, 1, 2):
         try:
-            return shell_worker.ask(body, opened, thickness_mm, kernel_ways=kernel_ways)
-        except shell_worker.HelperCrashed:
+            return kernel_helper.ask("shell", body, opened, thickness_mm, care=care)
+        except kernel_helper.TookTooLong:
+            return None
+        except kernel_helper.HelperCrashed:
             continue
-        except shell_worker.NoHelper as exc:
+        except kernel_helper.NoHelper as exc:
             _log.warning("Shell without a helper process: %s", exc)
             return _NO_HELPER
     return None
@@ -388,7 +400,7 @@ def _in_helper(body: bytes, opened: Sequence[int], thickness_mm: float) -> TopoD
 
 def _shell_of(solid: TopoDS_Shape, open_faces: Sequence[TopoDS_Face], thickness_mm: float) -> TopoDS_Shape | None:
     """``_try_shell``, worked out once for the same body, faces and thickness."""
-    text = shell_worker.as_text(solid)
+    text = kernel_helper.as_text(solid)
     opened = tuple(i for i, f in enumerate(get_indexed_faces(solid)) if any(f.IsSame(o) for o in open_faces))
     key = (hashlib.sha256(text).hexdigest(), opened, float(thickness_mm))
     if key in _remembered:

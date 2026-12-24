@@ -174,6 +174,8 @@ def _pair(a: TopoDS_Shape, b: TopoDS_Shape) -> Measurement:
             rows.append(MeasureRow("From centre", "length", main))
     if angle is not None:
         rows.append(MeasureRow("Angle", "angle", angle))
+        if 90.0 - angle > PARALLEL_TOL_DEG:  # a 120 degree bend is one of 60 degrees from the other side
+            rows.append(MeasureRow("Angle on the other side", "angle", 180.0 - angle))
     if main is None or abs(main - closest) > SAME_DISTANCE_MM:
         rows.append(MeasureRow("Closest distance" if rows else "Distance", "length", closest))
     return Measurement(tuple(rows), line)

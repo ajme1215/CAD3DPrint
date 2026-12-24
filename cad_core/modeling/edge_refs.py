@@ -262,7 +262,7 @@ class _Topology:
                             closed_on_face = True
             self.edges.append(edge)
             self.adjacent.append(idx)
-            self.usable.append(len(idx) >= 2 and not closed_on_face and not BRep_Tool.Degenerated_s(edge))
+            self.usable.append(len(idx) == 2 and not closed_on_face and not BRep_Tool.Degenerated_s(edge))
             for fi in idx:
                 self.face_edges.setdefault(fi, []).append(ei)
         self._geom: dict[int, _EdgeGeom] = {}
@@ -448,6 +448,21 @@ def _select_shared(topo: _Topology, ref: EdgeRef, cands: list[int], moved: np.nd
     return [min(cands, key=lambda ei: float(np.linalg.norm(topo.geom(ei).points[1] - moved[1])))]
 
 
+def _beside(a: np.ndarray, b: np.ndarray) -> bool:
+    """Two straight pieces (start, middle, end) of one line that have no part in common."""
+    way = a[2] - a[0]
+    size = float(np.linalg.norm(way))
+    if size <= 1e-12 or max(_line_distance(p, a[0], way / size) for p in (b[0], b[2])) > EDGE_MATCH_TOL_MM:
+        return False
+    s, t = sorted(float((p - a[0]) @ way) / size for p in (b[0], b[2]))
+    return min(t, size) - max(s, 0.0) <= EDGE_MATCH_TOL_MM
+
+
+def _line_distance(p: np.ndarray, origin: np.ndarray, way: np.ndarray) -> float:
+    d = p - origin
+    return float(np.linalg.norm(d - (d @ way) * way))
+
+
 def _rule_shared(
     topo: _Topology,
     ref: EdgeRef,
@@ -472,8 +487,8 @@ def _rule_shared(
             if any(other in fb for other in topo.adjacent[ei] if other != fi):
                 cands.append(ei)
     cands.sort()
-    if len(cands) <= 1:
-        return cands, False
+    if not cands:
+        return [], False
     # A side face moves rigidly (never mirrored): prefer it to carry the pick-time points.
     ordered = sorted(linked, key=lambda f: 0 if _matcher_kind(f, matchers) == "side" else 1)
     maps: list[np.ndarray] = [want]
@@ -482,6 +497,12 @@ def _rule_shared(
         if got:
             maps = got
             break
+    if len(cands) == 1:
+        # The only piece left may be another one: the picked piece is gone (a slot was made wider)
+        along_the_sketch = any(_matcher_kind(f, matchers) == "cap" for f in linked)  # upright edges may turn round
+        if ref.curve == "line" and along_the_sketch and maps[0] is not want and all(_beside(topo.geom(cands[0]).points, m) for m in maps):
+            return [], False
+        return cands, False
     picks = {tuple(_select_shared(topo, ref, cands, moved)) for moved in maps}
     if len(picks) > 1:
         return [], True
