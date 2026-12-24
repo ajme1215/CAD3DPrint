@@ -12,13 +12,16 @@ The answers are only a proposal: the owner confirms them in the form. GUI-free; 
 
 from __future__ import annotations
 
+import math
 import re
+from collections import Counter
 from collections.abc import Sequence
+from dataclasses import replace
 
 import numpy as np
 
 from sketch_ingest.sketch_reader import READER_SYSTEM_PROMPT, VisionClient, model_image
-from sketch_ingest.size_text import numbers_in, unit_name
+from sketch_ingest.size_text import OTHER_UNIT, numbers_in, unit_name
 from sketch_ingest.solid_parts import (
     BENT_BRACKET,
     BOX,
@@ -162,7 +165,8 @@ def sizes_schema(kind: str) -> dict[str, object]:
 
 _PAGE_UNIT_RE = re.compile(r"(?<![a-z])(?P<u>mm|millimet\w*|cm|centimet\w*|inch(?:es)?)(?![a-z])", re.IGNORECASE)
 _RADIUS_RE = re.compile(r"(?<![a-z])r(?:ad(?:ius)?)?\.?\s*=?\s*[\d.,]|radius", re.IGNORECASE)
-_THREAD_RE = re.compile(r"thread|tapped", re.IGNORECASE)
+_THREAD_RE = re.compile(r"thread|tapped|\btap\b", re.IGNORECASE)
+_THREAD_SIZE_RE = re.compile(r"(?<![a-z])M\s?\d|\d\s*/\s*\d+\s*-\s*\d{2}(?!\d|\s*/)", re.IGNORECASE)  # "M6", "1/4-20"
 
 
 def read_label(raw: object) -> ReadSize | None:
@@ -174,6 +178,8 @@ def read_label(raw: object) -> ReadSize | None:
     numbers = numbers_in(text)
     if not numbers or not isinstance(value, (int, float)) or isinstance(value, bool):
         return None
+    if any(unit == OTHER_UNIT or not math.isfinite(number) for number, unit in numbers):
+        return None  # feet, meters, an angle: not a size this part can take
     doubtful = ""
     match = next((n for n in numbers if abs(n[0] - value) <= 0.005 * max(n[0], 1e-6)), None)
     if match is None:
@@ -185,19 +191,28 @@ def read_label(raw: object) -> ReadSize | None:
         return None
     if measures.endswith("diameter") and _RADIUS_RE.search(text):
         size, doubtful = 2.0 * size, "Read as a radius, so doubled. Check it."
+    if _THREAD_SIZE_RE.search(text) or _THREAD_RE.search(text):
+        doubtful = "This looks like a thread. Only a plain hole can be built."
     return ReadSize(text, size, unit, measures, doubtful)
 
 
-def _page_unit(texts: Sequence[str], said: str) -> tuple[str, bool]:
-    """``(unit, is it written on the page)``; what the model said counts only when nothing is written."""
-    for text in texts:
-        for _, unit in numbers_in(text):
-            if unit:
-                return unit, True
-        named = _PAGE_UNIT_RE.search(text)
-        if named:
-            return unit_name(named.group("u")), True
-    return said if said in ("mm", "cm", "in") else "mm", False
+def _page_unit(sizes: Sequence[ReadSize], words: str, said: str) -> tuple[str, bool, bool]:
+    """``(unit of a bare number, is it written on the page, are there several units)``.
+
+    A unit named in the words ("all in mm") is meant for the whole page. What the model said counts only when nothing
+    is written.
+    """
+    named = {unit_name(m.group("u")) for m in _PAGE_UNIT_RE.finditer(words)}
+    if len(named) == 1:
+        return named.pop(), True, False
+    used = Counter(s.unit for s in sizes if s.unit)
+    for s in sizes:
+        in_words = _PAGE_UNIT_RE.search(s.text)
+        if not s.unit and in_words:
+            used[unit_name(in_words.group("u"))] += 1
+    if used or named:
+        return (used.most_common(1)[0][0] if used else sorted(named)[0]), True, len({*used, *named}) > 1
+    return said if said in ("mm", "cm", "in") else "mm", False, False
 
 
 def read_solid(images: Sequence[np.ndarray], client: VisionClient) -> SolidReading | None:
@@ -213,10 +228,21 @@ def read_solid(images: Sequence[np.ndarray], client: VisionClient) -> SolidReadi
     if kind != FLAT_PART and _THREAD_RE.search(words):
         kind = OTHER  # a hole with a real thread is not a plain hole
     sizes: list[ReadSize] = []
+    unusable: list[tuple[str, str]] = []
     if kind in _SIZES:
         listed = client.chat_json(
             READER_SYSTEM_PROMPT, sizes_prompt(kind), images=pictures, json_schema=sizes_schema(kind), max_tokens=1600
         ).get("sizes")
-        sizes = [s for s in map(read_label, listed if isinstance(listed, list) else []) if s is not None]
-    unit, written = _page_unit([*(s.text for s in sizes), words], str(said.get("unit", "")))
-    return SolidReading(kind, words, unit, written, sizes)
+        for raw in listed if isinstance(listed, list) else []:
+            size = read_label(raw)
+            if size is not None:
+                sizes.append(size)
+            elif isinstance(raw, dict) and any(c.isdigit() for c in str(raw.get("handwriting", ""))):
+                unusable.append((str(raw["handwriting"]).strip(), str(raw.get("measures", "other"))))
+        if any(_THREAD_RE.search(text) for text in [*(s.text for s in sizes), *(text for text, _ in unusable)]):
+            kind = OTHER
+    unit, written, several = _page_unit(sizes, words, str(said.get("unit", "")))
+    if several:
+        note = "The page has more than one unit, and none is written here. Check it."
+        sizes = [s if s.unit else replace(s, doubtful=s.doubtful or note) for s in sizes]
+    return SolidReading(kind, words, unit, written, sizes, unusable)

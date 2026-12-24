@@ -19,6 +19,7 @@ Zero Qt, VTK, OCP, or Python ML dependencies.
 from __future__ import annotations
 
 import copy
+import logging
 import math
 import threading
 from collections.abc import Sequence
@@ -93,6 +94,7 @@ REPLY_TIMEOUT_GPU_S = 600.0
 REPLY_TIMEOUT_CPU_S = 3600.0
 # Photos of one part that are shown together for the question what it is
 MAX_NAMING_PHOTOS = 4
+_LOG = logging.getLogger("cad3dprint.vlm_harness")
 
 
 class LocalAiSetupRequiredError(RuntimeError):
@@ -1525,7 +1527,12 @@ class DrawingIngestHarness:
         blueprint = assemble_blueprint_from_vlm(raw_payloads, name=name, default_unit=default_unit)
         self._check_cancelled()
         # The reading above takes everything for a flat part. This says if it is one, for the form that asks the owner
-        blueprint.solid = read_solid([prepared.oriented_bgr for _, prepared in raw_payloads[:MAX_NAMING_PHOTOS]], client)
+        try:
+            blueprint.solid = read_solid([prepared.oriented_bgr for _, prepared in raw_payloads[:MAX_NAMING_PHOTOS]], client)
+        except LocalAiRuntimeError:  # an answer that was cut off must not throw the flat reading away
+            self._check_cancelled()
+            _LOG.warning("The question what the object is failed", exc_info=True)
+            blueprint.warnings.append("The local AI did not say what the object is. If it is not flat, use Choose Shape.")
         return blueprint
 
     def ingest(

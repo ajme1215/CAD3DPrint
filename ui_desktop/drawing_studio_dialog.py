@@ -659,7 +659,8 @@ class BaseDrawingStudioDialog(QDialog):
         self._setup_prompt_fn = setup_prompt_fn
         self._photos_prompt_fn = photos_prompt_fn
         self._solid_form_fn = solid_form_fn
-        self._solid_part: SolidPart | None = None  # what was filled in last, for opening the form again
+        self._solid_parts: dict[object, SolidPart] = {}  # what was filled in, per drawing, for opening the form again
+        self._read_paths: list[str] | None = None  # the photos the open drawing was read from; ``None``: from no photo
 
         self.source_blueprint: DrawingBlueprint | None = None
         self.variant_bundle: VariantStudioBundle | None = None
@@ -997,6 +998,7 @@ class BaseDrawingStudioDialog(QDialog):
     def clear_photos(self) -> None:
         self._photo_entries.clear()
         self._photos_meaning = ""
+        self._solid_parts.clear()
         self._prepared_images.clear()
         self.photo_list.clear()
         self.lbl_source_photo.setPixmap(QPixmap())
@@ -1112,6 +1114,7 @@ class BaseDrawingStudioDialog(QDialog):
             )
             return bp, preps
 
+        self._paths_in_work = [str(p) for p in paths]
         worker = _StudioWorker(_job, self)
         worker.finished_ok.connect(self._on_analysis_ok)
         worker.setup_required.connect(self._on_analysis_setup_required)
@@ -1148,6 +1151,7 @@ class BaseDrawingStudioDialog(QDialog):
         bp, preps = payload  # type: ignore[misc]
         self._prepared_images = list(preps)
         self.load_blueprint(bp)
+        self._read_paths = self._paths_in_work
         self._refresh_source_photo_view()
         self.lbl_status.setText(f"Loaded '{bp.name}' ({len(bp.views)} view(s)).")
         self._update_action_states()
@@ -1177,24 +1181,37 @@ class BaseDrawingStudioDialog(QDialog):
         """Ask what the part is and which sizes it has; returns how the form was left."""
         if self.is_busy():
             return CANCEL
-        bp = self.source_blueprint
+        photo = self._photo_not_read()
+        bp = self.source_blueprint if photo is None else None  # the open drawing is about another photo
         reading = bp.solid if bp is not None else None
+        about = photo or self._part_index
         if self._solid_form_fn is not None:
-            outcome, part = self._solid_form_fn(reading, self._solid_part)
+            outcome, part = self._solid_form_fn(reading, self._solid_parts.get(about))
         else:
             dlg = SolidPartDialog(
                 self,
                 reading=reading,
-                part=self._solid_part,
+                part=self._solid_parts.get(about),
                 photo=self._photo_for_the_form(),
                 refused_as_flat=bp is not None and bool(not_understood_reason(bp)),
+                unit=str(self.cmb_unit.currentData()),
             )
             dlg.exec()
             outcome, part = dlg.outcome, dlg.part
-        self._solid_part = part if part.kind else None
+        self._solid_parts.pop(about, None)
+        if part.kind:
+            self._solid_parts[about] = part
         if outcome == BUILD:
             self._build_solid(part, bp.name if bp is not None else "")
         return outcome
+
+    def _photo_not_read(self) -> str | None:
+        """The selected photo, if the open drawing was read from other ones."""
+        row = self.photo_list.currentRow()
+        if self._read_paths is None or not 0 <= row < len(self._photo_entries):
+            return None
+        path = str(self._photo_entries[row]["path"])
+        return None if path in self._read_paths else path
 
     def _build_solid(self, part: SolidPart, name: str) -> None:
         self.open_in_sketch_mode = False
@@ -1247,7 +1264,8 @@ class BaseDrawingStudioDialog(QDialog):
         self.lbl_part.setVisible(len(self._parts) > 1)
         self.cmb_part.setVisible(len(self._parts) > 1)
         self.source_blueprint = first
-        self._solid_part = None  # that was about another sketch
+        self._solid_parts.clear()  # they were about another sketch
+        self._read_paths = None
         self._regenerate_bundle(keep_variant=False)
 
     def _on_part_selected(self, index: int) -> None:

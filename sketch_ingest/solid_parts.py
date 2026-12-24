@@ -9,9 +9,10 @@ GUI-free and kernel-free. All sizes are in millimeters.
 from __future__ import annotations
 
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 
-from sketch_ingest.size_text import UNIT_MM, short_size
+from sketch_ingest.size_text import UNIT_MM, limit_text
 
 FLAT_PART = "flat_part"
 BOX = "box"
@@ -39,6 +40,7 @@ BUILDABLE_KINDS: frozenset[str] = frozenset({BOX, CYLINDER, BENT_BRACKET, CONE, 
 
 NO_HOLE, THROUGH, BLIND = "none", "through", "blind"
 MAX_SIZE_MM = 2000.0
+MIN_SIZE_MM = 0.05  # far below what can be printed; smaller ones do not build reliably
 _TOL_MM = 0.01  # the thinnest wall that counts as one
 
 
@@ -163,6 +165,7 @@ class SolidReading:
     unit: str = "mm"
     unit_written: bool = True  # False: no unit is on the page, so a bare number may be anything
     sizes: list[ReadSize] = field(default_factory=list)
+    unusable: list[tuple[str, str]] = field(default_factory=list)  # (text, measures) of labels that are no size
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -174,6 +177,7 @@ class SolidReading:
                 {"text": s.text, "value": s.value, "unit": s.unit, "measures": s.measures, "doubtful": s.doubtful}
                 for s in self.sizes
             ],
+            "unusable": [list(pair) for pair in self.unusable],
         }
 
     @classmethod
@@ -188,6 +192,7 @@ class SolidReading:
                 ReadSize(str(s["text"]), float(s["value"]), str(s["unit"]), str(s["measures"]), str(s.get("doubtful", "")))
                 for s in data.get("sizes", [])  # type: ignore[union-attr]
             ],
+            unusable=[(str(text), str(measures)) for text, measures in data.get("unusable", [])],  # type: ignore[union-attr]
         )
 
 
@@ -199,6 +204,7 @@ class SolidPart:
     sizes: dict[str, float | None] = field(default_factory=dict)
     choices: dict[str, str] = field(default_factory=dict)
     unit: str = "mm"  # the unit the part is shown in
+    bare: dict[str, float] = field(default_factory=dict)  # sizes copied from a page without a unit: the plain number
 
     def size(self, key: str) -> float | None:
         return self.sizes.get(key)
@@ -304,6 +310,8 @@ def fit_problems(part: SolidPart) -> list[str]:
             wrong.append(f"{box.label} must be more than 0.")
         elif mm is not None and mm > MAX_SIZE_MM:
             wrong.append(f"{box.label} is more than 2 meters. Check the units.")
+        elif mm is not None and 0.0 < mm < MIN_SIZE_MM:
+            wrong.append(f"{box.label} is too small to be built. Check the units.")
     if wrong:
         return wrong
 
@@ -319,7 +327,7 @@ def fit_problems(part: SolidPart) -> list[str]:
         if given.get(slope) is not None and reach is not None and pointed_height(part) is None:
             wrong.append(
                 f"This is too short to reach a tip over the middle of the base: {_SLOPE_SIZES[slope].label} must be more "
-                f"than {short_size(reach, part.unit)}. Is the size on another line?"
+                f"than {limit_text(reach, part.unit)}. Is the size on another line?"
             )
         return wrong
     length, across = ("height", "width") if part.kind == BOX else ("length", "outer_diameter")
@@ -345,7 +353,7 @@ def _bracket_problems(part: SolidPart, given: dict[str, float | None]) -> list[s
             continue
         bend = thick + (radius or 0.0)  # the leg is flat from here on
         if length is not None and bend >= length - _TOL_MM:
-            wrong.append(f"The {name} is too short for this thickness and bend.")
+            wrong.append(f"The {name} is too short: it needs a straight piece after the thickness and the bend.")
             continue
         across = given.get(f"{leg}_hole_diameter")
         if across is None:
@@ -365,13 +373,19 @@ def _bracket_problems(part: SolidPart, given: dict[str, float | None]) -> list[s
     return wrong
 
 
-def reasons_not_to_build_solid(part: SolidPart) -> list[str]:
-    """Empty if the part may be built."""
+def reasons_not_to_build_solid(part: SolidPart, not_read: Mapping[str, str] | None = None) -> list[str]:
+    """Empty if the part may be built. ``not_read``: box key -> text in the box that is no size."""
     reason = cannot_build_reason(part.kind)
     if reason:
         return [reason]
-    missing = missing_sizes_of(part)
-    return ([f"Still empty: {', '.join(missing)}."] if missing else []) + fit_problems(part)
+    not_read = not_read or {}
+    wrong = {box.label: not_read[box.key] for box in size_boxes(part) if not_read.get(box.key) and part.size(box.key) is None}
+    missing = [label for label in missing_sizes_of(part) if label not in wrong]
+    return (
+        [f"{label}: '{text}' is not a size in mm, cm or inches." for label, text in wrong.items()]
+        + ([f"Still empty: {', '.join(missing)}."] if missing else [])
+        + fit_problems(part)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -381,7 +395,7 @@ class Prefill:
     part: SolidPart
     notes: dict[str, str]  # box key -> what was read there
     doubtful: frozenset[str]  # box keys to check
-    bare: frozenset[str]  # box keys whose number has no unit on the page
+    bare: dict[str, float]  # box key -> the plain number, where no unit is on the page
 
 
 def prefill(reading: SolidReading, kind: str | None = None) -> Prefill:
@@ -393,7 +407,7 @@ def prefill(reading: SolidReading, kind: str | None = None) -> Prefill:
     part = SolidPart(kind or reading.kind)
     notes: dict[str, str] = {}
     doubtful: set[str] = set()
-    bare: set[str] = set()
+    bare: dict[str, float] = {}
     boxes = _every_box(part.kind)
     names = {_ALSO_FILLS.get((part.kind, key), key): box.label for key, box in reversed(boxes.items())}
     sides = _two_base_sides(reading) if part.kind == PYRAMID else []
@@ -407,6 +421,10 @@ def prefill(reading: SolidReading, kind: str | None = None) -> Prefill:
                 notes[key] = f"Only one side of the base was read: '{found[0].text}'"
                 continue
         if not found:
+            useless = [text for text, measures in reading.unusable if measures == measure]
+            if useless:
+                notes[key] = f"Read: '{useless[0]}', which is not a size in mm, cm or inches. Type it."
+                doubtful.add(key)
             continue
         first = found[0]
         texts = list(dict.fromkeys(s.text for s in found))
@@ -430,8 +448,8 @@ def prefill(reading: SolidReading, kind: str | None = None) -> Prefill:
             notes[key] += f", also for {', '.join(dict.fromkeys(also))}. Check it."
             doubtful.add(key)
         if not first.unit and not reading.unit_written:
-            bare.add(key)
-    return Prefill(part, notes, frozenset(doubtful), frozenset(bare))
+            bare[key] = first.value
+    return Prefill(part, notes, frozenset(doubtful), bare)
 
 
 def _two_base_sides(reading: SolidReading) -> list[ReadSize]:
@@ -456,4 +474,5 @@ def sizes_not_shown(reading: SolidReading, part: SolidPart) -> list[str]:
     """Labels that were read on the page and belong to no box that is asked for now."""
     asked = {_ALSO_FILLS.get((part.kind, box.key), box.key) for box in size_boxes(part)}
     shown = {s.text for s in reading.sizes if s.measures in asked}
-    return [t for t in dict.fromkeys(s.text for s in reading.sizes) if t not in shown]
+    shown |= {text for text, measures in reading.unusable if measures in asked}
+    return [t for t in dict.fromkeys([*(s.text for s in reading.sizes), *(text for text, _ in reading.unusable)]) if t not in shown]
