@@ -16,7 +16,7 @@ from PySide6.QtWidgets import QApplication, QPushButton
 
 from sketch_ingest import DrawingIngestHarness
 from sketch_ingest.local_ai import JsonFileSettingsStore, LocalAiSettingsManager
-from sketch_ingest.solid_parts import BOX, CYLINDER, FLAT_PART, OTHER, SolidPart, SolidReading
+from sketch_ingest.solid_parts import BENT_BRACKET, BOX, CYLINDER, FLAT_PART, OTHER, SolidPart, SolidReading
 from solid_sheets import draw_sheet
 from test_solid_reading import BUSHING, Model, reading_of, said
 from ui_desktop.app import create_application
@@ -262,3 +262,46 @@ def test_opening_the_form_again_shows_what_was_filled_in(form):
     part = SolidPart(CYLINDER, {"outer_diameter": 28.0, "length": 21.0, "hole_diameter": 12.0}, {"hole": "through"})
     dlg = form(reading_of(CYLINDER, *BUSHING), part=part)
     assert dlg.part.sizes == part.sizes and dlg.part.choices == part.choices and dlg.btn_build.isEnabled()
+
+
+# ---- Bent bracket -------------------------------------------------------------------------------------
+
+BRACKET = [
+    said("45 mm", 45, "standing_leg"),
+    said("50 mm", 50, "lying_leg"),
+    said("2x dia 8", 8, "hole_diameter"),
+]
+
+
+def test_a_bracket_asks_for_what_the_views_leave_out(form):
+    dlg = form(reading_of(BENT_BRACKET, *BRACKET))
+    for word in ("Strip width", "Material thickness", "Inside bend radius", "Holes in the lying leg", "Holes in the standing leg"):
+        assert word in dlg.lbl_problem.text()
+    for key, text in (("strip_width", "30"), ("thickness", "3"), ("bend_radius", "0")):
+        type_into(dlg, key, text)
+    answer(dlg, "lying_holes", "0")
+    assert not dlg.btn_build.isEnabled() and "'2x dia 8'" in dlg.lbl_read.text()
+    answer(dlg, "standing_holes", "2")
+    assert dlg.edit("standing_hole_diameter").text() == "8 mm" and dlg.part.sizes["thickness"] == 3.0
+    type_into(dlg, "standing_1_from_corner", "15")
+    type_into(dlg, "standing_2_from_corner", "35")
+    assert not dlg.btn_build.isEnabled()
+    next(b for b in dlg.findChildren(QPushButton) if "Middle of the Strip" in b.text()).click()
+    assert dlg.part.sizes["standing_1_from_side"] == dlg.part.sizes["standing_2_from_side"] == 15.0
+    assert dlg.btn_build.isEnabled(), dlg.lbl_problem.text()
+
+
+def test_the_photo_of_a_bracket_becomes_the_part(studio):
+    def owner(reading, part):
+        dlg = SolidPartDialog(reading=reading, part=part)
+        answer(dlg, "lying_holes", "0")
+        answer(dlg, "standing_holes", "0")
+        for key, text in (("strip_width", "30"), ("thickness", "3"), ("bend_radius", "2")):
+            type_into(dlg, key, text)
+        dlg.btn_build.click()
+        return dlg.outcome, dlg.part
+
+    dlg, _ = studio("bent bracket", Model("bent_strip", BRACKET), answer=owner)
+    assert dlg.generated_document is not None, dlg.lbl_status.text()
+    m = dlg.generated_document.last_build.metrics
+    assert [m.bbox_max_mm[i] - m.bbox_min_mm[i] for i in range(3)] == pytest.approx([50, 30, 45], abs=1e-3)

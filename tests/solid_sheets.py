@@ -189,6 +189,29 @@ def bent_bracket_in_3d(img) -> None:
     text(img, "25 mm", (1150, 800))
 
 
+def _dia_sign(img, at, r=20) -> None:
+    arc(img, at, (r, r), thick=3)
+    line(img, (at[0] - r, at[1] + r + 6), (at[0] + r, at[1] - r - 6), thick=3)
+
+
+def bent_bracket_in_inches(img) -> None:
+    """Two views with the sign for a diameter; the strip width and the thickness are missing."""
+    line(img, (300, 250), (330, 250), (330, 820), (900, 820), (900, 850), (300, 850), closed=True)
+    text(img, "Side view", (480, 220), 1.3)
+    arrow(img, (230, 250), (230, 850))
+    text(img, '5"', (150, 560))
+    arrow(img, (300, 920), (900, 920))
+    text(img, '4 1/2"', (520, 1000))
+    line(img, (1100, 250), (1400, 250), (1400, 850), (1100, 850), closed=True)
+    line(img, (1100, 820), (1400, 820), thick=3)
+    text(img, "Front view", (1130, 220), 1.3)
+    arc(img, (1250, 420), (45, 45))
+    arc(img, (1250, 640), (45, 45))
+    line(img, (1285, 390), (1420, 130), thick=2)
+    _dia_sign(img, (1340, 80))
+    text(img, '3/8"', (1380, 100))
+
+
 # ---- Flat parts and parts that cannot be built yet ------------------------------------------------------
 
 
@@ -266,6 +289,7 @@ SHEETS: dict[str, tuple[str, Callable[[np.ndarray], None]]] = {
     "box with hole": ("box", box_with_hole),
     "bent bracket": ("bent_bracket", bent_bracket),
     "bent bracket in 3d": ("bent_bracket", bent_bracket_in_3d),
+    "bent bracket in inches": ("bent_bracket", bent_bracket_in_inches),
     "cone": ("cone", cone),
     "pyramid": ("pyramid", pyramid),
     "pyramid with height": ("pyramid", pyramid_with_height),

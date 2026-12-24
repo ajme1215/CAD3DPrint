@@ -10,6 +10,7 @@ import pytest
 from sketch_ingest import DrawingBlueprint, DrawingIngestHarness
 from sketch_ingest.size_text import numbers_in, size_text, typed_size_mm
 from sketch_ingest.solid_parts import (
+    BENT_BRACKET,
     BOX,
     CYLINDER,
     FLAT_PART,
@@ -209,3 +210,20 @@ def test_a_label_that_no_box_asks_for_is_still_named():
     assert sizes_not_shown(reading, SolidPart(CYLINDER, choices={"hole": "none"})) == ["ID 12 mm"]
     assert sizes_not_shown(reading, SolidPart(CYLINDER, choices={"hole": "through"})) == []
     assert sizes_not_shown(reading, SolidPart(BOX)) == ["OD 28 mm", "20 mm", "ID 12 mm"]
+
+
+def test_the_hole_size_of_a_bracket_fills_both_legs_without_a_warning():
+    fill = prefill(reading_of(BENT_BRACKET, said("2x dia 8", 8, "hole_diameter"), said("50 mm", 50, "lying_leg")))
+    assert fill.part.sizes == {"lying_leg": 50.0, "lying_hole_diameter": 8.0, "standing_hole_diameter": 8.0}
+    assert not fill.doubtful
+
+
+def test_two_sizes_in_one_label_are_not_one_size_used_twice():
+    label = "12 mm hole, 10 mm deep"
+    fill = prefill(reading_of(BOX, said(label, 12, "hole_diameter"), said(label, 10, "hole_depth")))
+    assert fill.part.sizes == {"hole_diameter": 12.0, "hole_depth": 10.0} and not fill.doubtful
+
+
+def test_a_label_that_a_box_shows_is_not_listed_as_unused():
+    reading = reading_of(BENT_BRACKET, said('7"', 7, "standing_leg"), said('7"', 7, "hole_position"), said('5"', 5, "other"))
+    assert sizes_not_shown(reading, SolidPart(BENT_BRACKET)) == ['5"']

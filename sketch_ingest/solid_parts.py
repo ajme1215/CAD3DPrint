@@ -8,6 +8,7 @@ GUI-free and kernel-free. All sizes are in millimeters.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 from sketch_ingest.size_text import UNIT_MM
@@ -34,7 +35,7 @@ KIND_NAMES: dict[str, tuple[str, str]] = {
 }
 
 # Kinds that ``solid_builder`` can build
-BUILDABLE_KINDS: frozenset[str] = frozenset({BOX, CYLINDER})
+BUILDABLE_KINDS: frozenset[str] = frozenset({BOX, CYLINDER, BENT_BRACKET})
 
 NO_HOLE, THROUGH, BLIND = "none", "through", "blind"
 MAX_SIZE_MM = 2000.0
@@ -48,6 +49,7 @@ class SizeBox:
     key: str
     label: str
     zero_ok: bool = False
+    hint: str = "Type the size"  # shown while the box is empty
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,10 +61,17 @@ class ChoiceBox:
     options: tuple[tuple[str, str], ...]  # (value, text)
 
 
+_TO_THE_MIDDLE = "Type the size, to the middle of the hole"
 _HOLE = ChoiceBox("hole", "Hole", ((NO_HOLE, "No hole"), (THROUGH, "All the way through"), (BLIND, "To a depth")))
+MAX_LEG_HOLES = 4
+_HOLE_COUNT = tuple((str(n), str(n) if n else "None") for n in range(MAX_LEG_HOLES + 1))
 _CHOICES: dict[str, tuple[ChoiceBox, ...]] = {
     BOX: (ChoiceBox("hole", "Hole in the top", _HOLE.options),),
     CYLINDER: (ChoiceBox("hole", "Hole along the middle", _HOLE.options),),
+    BENT_BRACKET: (
+        ChoiceBox("lying_holes", "Holes in the lying leg", _HOLE_COUNT),
+        ChoiceBox("standing_holes", "Holes in the standing leg", _HOLE_COUNT),
+    ),
 }
 _HOLE_DIAMETER = SizeBox("hole_diameter", "Hole diameter")
 _HOLE_DEPTH = SizeBox("hole_depth", "Hole depth")
@@ -73,10 +82,21 @@ _SIZES: dict[str, tuple[SizeBox, ...]] = {
         SizeBox("height", "Height"),
     ),
     CYLINDER: (SizeBox("outer_diameter", "Outer diameter"), SizeBox("length", "Length")),
+    BENT_BRACKET: (
+        SizeBox("lying_leg", "Lying leg, outside length"),
+        SizeBox("standing_leg", "Standing leg, outside height"),
+        SizeBox("strip_width", "Strip width"),
+        SizeBox("thickness", "Material thickness"),
+        SizeBox("bend_radius", "Inside bend radius (0 = sharp)", zero_ok=True),
+    ),
 }
+LEGS = ("lying", "standing")
+_LEG_HOLE_DIAMETER = {leg: SizeBox(f"{leg}_hole_diameter", f"{leg.capitalize()} leg, hole diameter") for leg in LEGS}
+# What the AI calls "hole_diameter" on a bracket may be the size of the holes in either leg
+_ALSO_FILLS = {(BENT_BRACKET, box.key): "hole_diameter" for box in _LEG_HOLE_DIAMETER.values()}
 _HOLE_PLACE = (
-    SizeBox("hole_from_left", "Left side to the middle of the hole"),
-    SizeBox("hole_from_front", "Front to the middle of the hole"),
+    SizeBox("hole_from_left", "Hole, from the left side", hint=_TO_THE_MIDDLE),
+    SizeBox("hole_from_front", "Hole, from the front", hint=_TO_THE_MIDDLE),
 )
 
 
@@ -154,7 +174,21 @@ def size_boxes(part: SolidPart) -> list[SizeBox]:
             boxes.append(_HOLE_DEPTH)
         if part.kind == BOX:
             boxes.extend(_HOLE_PLACE)
+    if part.kind == BENT_BRACKET:
+        for leg in LEGS:
+            count = leg_hole_count(part, leg)
+            if count:
+                boxes.append(_LEG_HOLE_DIAMETER[leg])
+            for n in range(1, count + 1):
+                which = f"{leg.capitalize()} leg, hole {n}" if count > 1 else f"{leg.capitalize()} leg, hole"
+                boxes.append(SizeBox(f"{leg}_{n}_from_corner", f"{which} from outside corner", hint=_TO_THE_MIDDLE))
+                boxes.append(SizeBox(f"{leg}_{n}_from_side", f"{which} from strip side", hint=_TO_THE_MIDDLE))
     return boxes
+
+
+def leg_hole_count(part: SolidPart, leg: str) -> int:
+    chosen = part.choices.get(f"{leg}_holes", "")
+    return int(chosen) if chosen in dict(_HOLE_COUNT) else 0
 
 
 def choice_boxes(part: SolidPart) -> list[ChoiceBox]:
@@ -166,6 +200,8 @@ def _every_box(kind: str) -> dict[str, SizeBox]:
     if kind not in _SIZES:
         return {}
     boxes = [*_SIZES[kind], *((_HOLE_DIAMETER, _HOLE_DEPTH) if kind in (BOX, CYLINDER) else ())]
+    if kind == BENT_BRACKET:
+        boxes += _LEG_HOLE_DIAMETER.values()
     return {box.key: box for box in boxes}
 
 
@@ -203,6 +239,8 @@ def fit_problems(part: SolidPart) -> list[str]:
         a, b = given.get(small), given.get(large)
         return a is not None and b is not None and a >= b - _TOL_MM
 
+    if part.kind == BENT_BRACKET:
+        return _bracket_problems(part, given)
     length, across = ("height", "width") if part.kind == BOX else ("length", "outer_diameter")
     if part.kind == CYLINDER and too_big("hole_diameter", across):
         wrong.append("The hole is as wide as the part or wider.")
@@ -214,6 +252,35 @@ def fit_problems(part: SolidPart) -> list[str]:
             at, full = given.get(place), given.get(side)
             if at is not None and full is not None and not radius + _TOL_MM < at < full - radius - _TOL_MM:
                 wrong.append(f"The hole runs into the {name}.")
+    return wrong
+
+
+def _bracket_problems(part: SolidPart, given: dict[str, float | None]) -> list[str]:
+    wrong = []
+    thick, radius, width = given["thickness"], given["bend_radius"], given["strip_width"]
+    for leg in LEGS:
+        name, length = f"{leg} leg", given[f"{leg}_leg"]
+        if thick is None:
+            continue
+        bend = thick + (radius or 0.0)  # the leg is flat from here on
+        if length is not None and bend >= length - _TOL_MM:
+            wrong.append(f"The {name} is too short for this thickness and bend.")
+            continue
+        across = given.get(f"{leg}_hole_diameter")
+        if across is None:
+            continue
+        places = [(given[f"{leg}_{n}_from_corner"], given[f"{leg}_{n}_from_side"]) for n in range(1, leg_hole_count(part, leg) + 1)]
+        for n, (along, aside) in enumerate(places, start=1):
+            which = f"Hole {n} in the {name}" if len(places) > 1 else f"The hole in the {name}"
+            if along is not None and along <= bend + 0.5 * across + _TOL_MM:
+                wrong.append(f"{which} runs into the bend.")
+            if along is not None and length is not None and along >= length - 0.5 * across - _TOL_MM:
+                wrong.append(f"{which} runs over the end of the leg.")
+            if aside is not None and width is not None and not 0.5 * across + _TOL_MM < aside < width - 0.5 * across - _TOL_MM:
+                wrong.append(f"{which} runs over the side of the strip.")
+            for m, other in enumerate(places[: n - 1], start=1):
+                if None not in (along, aside, *other) and math.dist((along, aside), other) <= across + _TOL_MM:  # type: ignore[arg-type]
+                    wrong.append(f"Holes {m} and {n} in the {name} run into each other.")
     return wrong
 
 
@@ -248,7 +315,7 @@ def prefill(reading: SolidReading, kind: str | None = None) -> Prefill:
     bare: set[str] = set()
     boxes = _every_box(part.kind)
     for key in boxes:
-        found = [s for s in reading.sizes if s.measures == key]
+        found = [s for s in reading.sizes if s.measures == _ALSO_FILLS.get((part.kind, key), key)]
         if not found:
             continue
         first = found[0]
@@ -261,7 +328,7 @@ def prefill(reading: SolidReading, kind: str | None = None) -> Prefill:
         notes[key] = f"Read: '{first.text}'"
         also = [
             boxes[s.measures].label for s in reading.sizes
-            if s.measures != key and s.measures in boxes and s.text == first.text
+            if s.measures != key and s.measures in boxes and (s.text, s.value) == (first.text, first.value)
         ]
         if first.doubtful:
             notes[key] += f". {first.doubtful}"
@@ -276,5 +343,6 @@ def prefill(reading: SolidReading, kind: str | None = None) -> Prefill:
 
 def sizes_not_shown(reading: SolidReading, part: SolidPart) -> list[str]:
     """Labels that were read on the page and belong to no box that is asked for now."""
-    asked = {box.key for box in size_boxes(part)}
-    return list(dict.fromkeys(s.text for s in reading.sizes if s.measures not in asked))
+    asked = {_ALSO_FILLS.get((part.kind, box.key), box.key) for box in size_boxes(part)}
+    shown = {s.text for s in reading.sizes if s.measures in asked}
+    return [t for t in dict.fromkeys(s.text for s in reading.sizes) if t not in shown]

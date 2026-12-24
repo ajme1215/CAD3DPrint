@@ -14,6 +14,7 @@ from cad_core.units import Length, Unit
 from print_export.exporters import export_stl
 from sketch_ingest.solid_builder import build_solid_part
 from sketch_ingest.solid_parts import (
+    BENT_BRACKET,
     BLIND,
     BOX,
     CYLINDER,
@@ -58,6 +59,20 @@ def box(hole=NO_HOLE, **sizes) -> SolidPart:
     return SolidPart(BOX, {"width": 60.0, "depth": 45.0, "height": 25.0, **sizes}, {"hole": hole})
 
 
+def bracket(radius=0.0, lying=(), standing=(), **sizes) -> SolidPart:
+    """Legs 50 and 45 mm outside, strip 30 x 3 mm; ``lying`` / ``standing``: (from the corner, from the side) per hole."""
+    given = {"lying_leg": 50.0, "standing_leg": 45.0, "strip_width": 30.0, "thickness": 3.0, "bend_radius": radius}
+    for leg, places in (("lying", lying), ("standing", standing)):
+        if places:
+            given[f"{leg}_hole_diameter"] = 8.0 if leg == "lying" else 6.0
+        for n, (along, aside) in enumerate(places, start=1):
+            given |= {f"{leg}_{n}_from_corner": along, f"{leg}_{n}_from_side": aside}
+    choices = {"lying_holes": str(len(lying)), "standing_holes": str(len(standing))}
+    return SolidPart(BENT_BRACKET, given | sizes, choices)
+
+
+SHARP = (50 * 3 + 42 * 3) * 30.0  # the L from the side, times the strip width
+ROUNDED = SHARP - (1 - math.pi / 4) * (7**2 - 4**2) * 30  # outside radius 4 + 3, inside radius 4
 BOX_HOLE = {"hole_diameter": 12.0, "hole_from_left": 20.0, "hole_from_front": 15.0}
 ROUND = math.pi / 4.0
 
@@ -67,6 +82,16 @@ PARTS = {
     "cup": (cylinder(BLIND, hole_diameter=12.0, hole_depth=8.0), (28, 28, 20), ROUND * (28**2 * 20 - 12**2 * 8)),
     "box": (box(), (60, 45, 25), 60 * 45 * 25),
     "box, hole through": (box(THROUGH, **BOX_HOLE), (60, 45, 25), (60 * 45 - ROUND * 144) * 25),
+    "bracket, sharp": (bracket(), (50, 30, 45), SHARP),
+    "bracket, rounded": (bracket(4.0), (50, 30, 45), ROUNDED),
+    "bracket, one hole in each leg": (
+        bracket(4.0, [(35.0, 15.0)], [(30.0, 15.0)]), (50, 30, 45), ROUNDED - math.pi * (4**2 + 3**2) * 3
+    ),
+    "bracket, more holes": (
+        bracket(0.0, [(15.0, 10.0), (40.0, 20.0)], [(20.0, 15.0), (30.0, 15.0), (40.0, 15.0)]),
+        (50, 30, 45),
+        SHARP - math.pi * (2 * 4**2 + 3 * 3**2) * 3,
+    ),
     "box, hole to a depth": (box(BLIND, hole_depth=10.0, **BOX_HOLE), (60, 45, 25), 60 * 45 * 25 - ROUND * 144 * 10),
 }
 
@@ -105,6 +130,40 @@ def test_every_size_can_be_changed_later_and_the_hole_follows(tmp_path):
     assert size_and_volume(again)[1] == pytest.approx(volume, rel=1e-6)
 
 
+def _is_solid(doc: PartDocument, x: float, y: float, z: float) -> bool:
+    from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+    from OCP.gp import gp_Pnt
+    from OCP.TopAbs import TopAbs_IN
+
+    return BRepClass3d_SolidClassifier(doc.last_build.shape, gp_Pnt(x, y, z), 1e-6).State() == TopAbs_IN
+
+
+def test_the_holes_of_a_bracket_are_where_the_form_says():
+    doc = build_solid_part(bracket(0.0, [(35.0, 10.0)], [(30.0, 20.0)]))
+    assert not _is_solid(doc, 35.0, 10.0, 1.5) and _is_solid(doc, 35.0, 20.0, 1.5)  # lying leg: along X, side along Y
+    assert not _is_solid(doc, 1.5, 20.0, 30.0) and _is_solid(doc, 1.5, 10.0, 30.0)  # standing leg: up along Z
+
+
+@pytest.mark.parametrize("radius", [0.0, 4.0])
+def test_the_sizes_of_a_bracket_can_be_changed_later(radius):
+    doc = build_solid_part(bracket(radius, [(35.0, 15.0)], [(30.0, 15.0)]))
+    sketch = doc.get_feature("sk_base").sketch
+    assert sketch.solve().dof == 0
+    for sketch_id, name, mm in (
+        ("sk_base", "lying_leg", 60.0), ("sk_base", "standing_leg", 55.0), ("sk_base", "thickness", 5.0),
+        ("sk_lying_holes", "lying_1_from_corner", 45.0), ("sk_standing_holes", "standing_1_from_side", 12.0),
+    ):
+        assert doc.update_sketch_dimension(sketch_id, name, mm), name
+    if radius:
+        assert doc.update_sketch_dimension("sk_base", "bend_radius", 6.0)
+    doc.get_feature("ext_base").distance = Length.from_mm(25.0)
+    assert doc.rebuild().success
+    sharp = (60 * 5 + 50 * 5) * 25 - math.pi * (4**2 + 3**2) * 5
+    volume = sharp - ((1 - math.pi / 4) * (11**2 - 6**2) * 25 if radius else 0.0)
+    assert size_and_volume(doc) == (pytest.approx([60, 25, 55], abs=1e-3), pytest.approx(volume, rel=1e-6))
+    assert not _is_solid(doc, 45.0, 15.0, 2.5) and not _is_solid(doc, 2.5, 12.0, 30.0)  # the holes stayed on their legs
+
+
 def test_a_part_in_inches_is_shown_in_inches():
     part = SolidPart(CYLINDER, {"outer_diameter": 25.4, "length": 50.8}, {"hole": NO_HOLE}, unit="in")
     doc = build_solid_part(part, "Peg")
@@ -140,6 +199,14 @@ def test_an_unanswered_hole_question_is_not_taken_as_no_hole():
         (cylinder(BLIND, hole_diameter=10.0, hole_depth=20.0), "All the way through"),
         (cylinder(outer_diameter=0.0), "more than 0"),
         (cylinder(length=5000.0), "Check the units"),
+        (bracket(thickness=45.0), "standing leg is too short"),
+        (bracket(43.0), "standing leg is too short"),
+        (bracket(0.0, [(6.0, 15.0)]), "runs into the bend"),
+        (bracket(4.0, [], [(9.0, 15.0)]), "runs into the bend"),
+        (bracket(0.0, [(47.0, 15.0)]), "over the end"),
+        (bracket(0.0, [], [(30.0, 28.0)]), "over the side"),
+        (bracket(0.0, [(20.0, 15.0), (25.0, 15.0)]), "into each other"),
+        (bracket(0.0, [(30.0, 15.0)], lying_hole_diameter=196.85), "over the side"),
         (box(THROUGH, hole_diameter=12.0, hole_from_left=5.0, hole_from_front=15.0), "left or right"),
         (box(THROUGH, hole_diameter=12.0, hole_from_left=20.0, hole_from_front=40.0), "front or back"),
         (box(THROUGH, hole_diameter=50.0, hole_from_left=30.0, hole_from_front=22.5), "front or back"),

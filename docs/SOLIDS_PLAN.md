@@ -58,3 +58,11 @@ hole tool on the top face, which follows the face when the height is changed.
 - Choices: "Hole" starts unanswered, so a hole is neither added nor left out without being said. The hole of a box goes into its top. For a hole
   in another side, type the sizes as if that side were the top. The place of the hole is always asked for ("Put the Hole in the Middle" fills it in).
 - Two different sizes read for one box leave it empty and name both. Sizes over 2 m are refused, because then the units are usually wrong.
+
+**Step 3, bent bracket (built 2026-12-23).** One L sketch seen from the edge of the strip, extruded by the strip width, plus one hole feature per leg on
+the inner face of that leg. The holes follow their leg when a length or the thickness is changed.
+- Real model on `Bracket`: named right, inches found, both legs read. The hole size it gives is nearly as big as a leg, so it is probably misread;
+  the owner has to check it. Strip width, thickness, bend radius, number of holes and their places are asked for, as expected.
+- Choices: leg lengths are outside lengths. Bend radius 0 is sharp inside and outside; otherwise the outside radius is the inside radius plus the
+  thickness. Up to 4 holes per leg, all of a leg with one diameter, measured from the outside corner and from the side of the strip.
+- A bend cannot be added later by changing 0 to a radius (the sketch has no arcs then): use Fillet, or build it again.

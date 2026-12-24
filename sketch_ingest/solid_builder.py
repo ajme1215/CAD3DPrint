@@ -10,6 +10,7 @@ from collections.abc import Callable
 
 from cad_core.modeling.document import PartDocument
 from cad_core.modeling.features import (
+    ExtrudeDirection,
     ExtrudeExtent,
     ExtrudeFeature,
     HoleFeature,
@@ -18,10 +19,30 @@ from cad_core.modeling.features import (
 )
 from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.references import FaceRef
-from cad_core.sketch.constraints import DiameterConstraint, HorizontalDistanceConstraint, VerticalDistanceConstraint
+from cad_core.sketch.constraints import (
+    DiameterConstraint,
+    EqualConstraint,
+    HorizontalConstraint,
+    HorizontalDistanceConstraint,
+    HorizontalPointsConstraint,
+    RadiusConstraint,
+    VerticalConstraint,
+    VerticalDistanceConstraint,
+    VerticalPointsConstraint,
+)
+from cad_core.sketch.entities import SketchPoint
 from cad_core.sketch.solver import Sketch
 from cad_core.units import DocumentUnits, Length, Unit
-from sketch_ingest.solid_parts import BOX, CYLINDER, NO_HOLE, THROUGH, SolidPart, reasons_not_to_build_solid
+from sketch_ingest.solid_parts import (
+    BENT_BRACKET,
+    BOX,
+    CYLINDER,
+    NO_HOLE,
+    THROUGH,
+    SolidPart,
+    leg_hole_count,
+    reasons_not_to_build_solid,
+)
 
 ORIGIN_ID = "origin"  # the sketch editor's name for the origin
 
@@ -87,15 +108,10 @@ def _hole_from_the_top(doc: PartDocument, part: SolidPart, top_mm: float, place:
         return
     sketch = _new_sketch("sk_hole", "Hole Position")
     diameter = _mm(part, "hole_diameter")
-    center = sketch.points[ORIGIN_ID]
     if place is not None:
-        center = sketch.add_point(*place)
-        for kind, axis_mm, key in (
-            (HorizontalDistanceConstraint, place[0], "hole_from_left"),
-            (VerticalDistanceConstraint, place[1], "hole_from_front"),
-        ):
-            sketch.add_constraint(kind(f"dim_{key}", ORIGIN_ID, center.id, Length.from_mm(axis_mm), name=key))
-    sketch.add_circle(center, 0.5 * diameter, construction=True)  # only its center places the hole
+        _place_hole(sketch, diameter, place, ("hole_from_left", "hole_from_front"))
+    else:
+        sketch.add_circle(sketch.points[ORIGIN_ID], 0.5 * diameter, construction=True)
     plane = SketchPlane.XY(top_mm)
     doc.add_feature(
         SketchFeature(
@@ -115,7 +131,100 @@ def _hole_from_the_top(doc: PartDocument, part: SolidPart, top_mm: float, place:
     )
 
 
+def _build_bent_bracket(doc: PartDocument, part: SolidPart) -> None:
+    """The strip seen from its edge, an L with its outside corner at the origin, extruded by the strip width.
+
+    The lying leg goes along X, the standing leg up along Z, the strip width along Y.
+    """
+    lying, standing, thick = _mm(part, "lying_leg"), _mm(part, "standing_leg"), _mm(part, "thickness")
+    radius = _mm(part, "bend_radius")
+    sketch = _new_sketch("sk_base", "Bent Strip from the Side")
+    corner = sketch.points[ORIGIN_ID]
+    end_low, end_high = sketch.add_point(lying, 0.0), sketch.add_point(lying, thick)
+    top_in, top_out = sketch.add_point(thick, standing), sketch.add_point(0.0, standing)
+    if radius > 0.0:
+        bend = thick + radius
+        middle = sketch.add_point(bend, bend)
+        low, high = sketch.add_point(bend, 0.0), sketch.add_point(bend, thick)
+        inner, outer = sketch.add_point(thick, bend), sketch.add_point(0.0, bend)
+    else:
+        low = outer = corner
+        high = inner = sketch.add_point(thick, thick)
+    level = [sketch.add_line(low, end_low), sketch.add_line(end_high, high), sketch.add_line(top_in, top_out)]
+    upright = [sketch.add_line(end_low, end_high), sketch.add_line(inner, top_in), sketch.add_line(top_out, outer)]
+    for i, line in enumerate(level):
+        sketch.add_constraint(HorizontalConstraint(f"level_{i}", line.id))
+    for i, line in enumerate(upright):
+        sketch.add_constraint(VerticalConstraint(f"upright_{i}", line.id))
+
+    def size(kind: type, key: str, a: SketchPoint, b: SketchPoint) -> None:
+        sketch.add_constraint(kind(f"dim_{key}", a.id, b.id, Length.from_mm(_mm(part, key)), name=key))
+
+    size(HorizontalDistanceConstraint, "lying_leg", corner, end_low)
+    size(VerticalDistanceConstraint, "standing_leg", corner, top_out)
+    size(VerticalDistanceConstraint, "thickness", end_low, end_high)
+    if radius > 0.0:
+        # Both arcs turn about one middle, straight above and beside the ends of the legs: the legs run into the bend
+        # smoothly, and both are equally thick
+        inside = sketch.add_arc(middle, inner, high, ccw=True)
+        sketch.add_arc(middle, outer, low, ccw=True)
+        for i, (a, b) in enumerate(((middle, low), (middle, high), (corner, outer))):
+            sketch.add_constraint(VerticalPointsConstraint(f"above_{i}", a.id, b.id))
+        for i, (a, b) in enumerate(((middle, inner), (middle, outer), (corner, low))):
+            sketch.add_constraint(HorizontalPointsConstraint(f"beside_{i}", a.id, b.id))
+        sketch.add_constraint(
+            RadiusConstraint("dim_bend_radius", inside.id, Length.from_mm(radius), name="bend_radius")
+        )
+    else:
+        sketch.add_constraint(EqualConstraint("same_thickness", upright[0].id, level[2].id))
+    plane = SketchPlane.XZ()
+    doc.add_feature(SketchFeature(id=sketch.id, name=sketch.name, plane=plane, sketch=sketch))
+    doc.add_feature(
+        ExtrudeFeature(
+            id="ext_base", name="Strip Width", sketch_id=sketch.id, distance=Length.from_mm(_mm(part, "strip_width")),
+            operation=OperationType.NEW_BODY, direction=ExtrudeDirection.REVERSE,
+        )
+    )
+    # Holes start on the inner faces, so "through" ends at the outer face of the same leg
+    _leg_holes(doc, part, "lying", SketchPlane.XY(thick), level[1].id)
+    _leg_holes(doc, part, "standing", SketchPlane.YZ(thick), upright[1].id)
+
+
+def _leg_holes(doc: PartDocument, part: SolidPart, leg: str, plane: SketchPlane, line_id: str) -> None:
+    count = leg_hole_count(part, leg)
+    if not count:
+        return
+    sketch = _new_sketch(f"sk_{leg}_holes", f"Hole Positions, {leg.capitalize()} Leg")
+    diameter = _mm(part, f"{leg}_hole_diameter")
+    for n in range(1, count + 1):
+        along, aside = f"{leg}_{n}_from_corner", f"{leg}_{n}_from_side"
+        across_key, up_key = (along, aside) if leg == "lying" else (aside, along)
+        _place_hole(sketch, diameter, (_mm(part, across_key), _mm(part, up_key)), (across_key, up_key))
+    doc.add_feature(
+        SketchFeature(
+            id=sketch.id, name=sketch.name, plane=plane, sketch=sketch,
+            face_ref=FaceRef("ext_base", "side", plane, entity_id=line_id),
+        )
+    )
+    doc.add_feature(
+        HoleFeature(
+            id=f"hole_{leg}", name=f"Holes, {leg.capitalize()} Leg", sketch_id=sketch.id,
+            diameter=Length.from_mm(diameter), depth=Length.from_mm(_mm(part, "thickness")),
+            extent=ExtrudeExtent.THROUGH_ALL,
+        )
+    )
+
+
+def _place_hole(sketch: Sketch, diameter_mm: float, at: tuple[float, float], keys: tuple[str, str]) -> None:
+    """A hole position with its two distances from the origin as named dimensions."""
+    center = sketch.add_point(*at)
+    for kind, distance_mm, key in zip((HorizontalDistanceConstraint, VerticalDistanceConstraint), at, keys):
+        sketch.add_constraint(kind(f"dim_{key}", ORIGIN_ID, center.id, Length.from_mm(distance_mm), name=key))
+    sketch.add_circle(center, 0.5 * diameter_mm, construction=True)  # only its center places the hole
+
+
 _BUILDERS: dict[str, Callable[[PartDocument, SolidPart], None]] = {
+    BENT_BRACKET: _build_bent_bracket,
     BOX: _build_box,
     CYLINDER: _build_cylinder,
 }

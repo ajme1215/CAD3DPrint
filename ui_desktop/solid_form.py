@@ -45,6 +45,13 @@ BUILD, FLAT, CANCEL = "build", "flat", "cancel"
 _GREY, _AMBER, _RED = "#9FB0C4", "#E8B04B", "#F06464"
 
 
+def _side_across(key: str) -> str:
+    """For the place of a hole between two sides: the box that says how far they are apart. Empty for other boxes."""
+    if key.endswith("_from_side"):
+        return "strip_width"
+    return {"hole_from_left": "width", "hole_from_front": "depth"}.get(key, "")
+
+
 class SizeEdit(QLineEdit):
     """A box for one size. Empty or unreadable text is no size: ``mm`` is then ``None``."""
 
@@ -55,7 +62,6 @@ class SizeEdit(QLineEdit):
         self.unit = unit
         self.mm: float | None = None
         self.is_bare = False  # the number has no unit on the page: it keeps its digits when the units are changed
-        self.setPlaceholderText("Type the size")
         self.textEdited.connect(self._on_typed)
 
     def set_mm(self, mm: float | None, *, bare: bool = False) -> None:
@@ -134,6 +140,7 @@ class SolidPartDialog(QDialog):
         scroll = QScrollArea(self)
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self._body = QWidget(scroll)
         self._form = QFormLayout(self._body)
         scroll.setWidget(self._body)
@@ -153,8 +160,9 @@ class SolidPartDialog(QDialog):
             btn.setAutoDefault(False)  # Enter in a size box must not press a button
             buttons.addWidget(btn)
         side.addLayout(buttons)
-        self.setMinimumWidth(520)
-        self.resize(1080 if photo is not None and not photo.isNull() else 560, 640)
+        with_photo = photo is not None and not photo.isNull()
+        self.setMinimumWidth(1100 if with_photo else 540)
+        self.resize(1160 if with_photo else 600, 720)
 
         guess = "" if reading is None or (refused_as_flat and reading.kind == FLAT_PART) else reading.kind
         if refused_as_flat and reading is not None and reading.kind == FLAT_PART:
@@ -247,23 +255,27 @@ class SolidPartDialog(QDialog):
             self._form.addRow(f"{question.label}:", combo)
         for box in extra:
             self._add_size(box)
-        if part.kind == BOX and "hole_from_left" in self._edits:
-            middle = QPushButton("Put the Hole in the Middle", self._body)
+        places = {key: _side_across(key) for key in self._edits if _side_across(key)}
+        if places:
+            what = "the Hole" if part.kind == BOX else "All Holes"
+            where = "in the Middle" if part.kind == BOX else "in the Middle of the Strip"
+            middle = QPushButton(f"Put {what} {where}", self._body)
             middle.setAutoDefault(False)
-            middle.clicked.connect(self._center_hole)
+            middle.clicked.connect(lambda: self._center_holes(places))
             self._form.addRow("", middle)
         self._refresh()
 
     def _add_size(self, box: SizeBox) -> None:
         mm, bare = self._values.get(box.key, (None, False))
         edit = SizeEdit(self.unit, self._body)
+        edit.setPlaceholderText(box.hint)
         edit.set_mm(mm, bare=bare)
         edit.changed.connect(self._refresh)
         self._edits[box.key] = edit
         self._form.addRow(f"{box.label}:", self._with_note(edit, box.key))
 
-    def _center_hole(self) -> None:
-        for place, side in (("hole_from_left", "width"), ("hole_from_front", "depth")):
+    def _center_holes(self, places: dict[str, str]) -> None:
+        for place, side in places.items():
             full = self._edits[side].mm
             if full is not None:
                 self._edits[place].set_mm(0.5 * full)
