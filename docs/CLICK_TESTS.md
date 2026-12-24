@@ -1,6 +1,6 @@
 # Open click tests (start here)
 
-Last updated 2026-12-24. Start with part D, then F and G. All of them can be done in the test copy. F and G need the newest `print-tools`; ask Claude to move the test copy first:
+Last updated 2026-12-24. Start with part D, then F and G. All of them can be done in the test copy. It has the newest `print-tools`, with text and threads:
 
     cd ~/Projects/CAD3DPrint/.claude/worktrees/test && ../../../.venv/bin/python -m ui_desktop.app
 

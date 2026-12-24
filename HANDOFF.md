@@ -31,9 +31,12 @@ state, the code map, known issues and the roadmap.
    ```
 4. **Current state (2026-12-24): start here.** The newest branch is **`print-tools`** (print checks, text, threads), checked out in `.claude/worktrees/overnight`. It sits on
    `named-sizes`, which has a review of everything since `main` with its fixes (§1), and that sits on `bracket-to-stl`. **Not pushed:** `print-tools`, and
-   on `named-sizes` everything after `674f6b5`. The backup push waits for one answer from the owner (asked 2026-12-24); see what is still
+   on `named-sizes` everything after `674f6b5`. The owner asked on 2026-12-24 to push `print-tools` as a backup if the check for photos, private
+   files and sizes from their sketches is clean. It found one thing: `e6e6bff` repeats a real rail size that is already public in `tests/test_bar_reader.py` and
+   `sketch_ingest/bar_reader.py` on `origin/named-sizes`. The push waits for the owner's answer on that. Normal push only, never `main`. See what is still
    local with `git log --oneline print-tools --not --remotes=origin`. Nothing is half done: **next is what the owner reports from `docs/CLICK_TESTS.md`** (part D first), fixed before
-   anything new. **Text and threads are built and reviewed too** (`docs/PRINT_TOOLS_PLAN.md` parts 2 and 3); the owner said to stop there. Nothing is
+   anything new. **Text and threads are built and reviewed too** (`docs/PRINT_TOOLS_PLAN.md` parts 2 and 3).
+   **NEXT TASK after those reports: Lay Flat and Move/Rotate** (§6, Phase 3C.2; asked for by the owner on 2026-12-24, nothing of it is built). Nothing is
    **merged into `main`**; merging needs the owner's OK. The main project folder
    is still on the older `holes-and-edges`. The worktree has no venv of its own: run `../../../.venv/bin/python` from there.
    - **Test copy:** the owner runs the app only from `.claude/worktrees/test` (detached; start:
@@ -51,7 +54,7 @@ state, the code map, known issues and the roadmap.
      - **5: built and reviewed** on the branch `named-sizes`, pushed as a backup (`docs/NAMED_SIZES_PLAN.md`). The click test is open;
        the state of each step is at the top of the plan.
      - **The owner's first click test** is worked in (`c781a68`, §1). The retest is open.
-     - **Test copy:** at `12971a6` (print checks, without text and threads). The owner was asked on 2026-12-24 whether it may move to the newest `print-tools`.
+     - **Test copy:** at the newest `print-tools` commit, moved 2026-12-24 with the owner's OK (`git -C ../test log -1 --oneline` shows which).
    - **Waiting for the owner:** the click tests in `docs/CLICK_TESTS.md` (part D, print checks, first; then F text and G threads; then what the review changed, bracket and rim, Sizes panel, names and formulas), and the rest of the hand test in
      `docs/OVERNIGHT.md` (parts A to E). Fix what is reported there first.
    - What the local model read on the owner's sketches is in `Sketch Pics/solid_reading_results.md` in the main project folder (git-ignored, text only).
@@ -806,4 +809,11 @@ Start: `.\.venv\Scripts\python.exe -m ui_desktop.app`.
     subprocess from `sketch_ingest/label_ocr.py`).
 - **Phase 3C — print tools** (stage 4, `docs/PRINT_TOOLS_PLAN.md`): print checks, raised and cut text, and printable threads are built on `print-tools`,
   awaiting the click tests.
+- **Phase 3C.2 — Lay Flat and Move/Rotate: NEXT TASK, not started** (no code on any branch, checked 2026-12-24).
+  - **Lay Flat:** click a flat face, and the part turns so that this face lies on the plate. The print checks already say "lay it on another side"
+    (`print_export/print_checks.py`); this is the tool for it.
+  - **Move/Rotate:** move a body by typed distances and turn it by typed angles, with a preview.
+  - Like the other tools: one row in the history, one undo step, survives save and reload, exports a clean STL, one click test of 5 steps or fewer.
+  - **Decide with the owner first:** is Lay Flat a step in the history, or only the way the part stands for the print checks and the export? As a step, later sketches
+    and picked faces must follow it. A tool feature starts in `tool_features.py`, `tool_edit.py`, `document.py` and `ui_desktop/tool_mode.py`, as Text and Thread do.
 - **Phase 3D — polish:** overall UX / visual polish and robustness (scope to be agreed with the owner).
