@@ -129,6 +129,7 @@ class PreparedHarnessImage:
     view_boxes_px: list[tuple[int, int, int, int]] = field(default_factory=list)
     anchors: list[AnchorItem] = field(default_factory=list)
     label_crops: dict[str, np.ndarray] = field(default_factory=dict)
+    page_bgr: np.ndarray | None = None  # the whole photo, turned like ``oriented_bgr`` but not cut
 
 
 # ---------------------------------------------------------------------------
@@ -275,6 +276,7 @@ def prepare_harness_image(
         full = rotate_image_cw(full, 90)
         bgr = rotate_image_cw(bgr, 90)
         rotation_deg = 90
+    page = bgr
 
     if auto_crop:
         # A small drawing on a big sheet: cut it out of the full-size photo, so handwriting keeps its detail
@@ -355,6 +357,7 @@ def prepare_harness_image(
         view_boxes_px=view_boxes,
         anchors=anchors,
         label_crops=label_crops,
+        page_bgr=page,
     )
 
 
@@ -1528,7 +1531,9 @@ class DrawingIngestHarness:
         self._check_cancelled()
         # The reading above takes everything for a flat part. This says if it is one, for the form that asks the owner
         try:
-            blueprint.solid = read_solid([prepared.oriented_bgr for _, prepared in raw_payloads[:MAX_NAMING_PHOTOS]], client)
+            # The whole page: the cut is made for flat outlines and can lose a view or a label that is drawn faintly
+            pages = [p.oriented_bgr if p.page_bgr is None else p.page_bgr for _, p in raw_payloads[:MAX_NAMING_PHOTOS]]
+            blueprint.solid = read_solid(pages, client)
         except LocalAiRuntimeError:  # an answer that was cut off must not throw the flat reading away
             self._check_cancelled()
             _LOG.warning("The question what the object is failed", exc_info=True)

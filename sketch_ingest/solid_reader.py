@@ -4,6 +4,9 @@ Two short questions, tried on made-up sheets with Qwen3-VL 8B (2026-12-23). What
 
 * The model names a shape well when every answer is a short code that the question explains. With whole sentences as
   the possible answers it picks nearly at random. Finer codes than the form needs help it ("disc" and "plate").
+* A round part drawn as a side view with circles beside it was taken for a bent strip until the question said what those
+  views look like. On rough sheets, mostly without words, that brought the right names from 72 to 88 of 93. Half of a cut
+  bushing alone still looks like a strip or an L to it.
 * It copies a label well and then puts a number next to it that may come from another label ("Diameter" = 7.75). So the
   number has to be in the copied text, otherwise the label is dropped.
 
@@ -38,17 +41,25 @@ from sketch_ingest.solid_parts import (
 # code the model answers with -> (kind of part, what the question says about it)
 _CODES: dict[str, tuple[str, str]] = {
     "plate": (FLAT_PART, "a flat plate, thin compared with its width and height, with or without holes"),
-    "flat_l": (FLAT_PART, "one flat view of a plate cut in an L or another shape with steps"),
-    "disc": (FLAT_PART, "a flat round plate, seen from the front"),
+    "flat_l": (FLAT_PART, "a plate cut in an L or another shape with steps, only one flat view is drawn, both arms are wide"),
+    "disc": (FLAT_PART, "a flat round plate or washer, only its front with circles is drawn"),
     "block": (BOX, "a box with six flat faces that is too thick for a plate"),
     "cylinder": (CYLINDER, "a solid round part, the same diameter from end to end"),
     "tube": (
         CYLINDER,
         "a round part with a hole along its middle, the same outer diameter from end to end, such as a bushing or a sleeve",
     ),
-    "rimmed_tube": (RIM_OR_HEAD, "a tube with a second, wider outer diameter at one end"),
+    "rimmed_tube": (
+        RIM_OR_HEAD,
+        "a tube with a second, wider outer diameter at one end. Views: from the end, circles inside each other; from the "
+        "side, a long rectangle with a narrow taller rectangle at one end, like a T on its side",
+    ),
     "headed_pin": (RIM_OR_HEAD, "a pin, bolt or screw with a wider round or hexagonal head"),
-    "bent_strip": (BENT_BRACKET, "a flat strip bent into two legs, drawn in 3D or in several views"),
+    "bent_strip": (
+        BENT_BRACKET,
+        "a flat strip bent into two legs, drawn in 3D or in several views: one view is a thin L, the others are "
+        "rectangles, no circles inside each other",
+    ),
     "bent_rod": (OTHER, "a round or hexagonal rod with a bend, such as a hex key"),
     "cone": (CONE, "a round base and a point"),
     "pyramid": (PYRAMID, "a base with corners and a point"),
@@ -57,7 +68,7 @@ _CODES: dict[str, tuple[str, str]] = {
 
 WHAT_IS_IT_PROMPT = (
     "What single object does this sketch show? It may be one picture at an angle, or several views (top, front, side) "
-    "of the same object.\n"
+    "of the same object. Circles inside each other mean a round part seen from its end.\n"
     "words = the words written on the page that are not sizes, empty if there are none.\n"
     "kind = the one that fits best:\n"
     + "".join(f"{code}: {says};\n" for code, (_, says) in _CODES.items())

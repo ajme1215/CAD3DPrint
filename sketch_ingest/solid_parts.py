@@ -9,6 +9,7 @@ GUI-free and kernel-free. All sizes are in millimeters.
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 
@@ -449,7 +450,60 @@ def prefill(reading: SolidReading, kind: str | None = None) -> Prefill:
             doubtful.add(key)
         if not first.unit and not reading.unit_written:
             bare[key] = first.value
+        inside = _behind_a_sign(first.text) if measure in _DIAMETERS else ""
+        if inside and first.text.lstrip().startswith("9") and "/" in inside:
+            notes[key] = f"{notes[key].rstrip('.')}. A Ø can look like a 9. If the sketch says Ø {inside}, type {inside}."
+            doubtful.add(key)
+    _mark_sizes_that_cannot_fit(part, reading, notes, doubtful)
     return Prefill(part, notes, frozenset(doubtful), bare)
+
+
+# (small, large, share): the small size has to be less than this share of the large one
+_MUST_FIT: dict[str, tuple[tuple[str, str, float], ...]] = {
+    CYLINDER: (("hole_diameter", "outer_diameter", 1.0), ("hole_depth", "length", 1.0)),
+    BOX: (("hole_diameter", "width", 1.0), ("hole_diameter", "depth", 1.0), ("hole_depth", "height", 1.0)),
+    BENT_BRACKET: (
+        *((f"{leg}_hole_diameter", "strip_width", 1.0) for leg in LEGS),
+        *((f"{leg}_hole_diameter", f"{leg}_leg", 1.0) for leg in LEGS),
+        *(("thickness", f"{leg}_leg", 1.0) for leg in LEGS),
+        # Possible, but far more often a wrong reading. The strip width is often missing on a sketch
+        *((f"{leg}_hole_diameter", f"{leg}_leg", 0.5) for leg in LEGS),
+    ),
+}
+_DIAMETERS = ("hole_diameter", "outer_diameter", "base_diameter")
+_SIGN_AS_DIGIT_RE = re.compile(r"\s*[9068]\s*(\d.*)")
+
+
+def _behind_a_sign(text: str) -> str:
+    """The rest of a label if its first digit may be a diameter sign (Ø) that was read as a digit, else empty."""
+    found = _SIGN_AS_DIGIT_RE.fullmatch(text)
+    return found[1].strip() if found else ""
+
+
+def _mark_sizes_that_cannot_fit(part: SolidPart, reading: SolidReading, notes: dict[str, str], doubtful: set[str]) -> None:
+    """Mark both boxes when one size is too big for the other. Nothing is corrected: either label can be the wrong one.
+
+    If the small size was in doubt already, that explains it and the other box is left alone.
+    """
+    boxes = _every_box(part.kind)
+    marked: set[str] = set()
+    for small, large, share in _MUST_FIT.get(part.kind, ()):
+        a, b = part.sizes.get(small), part.sizes.get(large)
+        if a is None or b is None or a < share * b - _TOL_MM or small in marked:
+            continue
+        marked.add(small)
+        both = share == 1.0 and small not in doubtful
+        big = "Too big for" if share == 1.0 else "Very big next to"
+        notes[small] = f"{notes[small].rstrip('.')}. {big} {boxes[large].label}. Check {'both' if both else 'it'}."
+        measure = _ALSO_FILLS.get((part.kind, small), small)
+        text = next(s.text for s in reading.sizes if s.measures == measure)
+        inside = _behind_a_sign(text) if measure in _DIAMETERS else ""
+        if inside and "A Ø can" not in notes[small]:
+            notes[small] += f" A Ø can look like a {text.strip()[0]}. If the sketch says Ø {inside}, type {inside}."
+        doubtful.add(small)
+        if both:
+            notes[large] = f"{notes[large].rstrip('.')}. Smaller than {boxes[small].label}. Check both."
+            doubtful.add(large)
 
 
 def _two_base_sides(reading: SolidReading) -> list[ReadSize]:

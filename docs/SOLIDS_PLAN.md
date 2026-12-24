@@ -77,5 +77,14 @@ middle of the outline, which must be a circle or made of straight lines. It is a
 - Choices: pyramids have a base with four sides. One size read for the base fills only the width; "The Base Is Square" copies it. The part keeps the
   straight height as its size, not the slope: changing the base later does not change the height.
 
-**Real sketches after step 4:** `Bracket`, `pyramid` and `bushing` get the right shape. The bushing with a rim is taken for a bent bracket and has to be
-corrected by hand; it cannot be built before step 5.
+**Real sketches after step 4:** `Bracket`, `pyramid` and `bushing` get the right shape.
+
+**Better reading (2026-12-23), before step 5.**
+- `BushingWithRim` is now named right. Two reasons for the wrong name: the cut around the drawing, made for flat outlines, threw away
+  its faint lines and labels, so the question about the object now gets the whole page; and the question did not say what a round part
+  looks like in several views.
+- On made-up sheets with rough lines and mostly without words, 72 of 93 names were right before, 88 of 93 after. Half of a cut
+  bushing drawn alone is still taken for a strip.
+- Sizes that cannot fit each other are marked in the form, with the reason. A 9 in front of a fraction gets the hint that it may be a Ø.
+  Nothing is corrected by itself. The local model still reads such a Ø as a 9.
+- To try a changed question on the real model: `tests/solid_sheets.py` and `tests/more_solid_sheets.py` (`rough_photo` makes a sheet harder).
