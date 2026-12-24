@@ -25,6 +25,7 @@ import cv2
 import numpy as np
 
 from cad_core.units import Unit
+from sketch_ingest.blueprint import STEPS_FROM_DRAWING_NOTE
 from sketch_ingest.ocr_dimensions import parse_dimension_text
 
 Box = tuple[int, int, int, int]  # x, y, w, h in pixels
@@ -127,6 +128,10 @@ class Outline:
         near = all(abs(c[0] - i[0]) <= 0.12 * w and abs(c[1] - i[1]) <= 0.12 * h for c, i in zip(self.corners, ideal))
         quad_area = float(cv2.contourArea(np.array(self.corners, dtype=np.int32)))
         return near and self.fill * w * h >= 0.88 * quad_area
+
+    @property
+    def is_round(self) -> bool:
+        return self.roundness > 0.88 and 0.85 <= self.box[2] / max(self.box[3], 1) <= 1.18 and self.fill < 0.87
 
     def contains(self, point: tuple[float, float]) -> bool:
         # Ink that touches the outline (an arrow, a hole near the edge) dents the contour, the corners stay put
@@ -462,6 +467,50 @@ def _is_stepped(points: Sequence[tuple[float, float]]) -> bool:
     return all(a != b for a, b in zip(flat, upright)) and all(flat[i] != flat[(i + 1) % n] for i in range(n))
 
 
+def _side_bows(outline: Outline) -> tuple[float, float, float, float]:
+    """How far the middle of the top, right, bottom and left side lies inward (+) or outward (-), per side length."""
+    pts = outline.contour.reshape(-1, 2).astype(float)
+    along = [a + (b - a) * np.linspace(0.0, 1.0, max(2, int(math.dist(a, b))), endpoint=False)[:, None]
+             for a, b in zip(pts, np.roll(pts, -1, axis=0))]
+    dense = np.concatenate(along)
+    bows: list[float] = []
+    for i in range(4):
+        a, b = (np.array(outline.corners[k % 4], dtype=float) for k in (i, i + 1))
+        length = max(float(np.hypot(*(b - a))), 1.0)
+        ux, uy = (b - a) / length
+        t, inward = (dense - a) @ (ux, uy) / length, (dense - a) @ (-uy, ux)
+        middle = inward[(np.abs(t - 0.5) < 0.15) & (np.abs(inward) < 0.45 * length)]
+        bows.append(float(np.median(middle)) / length if len(middle) else 0.0)
+    return bows[0], bows[1], bows[2], bows[3]
+
+
+def shape_problem(outline: Outline | None, steps: Sequence[tuple[float, float]] | None) -> str:
+    """Why the drawn shape is not known; empty for the outline of a flat part that could be followed.
+
+    ``steps`` are the corners from ``trace_steps``. A cylinder, a pin or a rim has a closed outline as well: its two
+    ends are ellipses, so two opposite sides bend the same way, which the sides of a flat part do not.
+    """
+    if outline is None:
+        return "The outline of the part is not closed in the photo."
+    if outline.is_round:
+        return ""
+    if steps is None and not outline.is_rectangular:
+        return "The outline of the part could not be followed."
+    if steps is not None and _is_stepped(steps):
+        return ""
+    top, right, bottom, left = _side_bows(outline)
+    if any(a * b < 0.0 and min(abs(a), abs(b)) >= 0.05 for a, b in ((top, bottom), (right, left))):
+        return "It looks like a round part seen at an angle, not like the front of a flat part."
+    curved = "The outline has a curved side, which cannot be read yet."
+    if steps is None:
+        return curved if min(top, right, bottom, left) <= -0.10 else ""
+    edges = np.roll(np.array(steps, dtype=float), -1, axis=0) - np.array(steps, dtype=float)
+    heading = np.degrees(np.arctan2(edges[:, 1], edges[:, 0]))
+    turns = (heading - np.roll(heading, 1) + 180.0) % 360.0 - 180.0
+    gentle = [8.0 < abs(t) < 40.0 for t in turns]  # a curve is followed in short edges that turn a little each
+    return curved if any(gentle[i] and gentle[i - 1] and turns[i] * turns[i - 1] > 0.0 for i in range(len(turns))) else ""
+
+
 @dataclass(frozen=True, slots=True)
 class Steps:
     """An outline with steps, turned upright: a photo is seldom straight, and a tilt would move holes and corners."""
@@ -610,14 +659,11 @@ def read_view(
         box = outline.box
     else:
         box = model_outline or (0, 0, w_px, h_px)
-        notes.append("The outline is not closed in the photo, so its shape was estimated. Check the hole positions.")
     aspect = box[2] / max(box[3], 1)
-    round_part = outline is not None and outline.roundness > 0.88 and 0.85 <= aspect <= 1.18
+    round_part = outline is not None and outline.is_round
     stepped: Steps | None = None
     if outline is not None and not outline.is_rectangular and not round_part:
         stepped = trace_steps(binary_ink, outline)
-        if stepped is None:
-            notes.append("The outline could not be followed, so it was taken as a plain rectangle. Check it against the sketch.")
     frame: Sequence[float] = stepped.box if stepped is not None else box  # what the overall sizes measure
     aspect = frame[2] / max(frame[3], 1)
 
@@ -708,13 +754,16 @@ def read_view(
         "features": features,
         "implied_symmetry": [],
         "notes": [],
+        "not_understood": shape_problem(outline, stepped.points if stepped is not None else None),
     }
     if outline is not None and not outline.is_rectangular:
         if round_part:
             view["profile_shape"] = "circle"
+            if (width is None) != (height is None):  # a circle has one size
+                view["width"], view["height"] = ((width or height).as_measurement() for _ in range(2))  # type: ignore[union-attr]
         elif steps:
             view["profile_shape"] = "l_shape" if len(steps) == 6 else "polygon"
             view["outline_points_norm"] = [[1000.0 * px / w_px, 1000.0 * py / h_px] for px, py in steps]
             if not all_written:
-                notes.append("The outline is not a plain rectangle. Check its step sizes: they come from the drawing.")
+                notes.append(STEPS_FROM_DRAWING_NOTE)
     return view, thickness.as_measurement() if thickness else _missing(), notes

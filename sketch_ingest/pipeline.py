@@ -741,6 +741,26 @@ class SketchToCadBinder:
             c.x, c.y = cx, cy
 
 
+def directions_without_a_size(result: IngestResult) -> list[str]:
+    """``"width"`` / ``"height"`` when no size is assigned that way: the scale would come from the photo's resolution."""
+    usable = {c.id for c in result.callouts if not c.check_value and c.value > 0.0}
+    lines = {ln.id: ln for ln in result.lines}
+    circles = {c.id for c in result.circles}
+    found: set[str] = set()
+    for binding in result.bindings:
+        if binding.callout_id not in usable:
+            continue
+        line = lines.get(binding.target_primitive_id)
+        if line is None:
+            if lines and binding.target_primitive_id in circles:
+                continue  # the size of a hole says nothing about the outline
+            found |= {"width", "height"}
+            continue
+        dx, dy = (abs(line.end_mm[i] - line.start_mm[i]) for i in (0, 1))
+        found |= {word for word, along, across in (("width", dx, dy), ("height", dy, dx)) if along > 0.3 * across}
+    return [word for word in ("width", "height") if word not in found]
+
+
 def ingest_to_part_document(
     result: IngestResult,
     *,
@@ -755,6 +775,8 @@ def ingest_to_part_document(
     binder = SketchToCadBinder()
     sketch = binder.bind(result, sketch_id="sk_imported", name="Imported Paper Sketch", mode=mode)
     depth = extrude_depth or Length.from_mm(result.config.extrude_depth_mm)
+    if depth.mm <= 0.0:
+        raise ValueError("The thickness of the part is not known.")
 
     doc = PartDocument(name=part_name)
     doc.units.display_unit = result.config.default_unit

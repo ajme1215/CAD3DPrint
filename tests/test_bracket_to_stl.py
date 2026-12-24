@@ -223,11 +223,11 @@ def test_after_reading_the_thickness_box_is_open_and_ready_to_type(manager, flat
 
 
 def test_clicking_into_the_box_and_typing_gives_that_size(manager, flat_sheet):
-    """The digits used to land in the middle of "Not on the drawing: 10 mm will be used" and were ignored."""
+    """The digits used to land in the middle of the "Not on the drawing" sentence and were ignored."""
     dlg = _studio(manager, flat_sheet, FLAT_ANSWERS)
     box = dlg.spin_thickness
     dlg.btn_close.setFocus()
-    assert "10 mm will be used" in box.text()
+    assert "Not on the drawing" in box.text() and "10 mm" not in box.text()
     edit = box.lineEdit()
     box.setFocus()
     QTest.mouseClick(edit, Qt.MouseButton.LeftButton, pos=QPoint(edit.width() // 2, edit.height() // 2))
@@ -239,7 +239,7 @@ def test_clicking_into_the_box_and_typing_gives_that_size(manager, flat_sheet):
     # Left empty, it says again what will happen
     dlg.spin_thickness.setValue(0.0)
     dlg.btn_close.setFocus()
-    assert "10 mm will be used" in box.text()
+    assert "Not on the drawing" in box.text() and "10 mm" not in box.text()
     dlg.reject()
 
 
@@ -260,20 +260,17 @@ def test_enter_in_a_size_box_presses_no_button(manager, flat_sheet):
     dlg.reject()
 
 
-@pytest.mark.parametrize("answer, height", [("type", None), ("build", 10.0)])
-def test_sending_without_a_thickness_asks_first(manager, flat_sheet, answer, height):
-    asked = []
-    dlg = _studio(manager, flat_sheet, FLAT_ANSWERS, thickness_prompt_fn=lambda: asked.append(1) or answer)
+@pytest.mark.parametrize("button", ["btn_build_3d", "btn_build_edit"])
+def test_sending_without_a_thickness_asks_for_it_and_builds_nothing(manager, flat_sheet, button):
+    """There used to be a choice to build it 10 mm thick; a part is no longer built from a size nobody gave."""
+    dlg = _studio(manager, flat_sheet, FLAT_ANSWERS)
     dlg.right_tabs.setCurrentIndex(0)
-    dlg.btn_build_3d.click()
-    assert dlg.wait_for_idle(60000) and asked == [1]
-    if height is None:
-        assert dlg.generated_document is None and dlg.isVisible()
-        assert "Thickness" in dlg.right_tabs.tabText(dlg.right_tabs.currentIndex())
-        dlg.reject()
-    else:
-        m = dlg.generated_document.last_build.metrics
-        assert m.bbox_max_mm[2] - m.bbox_min_mm[2] == pytest.approx(height, abs=0.01)
+    getattr(dlg, button).click()
+    assert dlg.wait_for_idle(60000)
+    assert dlg.generated_document is None and dlg.isVisible()
+    assert "Thickness" in dlg.right_tabs.tabText(dlg.right_tabs.currentIndex())
+    assert "thickness" in dlg.lbl_status.text().lower()
+    dlg.reject()
 
 
 @pytest.mark.parametrize("which, size", [("flat", (80.0, 60.0)), ("angle", (60.0, 40.0))])
@@ -308,7 +305,7 @@ def test_typed_thickness_gives_the_right_part_and_stl(manager, flat_sheet, angle
     from ui_desktop import main_window as mw
 
     sheet, answers, outline = {"flat": (flat_sheet, FLAT_ANSWERS, FLAT), "angle": (angle_sheet, ANGLE_ANSWERS, ANGLE)}[which]
-    dlg = _studio(manager, sheet, answers, thickness_prompt_fn=lambda: pytest.fail("the size was typed"))
+    dlg = _studio(manager, sheet, answers)
     dlg.select_variant("v1_literal")
     dlg.spin_thickness.setFocus()
     QTest.keyClicks(dlg.spin_thickness, f"{typed:g}")

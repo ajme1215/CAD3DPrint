@@ -377,7 +377,8 @@ def test_missing_thickness_is_shown_not_silently_assumed(manager):
     bp = _plate()
     bp.part_thickness_mm = None
     dlg = _studio(manager, initial_blueprint=bp)
-    assert "10 mm will be used" in dlg.spin_thickness.text()
+    assert "Not on the drawing" in dlg.spin_thickness.text() and "10 mm" not in dlg.spin_thickness.text()
+    assert not dlg.build_3d_part()
     dlg.spin_thickness.setValue(12.0)
     assert dlg.active_blueprint.part_thickness_mm == pytest.approx(12.0)
     assert not any("thickness" in m.lower() for m in dlg.active_blueprint.missing_dimensions)
@@ -575,6 +576,7 @@ def _two_boards() -> DrawingBlueprint:
             profile=BlueprintProfile("rectangle", 24.0 * inch, 3.0 * inch, rect_vertices_mm(24.0 * inch, 3.0 * inch)),
             dimensions=[
                 BlueprintDimension("w", "view_1", "width", 24.0, Unit.INCH, ["profile"]),
+                BlueprintDimension("h", "view_1", "height", 3.0, Unit.INCH, ["profile"]),
                 *[BlueprintDimension(f"s{i}", "view_1", "section", v, Unit.INCH, [f"section {i}"]) for i, v in enumerate(sizes)],
             ],
             sections=[BlueprintSection(a * inch, (a + v) * inch, i != 1) for i, (a, v) in enumerate(zip(starts, sizes))],

@@ -54,6 +54,7 @@ from sketch_ingest import (
     SketchIngestPipeline,
     VectorizationConfig,
     get_tesseract_status,
+    directions_without_a_size,
     ingest_to_part_document,
 )
 from sketch_ingest.editing import (
@@ -819,9 +820,10 @@ class SketchImportDialog(QDialog):
         cfg_form.addRow("Default Unit:", self._cmb_unit)
 
         self._spin_depth = QDoubleSpinBox(cfg_box)
-        self._spin_depth.setRange(0.1, 2000.0)
+        self._spin_depth.setRange(0.0, 2000.0)
         self._spin_depth.setDecimals(2)
-        self._spin_depth.setValue(10.0)
+        self._spin_depth.setSpecialValueText("Type the thickness")
+        self._spin_depth.setValue(0.0)
         self._spin_depth.setSuffix(" mm")
         cfg_form.addRow("Extrude Depth:", self._spin_depth)
 
@@ -2093,6 +2095,13 @@ class SketchImportDialog(QDialog):
             self._sync_table_into_result()
         except Exception as exc:
             QMessageBox.critical(self, "3D Generation Failed", str(exc))
+            return
+        missing = directions_without_a_size(self.ingest_result)
+        if self._spin_depth.value() <= 0.0:
+            missing.append("thickness (Extrude Depth)")
+        if missing:
+            self.open_in_sketch_mode = False
+            self._status_lbl.setText(f"Not known yet: {', '.join(missing)}. Give these sizes first, then the part can be built.")
             return
 
         ingest_res = self.ingest_result

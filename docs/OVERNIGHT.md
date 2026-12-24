@@ -39,9 +39,15 @@ cd ~/Projects/CAD3DPrint/.claude/worktrees/overnight
 **D. A bracket without its thickness** (draw an L on paper: outside sizes, width of the legs, hole size, but no thickness)
 1. Drawing Studio (AI) > Add Photo(s) > Analyze Drawing. *The L is drawn, and the cursor is already in the Part Thickness box.*
 2. Click **V1** to get the part as drawn (V4 is preselected: it rounds corners and makes screw holes bigger).
-3. Click **Send to 3D CAD** without typing. *It asks how thick the part is.* Click "Type the thickness", type `4`, Enter.
+3. Click **Send to 3D CAD** without typing. *Nothing is built; the cursor is in the Part Thickness box.* Type `4`, Enter.
 4. **Send to 3D CAD**. *The L with its holes; the size at the bottom ends with 4.00 mm.*
 5. File > Export STL. Open the file in the slicer. *Same size, no repair needed.*
+
+**E. Sketches it does not understand** (Drawing Studio (AI) > Add Photo(s) > Analyze Drawing)
+1. The seven new sketches (bent bracket, pyramid, Allen wrench, box with thread, two bushings, hex pin), one at a time. *"This sketch was not
+   understood", the reason, and both send buttons are grey. No part.*
+2. A flat plate with every size written. *It is built as before.*
+3. A flat plate without its width. *It asks for the overall width and builds nothing until it is typed.*
 
 ---
 

@@ -1,6 +1,12 @@
 """sketch_ingest — Phase 2 deterministic OpenCV + Tesseract paper-sketch ingestion."""
 
 from sketch_ingest.blueprint import (
+    MissingSize,
+    measured_from_drawing,
+    missing_sizes,
+    not_understood_reason,
+    primary_view,
+    reasons_not_to_build,
     BLUEPRINT_SCHEMA_VERSION,
     DIM_KINDS,
     DIM_PROVENANCE,
@@ -67,6 +73,7 @@ from sketch_ingest.pipeline import (
     PrimitiveVectorizer,
     SketchIngestPipeline,
     SketchToCadBinder,
+    directions_without_a_size,
     ingest_to_part_document,
 )
 from sketch_ingest.preprocess import (
@@ -116,6 +123,13 @@ from sketch_ingest.editing import (
 )
 
 __all__ = [
+    "directions_without_a_size",
+    "MissingSize",
+    "measured_from_drawing",
+    "missing_sizes",
+    "not_understood_reason",
+    "primary_view",
+    "reasons_not_to_build",
     "BLUEPRINT_SCHEMA_VERSION",
     "CROP_VERIFY_JSON_SCHEMA",
     "DIM_KINDS",

@@ -31,6 +31,8 @@ import numpy as np
 from cad_core.units import Length, Unit
 from sketch_ingest.bar_reader import Bar, find_bars, read_bar
 from sketch_ingest.blueprint import (
+    ESTIMATED_NOTE,
+    STEPS_FROM_DRAWING_NOTE,
     SHORT_EDGE,
     BlueprintDimension,
     BlueprintFeature,
@@ -56,7 +58,14 @@ from sketch_ingest.local_ai import (
     get_installed_paths,
     recommend_model_tier,
 )
-from sketch_ingest.panel_reader import Panel, find_panels, is_drawn_at_an_angle, read_drawing_at_an_angle, read_panels
+from sketch_ingest.panel_reader import (
+    SEEN_AT_AN_ANGLE,
+    Panel,
+    find_panels,
+    is_drawn_at_an_angle,
+    read_drawing_at_an_angle,
+    read_panels,
+)
 from sketch_ingest.pipeline import SketchIngestPipeline
 from sketch_ingest.sketch_reader import (
     Steps,
@@ -65,6 +74,7 @@ from sketch_ingest.sketch_reader import (
     fit_steps,
     read_view,
     says_thickness,
+    shape_problem,
     trace_steps,
 )
 from sketch_ingest.preprocess import (
@@ -497,6 +507,18 @@ def _sheet_panels(prepared: PreparedHarnessImage) -> list[Panel]:
     return panels
 
 
+def _seen_at_an_angle(binary_ink: np.ndarray) -> bool:
+    """``is_drawn_at_an_angle``, but a circle, which runs in every direction, is judged by the lines around it."""
+    outlines = find_outlines(binary_ink)
+    if not outlines or not outlines[0].is_round:
+        return is_drawn_at_an_angle(binary_ink)
+    around = (np.asarray(binary_ink) > 0).astype(np.uint8) * 255
+    contour = outlines[0].contour.reshape(-1, 1, 2)
+    cv2.drawContours(around, [contour], -1, 0, cv2.FILLED)
+    cv2.drawContours(around, [contour], -1, 0, max(3, round(0.06 * max(outlines[0].box[2:]))))
+    return is_drawn_at_an_angle(around)
+
+
 def _lies_in(box: tuple[int, int, int, int], outer: tuple[int, int, int, int]) -> bool:
     """The rails of a frame look like long parts of their own, but they lie in the frame."""
     cx, cy = box[0] + 0.5 * box[2], box[1] + 0.5 * box[3]
@@ -570,7 +592,7 @@ def extract_raw_with_vlm(
         return _read_bars(prepared, client, bars, default_unit)
     if panels:
         return _as_parts(read_panels(prepared.oriented_bgr, prepared.binary_ink, panels, client, default_unit=default_unit))
-    if is_drawn_at_an_angle(prepared.binary_ink):
+    if _seen_at_an_angle(prepared.binary_ink):
         return _as_parts(
             [read_drawing_at_an_angle(prepared.oriented_bgr, prepared.binary_ink, client, default_unit=default_unit)]
         )
@@ -795,7 +817,7 @@ def _make_dimension(
     conf = float(meas.get("confidence", 0.0) or 0.0)
     note = "Verified on zoomed crop" if meas.get("verified_from_crop") else ""
     if meas.get("estimated"):
-        note = f"Not written on the sketch: estimated from the drawn {'circle' if kind == 'diameter' else 'proportions'}"
+        note = f"{ESTIMATED_NOTE}{'circle' if kind == 'diameter' else 'proportions'}"
     elif meas.get("computed"):
         note = "Worked out from the other sizes" if kind != "width" else "Added up from the sizes along the part"
     return BlueprintDimension(
@@ -1104,6 +1126,7 @@ def assemble_blueprint_from_vlm(
                     implied_symmetry=[str(s) for s in list(raw_view.get("implied_symmetry", []))],
                     notes=[str(n) for n in list(raw_view.get("notes", []))],
                     sections=sections,
+                    not_understood=str(raw_view.get("not_understood", "")),
                 )
             )
 
@@ -1134,11 +1157,44 @@ def assemble_blueprint_from_vlm(
 # ---------------------------------------------------------------------------
 
 
+def _drawn_shape_problem(prepared: PreparedHarnessImage) -> str:
+    """Why the reader without AI cannot know the drawn shape; it takes everything else for a flat part."""
+    outlines = find_outlines(prepared.binary_ink)
+    outline = outlines[0] if outlines else None
+    if _seen_at_an_angle(prepared.binary_ink):
+        return SEEN_AT_AN_ANGLE
+    steps = trace_steps(prepared.binary_ink, outline) if outline is not None and not outline.is_rectangular else None
+    problem = shape_problem(outline, steps.points if steps is not None else None)
+    if not problem and len(outlines) > 1:
+        problem = "It shows several views, which are only read with local AI."
+    if not problem and outline is not None and outline.is_round:
+        problem = "It shows a round part, which is only read with local AI."
+    return problem
+
+
+def _estimated_dimension(
+    view: BlueprintView, kind: str, size_mm: float, target: str, unit: Unit
+) -> BlueprintDimension:
+    """A size nobody wrote: listed, so that the user can type the real one."""
+    value = round(Length.from_mm(size_mm).to(unit), 4)
+    return BlueprintDimension(
+        id=f"{view.id}_{target}_{kind}",
+        view_id=view.id,
+        kind=kind,
+        value=value,
+        unit=unit,
+        target_ids=[target],
+        raw_text=f"{value:g} {unit.value}",
+        provenance="inferred",
+        needs_review=True,
+        note=f"{ESTIMATED_NOTE}{'circle' if kind == 'diameter' else 'proportions'}",
+    )
+
+
 def _drawn_steps(
-    src: Path, drawn_aspect: float
+    prepared: PreparedHarnessImage, drawn_aspect: float
 ) -> tuple[Steps, tuple[int, int, int, int], list[tuple[float, float]]] | None:
     """An outline with steps, such as an L, its box and the circles' centers in the photo; ``None`` for a plain one."""
-    prepared = prepare_harness_image(src, auto_orient=True)
     outlines = find_outlines(prepared.binary_ink)
     if not outlines or outlines[0].is_rectangular or outlines[0].roundness > 0.88:
         return None
@@ -1206,7 +1262,8 @@ def ingest_to_blueprint_non_ai(
         bound_ids = {b.callout_id for b in res.bindings}
 
         # Extract linear width / height from authoritative bindings
-        steps = _drawn_steps(src, drawn_ar)
+        prepared = prepare_harness_image(src, auto_orient=True)
+        steps = _drawn_steps(prepared, drawn_ar)
         tilted_w, tilted_h = raw_w, raw_h
         if steps is not None:  # measure the upright shape, not the box around a crooked one
             raw_w, raw_h = raw_w * steps[0].box[2] / steps[1][2], raw_h * steps[0].box[3] / steps[1][3]
@@ -1267,7 +1324,7 @@ def ingest_to_blueprint_non_ai(
             verts, fitted, all_written = fit_steps(verts, w_mm, h_mm, [callout_mm(c) for c in free])  # type: ignore[misc]
             bound_ids |= {free[i].id for i in fitted}  # the width of a leg is not the thickness
             if not all_written:
-                warnings.append("The outline is not a plain rectangle. Check its step sizes: they come from the drawing.")
+                warnings.append(STEPS_FROM_DRAWING_NOTE)
 
         sx = (w_mm / raw_w) if raw_w > 1e-6 else 1.0
         sy = (h_mm / raw_h) if raw_h > 1e-6 else 1.0
@@ -1380,8 +1437,17 @@ def ingest_to_blueprint_non_ai(
                 dimensions=dimensions,
                 source_image_path=str(src),
                 source_bbox_px=(0, 0, res.image_width_px, res.image_height_px),
+                not_understood=_drawn_shape_problem(prepared),
             )
         )
+        view = views[-1]
+        for kind, callout, size_mm in (("width", w_callout, w_mm), ("height", h_callout, h_mm)):
+            if callout is None and size_mm > 0.0:
+                dimensions.append(_estimated_dimension(view, kind, size_mm, "profile", cfg.default_unit))
+        measured = {fid for d in dimensions if d.kind == "diameter" for fid in d.target_ids}
+        for feat in features:
+            if feat.id not in measured and feat.diameter_mm:
+                dimensions.append(_estimated_dimension(view, "diameter", feat.diameter_mm, feat.id, cfg.default_unit))
 
     bp_name = name or (paths[0].stem.replace("_", " ").title() if paths else "Untitled Drawing")
     bp = DrawingBlueprint(

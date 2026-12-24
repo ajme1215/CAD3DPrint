@@ -110,6 +110,14 @@ def test_ui_widgets_and_main_window_smoke():
     win.close()
 
 
+def _give_size(dlg, axis: int, size_mm: float) -> None:
+    """Assign a size to the longest line across (0) or down (1): nothing is built from sizes nobody gave."""
+    line = max(dlg.ingest_result.lines, key=lambda ln: abs(ln.end_mm[axis] - ln.start_mm[axis]))
+    dlg.select_primitive(line.id)
+    dlg._spin_sel_dim.setValue(size_mm)
+    dlg._assign_dimension_to_selected()
+
+
 def test_sketch_import_dialog_smoke(tmp_path):
     app = create_application([])
     assert isinstance(app, QApplication)
@@ -141,6 +149,8 @@ def test_sketch_import_dialog_smoke(tmp_path):
 
     # Edit first dimension value in the review table and generate 3D PartDocument off-thread
     dlg._dim_table.item(0, 2).setText("90.0")
+    _give_size(dlg, 0, 90.0)
+    _give_size(dlg, 1, 60.0)
     dlg._spin_depth.setValue(12.0)
     dlg._on_generate_3d()
     assert dlg.wait_for_idle(timeout_ms=10000)
@@ -220,6 +230,9 @@ def test_sketch_import_dialog_forgiving_canvas_picking_and_assignment(tmp_path):
     dlg._assign_dimension_to_selected()
     assert dlg._dim_table.rowCount() == 2
 
+    _give_size(dlg, 0, 85.0)
+    _give_size(dlg, 1, 60.0)
+    dlg._spin_depth.setValue(10.0)
     dlg._on_generate_3d()
     assert dlg.wait_for_idle(timeout_ms=10000)
     assert dlg.generated_document is not None
@@ -345,6 +358,9 @@ def test_sketch_import_dialog_drag_box_select_and_shape_conversions(tmp_path):
         assert dlg._btn_select_holes.isEnabled()
 
     # Generate valid 3D model from the converted plate + slot + circle
+    _give_size(dlg, 0, 128.0)
+    _give_size(dlg, 1, 76.0)
+    dlg._spin_depth.setValue(10.0)
     dlg._on_generate_3d()
     assert dlg.wait_for_idle(timeout_ms=10000)
     assert dlg.generated_document is not None

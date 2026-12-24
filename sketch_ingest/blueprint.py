@@ -85,6 +85,9 @@ _MISSING_OVERALL_NOTE = "Not written on the drawing, only estimated. Type the re
 
 _AUTHORITATIVE_PROVENANCE = frozenset({"written", "user_edited"})
 
+ESTIMATED_NOTE = "Not written on the sketch: estimated from the drawn "
+STEPS_FROM_DRAWING_NOTE = "The outline is not a plain rectangle. Check its step sizes: they come from the drawing."
+
 # Global orthographic axis mapping per view role: (x_global_axis, y_global_axis)
 _ORTHO_AXIS_MAP: dict[str, tuple[str, str]] = {
     "top": ("overall_width", "overall_depth"),
@@ -314,6 +317,7 @@ class BlueprintView:
     notes: list[str] = field(default_factory=list)
     sections: list[BlueprintSection] = field(default_factory=list)  # left to right, without gaps
     notch_depth_mm: float | None = None
+    not_understood: str = ""  # why the drawn shape could not be read; then the profile is only a placeholder
 
     @property
     def is_long_part(self) -> bool:
@@ -346,6 +350,7 @@ class BlueprintView:
             "notes": list(self.notes),
             "sections": [s.to_dict() for s in self.sections],
             "notch_depth_mm": float(self.notch_depth_mm) if self.notch_depth_mm is not None else None,
+            "not_understood": self.not_understood,
         }
 
     @classmethod
@@ -364,6 +369,7 @@ class BlueprintView:
             notes=[str(n) for n in list(data.get("notes", []))],
             sections=[BlueprintSection.from_dict(dict(s)) for s in list(data.get("sections", []))],  # type: ignore[arg-type]
             notch_depth_mm=float(notch_depth) if notch_depth is not None else None,  # type: ignore[arg-type]
+            not_understood=str(data.get("not_understood", "")),
         )
 
 
@@ -1048,6 +1054,118 @@ def recheck_blueprint_after_edit(
     return bp
 
 
+# ---------------------------------------------------------------------------
+# May this be built? Never from a shape that was not understood, never from a size nobody gave
+# ---------------------------------------------------------------------------
+
+_SAME_FACE = {"top": "bottom", "bottom": "top", "front": "back", "back": "front", "left": "right", "right": "left"}
+
+
+@dataclass(frozen=True, slots=True)
+class MissingSize:
+    """A size that is neither written on the sketch nor typed by the user."""
+
+    what: str
+    dimension_id: str = ""  # the dimension that holds the estimate; empty for the thickness
+
+
+def primary_view(blueprint: DrawingBlueprint) -> BlueprintView:
+    """The view whose outline is extruded to the part."""
+    for role in ("single_2_5d", "top", "front"):
+        found = next((v for v in blueprint.views if v.role == role), None)
+        if found is not None:
+            return found
+    return blueprint.views[0]
+
+
+def not_understood_reason(blueprint: DrawingBlueprint) -> str:
+    """Why no part can be made of this drawing, whatever sizes are typed; empty if it was understood."""
+    if not blueprint.views:
+        return "Nothing was found on it."
+    reason = next((v.not_understood for v in blueprint.views if v.not_understood), "")
+    if reason:
+        return reason
+    main = primary_view(blueprint)
+    if min(main.profile.width_mm, main.profile.height_mm) <= 0.0:
+        return "No closed outline was found."
+    for view in blueprint.views:
+        if view is main or view.role == _SAME_FACE.get(main.role):
+            continue
+        if view.features or view.profile.shape not in ("rectangle", "rounded_rectangle"):
+            return f"Its {view.role} view shows that the part is not flat."  # a plate is a plain strip from the side
+    return "" if _views_line_up(blueprint) else "Its views do not fit together as the views of one flat part."
+
+
+def _views_line_up(blueprint: DrawingBlueprint) -> bool:
+    """Views on one sheet share a scale, so a side they have in common is drawn about equally long in each of them."""
+    drawn: dict[tuple[str, str], list[int]] = {}
+    for view in blueprint.views:
+        for axis, px in zip(_ORTHO_AXIS_MAP.get(view.role, ()), view.source_bbox_px[2:]):
+            if px > 0:
+                drawn.setdefault((view.source_image_path, axis), []).append(px)
+    return all(max(sizes) <= 1.6 * min(sizes) for sizes in drawn.values())
+
+
+def missing_sizes(blueprint: DrawingBlueprint) -> list[MissingSize]:
+    """The sizes that have to be typed before the part can be built.
+
+    Ask this of the drawing as it was read and edited, not of a drawing version: versions round estimates, which then
+    look like chosen sizes. Hole positions and the steps of an outline are measured from the drawing and only reported.
+    """
+    if not blueprint.views:
+        return []
+    view = primary_view(blueprint)
+    # Both sizes are written, but the drawing is out of proportion: that is a warning, the numbers stand
+    out_of_proportion = {i for c in blueprint.conflicts if c.code == "aspect_ratio_mismatch" for i in c.dimension_ids}
+
+    def given(dim: BlueprintDimension, used_mm: float) -> bool:
+        if dim.provenance == "inferred" and dim.needs_review:
+            return False
+        if abs(dim.value_mm - used_mm) > max(0.05, 0.01 * used_mm):
+            return False  # doubtful, so the drawing was made with another size
+        return not dim.check_value or dim.id in out_of_proportion
+
+    missing: list[MissingSize] = []
+    for what, axis, used_mm in (
+        ("overall width", "x", view.profile.width_mm),
+        ("overall height", "y", view.profile.height_mm),
+    ):
+        dims = [d for d in view.dimensions if _dim_matches_local_axis(view.role, axis, d)]
+        if not any(given(d, used_mm) for d in dims):
+            missing.append(MissingSize(what, dims[0].id if dims else ""))
+    for feat in view.features:
+        if feat.kind not in ("hole", "circle_boss"):
+            continue
+        dims = [d for d in view.dimensions if d.kind == "diameter" and feat.id in d.target_ids]
+        if not any(given(d, float(feat.diameter_mm or 0.0)) for d in dims):
+            missing.append(MissingSize("hole diameter", dims[0].id if dims else ""))
+    for dim in view.dimensions:
+        if dim.kind == "section" and dim.provenance == "inferred" and dim.needs_review:
+            missing.append(MissingSize("section size", dim.id))
+    height_only = view.role in ("front", "back", "left", "right") and blueprint.thickness_provenance == "propagated"
+    if not blueprint.part_thickness_mm or blueprint.part_thickness_mm <= 0.0 or height_only:
+        missing.append(MissingSize("thickness"))
+    return missing
+
+
+def reasons_not_to_build(blueprint: DrawingBlueprint) -> list[str]:
+    """Empty if a part may be built from ``blueprint``."""
+    reason = not_understood_reason(blueprint)
+    if reason:
+        return [reason]
+    return [f"The {what} is not known." for what in dict.fromkeys(m.what for m in missing_sizes(blueprint))]
+
+
+def measured_from_drawing(blueprint: DrawingBlueprint) -> list[str]:
+    """What is not written and cannot be typed yet, so it is taken from the drawing at the scale of the given sizes."""
+    found = []
+    if any(c.code == "unwritten_dimension" for c in blueprint.conflicts):
+        found.append("hole positions")
+    if STEPS_FROM_DRAWING_NOTE in blueprint.warnings:
+        found.append("step sizes")
+    return found
+
+
 def set_view_overall_size(view: BlueprintView, local_axis: str, target_mm: float) -> None:
     """Resize a view along ``"x"`` or ``"y"``; the outline and the feature centers scale together."""
     if local_axis not in ("x", "y"):
@@ -1348,7 +1466,8 @@ def blueprint_view_to_ingest_result(
                 if prim_id is not None and prim_id.startswith("circle_"):
                     bindings.append(DimensionBinding(dim.id, prim_id, "diameter", name=f"dia_{tid}"))
 
-    depth_mm = float(part_thickness_mm) if (part_thickness_mm is not None and part_thickness_mm > 0.0) else 10.0
+    # 0 = not known: enough to show the drawing, and refused by ``ingest_to_part_document``
+    depth_mm = float(part_thickness_mm) if (part_thickness_mm is not None and part_thickness_mm > 0.0) else 0.0
     cfg = VectorizationConfig(extrude_depth_mm=depth_mm)
     return IngestResult(
         lines=lines,

@@ -631,6 +631,9 @@ def _view(
     }
 
 
+SEEN_AT_AN_ANGLE = "It is drawn at an angle (3D), not straight from the front."
+
+
 def read_drawing_at_an_angle(
     bgr: np.ndarray, binary_ink: np.ndarray, client: VisionClient, *, default_unit: Unit = Unit.MM
 ) -> dict[str, object]:
@@ -643,4 +646,6 @@ def read_drawing_at_an_angle(
     notes = ["This drawing is seen at an angle (3D), so its shape could not be read. Draw it straight from the front."]
     if texts:
         notes.append("Sizes read on it, none of them used: " + ", ".join(texts) + ".")
-    return _view((x0, y0, x1 - x0, y1 - y0), w, h, nothing, dict(nothing), notes)
+    view = _view((x0, y0, x1 - x0, y1 - y0), w, h, nothing, dict(nothing), notes)
+    view["not_understood"] = SEEN_AT_AN_ANGLE
+    return view

@@ -69,7 +69,12 @@ from sketch_ingest import (
     export_blueprint_svg,
     generate_drawing_variants,
     ingest_to_part_document,
+    measured_from_drawing,
+    missing_sizes,
+    not_understood_reason,
     prepare_harness_image,
+    primary_view,
+    reasons_not_to_build,
     recheck_blueprint_after_edit,
     set_view_overall_size,
 )
@@ -83,9 +88,6 @@ from ui_desktop.local_ai_settings_dialog import LocalAiSettingsDialog
 from ui_desktop.worker_utils import release_worker
 
 _LOG = logging.getLogger("cad3dprint.drawing_studio")
-
-# Depth used by the 3D build when the drawing gives no thickness (shown in the thickness box as well).
-_DEFAULT_THICKNESS_MM = 10.0
 
 # Dimension kinds whose value can be typed in the table, with the view axis they size (None = hole diameter).
 _EDITABLE_DIM_KINDS = ("width", "height", "depth", "thickness", "diameter", "section")
@@ -538,6 +540,20 @@ class _BlueprintCanvasView(QGraphicsView):
             self._scene.addItem(msg)
             self.setSceneRect(-40, -30, 380, 100)
             return
+        reason = not_understood_reason(blueprint)
+        if reason:
+            # A drawing made of placeholder sizes would look like something that was read
+            lines = ["This sketch was not understood, so there is no part to build.", reason]
+            written = dict.fromkeys(d.raw_text for v in blueprint.views for d in v.dimensions if d.provenance == "written")
+            if written:
+                lines.append("Sizes read on it: " + ", ".join(written))
+            lines.append("So far only flat parts, drawn straight from the front, can be built from a sketch.")
+            msg = QGraphicsSimpleTextItem("\n\n".join(lines))
+            msg.setBrush(QBrush(QColor("#E8B04B")))
+            self._scene.addItem(msg)
+            self._scene.setSceneRect(msg.boundingRect().adjusted(-30, -30, 30, 30))
+            self.fit_all()
+            return
 
         views = blueprint.views
         if active_view_id != "all":
@@ -627,7 +643,6 @@ class BaseDrawingStudioDialog(QDialog):
         harness: DrawingIngestHarness | None = None,
         setup_prompt_fn: Callable[[str], str] | None = None,
         photos_prompt_fn: Callable[[int, str], str] | None = None,
-        thickness_prompt_fn: Callable[[], str] | None = None,
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Base Drawing Studio — 2.5D & Multi-View Workbench")
@@ -639,7 +654,6 @@ class BaseDrawingStudioDialog(QDialog):
         self._harness = harness if harness is not None else DrawingIngestHarness(settings_manager=self.settings_manager)
         self._setup_prompt_fn = setup_prompt_fn
         self._photos_prompt_fn = photos_prompt_fn
-        self._thickness_prompt_fn = thickness_prompt_fn
 
         self.source_blueprint: DrawingBlueprint | None = None
         self.variant_bundle: VariantStudioBundle | None = None
@@ -828,9 +842,7 @@ class BaseDrawingStudioDialog(QDialog):
         dim_vbox = QVBoxLayout(dim_tab)
         thick_form = QFormLayout()
         thick_row = QHBoxLayout()
-        self.spin_thickness = _LengthBox(
-            lambda unit: f"Not on the drawing: {_fmt_len_short(_DEFAULT_THICKNESS_MM, unit)} will be used", dim_tab
-        )
+        self.spin_thickness = _LengthBox(lambda _unit: "Not on the drawing: type it here", dim_tab)
         self.spin_thickness.valueChanged.connect(self._on_thickness_edited)
         self.cmb_unit = QComboBox(dim_tab)
         self.cmb_unit.addItem("mm", Unit.MM.value)
@@ -850,6 +862,7 @@ class BaseDrawingStudioDialog(QDialog):
         self.dim_table.setHorizontalHeaderLabels(["View", "Kind", "Value", "Unit", "Applies To", "Source", "Status"])
         self.dim_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.dim_table.itemChanged.connect(self._on_dim_table_edited)
+        self.dim_table.itemDelegate().commitData.connect(self._on_dim_cell_committed)
         dim_vbox.addWidget(self.dim_table, 1)
         self.right_tabs.addTab(dim_tab, "Dimensions && Thickness")
 
@@ -864,6 +877,10 @@ class BaseDrawingStudioDialog(QDialog):
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
         splitter.setSizes([820, 520])
+
+        self.lbl_build_reason = QLabel("", self)
+        self.lbl_build_reason.setWordWrap(True)
+        root.addWidget(self.lbl_build_reason)
 
         # ---- Bottom Action Bar ----
         bottom = QHBoxLayout()
@@ -1124,8 +1141,10 @@ class BaseDrawingStudioDialog(QDialog):
         self._refresh_source_photo_view()
         self.lbl_status.setText(f"Loaded '{bp.name}' ({len(bp.views)} view(s)).")
         self._update_action_states()
-        if self._thickness_is_missing():
-            self._go_to_thickness_box("The thickness is not on the drawing. Type it under Part Thickness.")
+        if self.source_blueprint is not None and not_understood_reason(self.source_blueprint):
+            self.lbl_status.setText("The sketch was not understood, so there is no part to build.")
+        elif self.source_blueprint is not None and missing_sizes(self.source_blueprint):
+            self._go_to_missing_size(self.source_blueprint)
         self.analysis_finished.emit(True)
 
     def _on_analysis_setup_required(self, reason: str) -> None:
@@ -1295,7 +1314,7 @@ class BaseDrawingStudioDialog(QDialog):
 
         self._refresh_view_combo()
         self._refresh_thickness_box()
-        self._refresh_changes_list(variant.changes_summary)
+        self._refresh_changes_list([] if not_understood_reason(self.active_blueprint) else variant.changes_summary)
         self._refresh_metrics_bar()
         self._refresh_dim_table()
         self._refresh_conflicts_list()
@@ -1402,7 +1421,7 @@ class BaseDrawingStudioDialog(QDialog):
             self.changes_list.addItem(line)
 
     def _refresh_metrics_bar(self) -> None:
-        if self.active_blueprint is None:
+        if self.active_blueprint is None or not_understood_reason(self.active_blueprint):
             self.lbl_metrics_bar.setText("Min Wall: —  |  Holes: —  |  Fillets/Chamfers: —  |  Conflicts: —")
             return
         m = compute_variant_metrics(self.active_blueprint)
@@ -1418,8 +1437,8 @@ class BaseDrawingStudioDialog(QDialog):
         self._suppress_ui = True
         try:
             self.dim_table.setRowCount(0)
-            if self.active_blueprint is None:
-                return
+            if self.active_blueprint is None or not_understood_reason(self.active_blueprint):
+                return  # sizes of a shape nobody knows
             for view in self.active_blueprint.views:
                 for dim in view.dimensions:
                     row = self.dim_table.rowCount()
@@ -1543,6 +1562,17 @@ class BaseDrawingStudioDialog(QDialog):
         self.source_blueprint.default_unit = u
         self._regenerate_bundle(keep_variant=True)
 
+    def _on_dim_cell_committed(self, _editor: QWidget) -> None:
+        """Typing the number that is already there says that it is right, but Qt reports no change for it."""
+        item = self.dim_table.currentItem()
+        if item is None or item.column() != 2 or self._suppress_ui:
+            return
+        found = self._source_dimension(
+            self.dim_table.item(item.row(), 0).text(), str(self.dim_table.item(item.row(), 0).data(Qt.ItemDataRole.UserRole) or "")
+        )
+        if found is not None and found[1].provenance != "user_edited" and (found[1].needs_review or found[1].check_value):
+            self._on_dim_table_edited(item)
+
     def _on_dim_table_edited(self, item: QTableWidgetItem) -> None:
         if self._suppress_ui or self.source_blueprint is None or item.column() != 2:
             return
@@ -1643,43 +1673,30 @@ class BaseDrawingStudioDialog(QDialog):
                 return
             self.lbl_status.setText(f"Exported SVG to {Path(dest).name}")
 
-    def _primary_cad_view(self, bp: DrawingBlueprint) -> BlueprintView:
-        for role in ("single_2_5d", "top", "front"):
-            found = next((v for v in bp.views if v.role == role), None)
-            if found is not None:
-                return found
-        return bp.views[0]
-
-    def _thickness_is_missing(self) -> bool:
-        bp = self.active_blueprint or self.source_blueprint
-        return bp is not None and bool(bp.views) and not (bp.part_thickness_mm and bp.part_thickness_mm > 0.0)
-
     def _go_to_thickness_box(self, message: str) -> None:
         self.right_tabs.setCurrentIndex(1)
         self.spin_thickness.setFocus()
         self.lbl_status.setText(message)
 
-    def _prompt_missing_thickness(self) -> str:
-        """``"type"`` or ``"build"`` (with the assumed thickness)."""
-        if self._thickness_prompt_fn is not None:
-            return self._thickness_prompt_fn()
-        bp = self.active_blueprint or self.source_blueprint
-        assumed = _fmt_len_short(_DEFAULT_THICKNESS_MM, bp.default_unit if bp is not None else Unit.MM)
-        box = QMessageBox(self)
-        box.setWindowTitle("How thick is the part?")
-        box.setIcon(QMessageBox.Icon.Question)
-        box.setText("The thickness is not on the drawing.")
-        btn_type = box.addButton("Type the thickness", QMessageBox.ButtonRole.RejectRole)
-        btn_build = box.addButton(f"Build it {assumed} thick", QMessageBox.ButtonRole.AcceptRole)
-        box.setDefaultButton(btn_type)
-        box.setEscapeButton(btn_type)
-        box.exec()
-        return "build" if box.clickedButton() is btn_build else "type"
+    def _go_to_missing_size(self, bp: DrawingBlueprint) -> None:
+        """Open the place where the first missing size is typed, and say which sizes are missing."""
+        missing = missing_sizes(bp)
+        asked = ", ".join(dict.fromkeys(m.what for m in missing))
+        if missing[0].what == "thickness":
+            self._go_to_thickness_box("The thickness is not on the drawing. Type it under Part Thickness.")
+            return
+        self.right_tabs.setCurrentIndex(1)
+        for row in range(self.dim_table.rowCount()):
+            if self.dim_table.item(row, 0).data(Qt.ItemDataRole.UserRole) == missing[0].dimension_id:
+                self.dim_table.setCurrentCell(row, 2)
+        self.dim_table.setFocus()
+        self.lbl_status.setText(f"Not on the drawing: {asked}. Type the real size, then send the part again.")
 
     def send_to_3d(self, *, open_in_sketch_mode: bool = False) -> bool:
-        """The two send buttons: a thickness nobody gave is asked for, never assumed in silence."""
-        if self._thickness_is_missing() and not self.is_busy() and self._prompt_missing_thickness() != "build":
-            self._go_to_thickness_box("Type the thickness under Part Thickness, then send the part again.")
+        """The two send buttons: a size nobody gave is asked for, never assumed."""
+        bp = self.source_blueprint
+        if bp is not None and not self.is_busy() and not not_understood_reason(bp) and missing_sizes(bp):
+            self._go_to_missing_size(bp)
             return False
         return self.build_3d_part(open_in_sketch_mode=open_in_sketch_mode)
 
@@ -1687,10 +1704,13 @@ class BaseDrawingStudioDialog(QDialog):
         bp = self.active_blueprint or self.source_blueprint
         if bp is None or not bp.views or self.is_busy():
             return False
+        # The versions round estimates, so the drawing as read and edited is what has to be complete
+        if reasons_not_to_build(self.source_blueprint or bp) or not bp.part_thickness_mm:
+            return False
         self.open_in_sketch_mode = open_in_sketch_mode
         bp_copy = copy.deepcopy(bp)
-        view = self._primary_cad_view(bp_copy)
-        depth_mm = float(bp_copy.part_thickness_mm) if (bp_copy.part_thickness_mm and bp_copy.part_thickness_mm > 0) else _DEFAULT_THICKNESS_MM
+        view = primary_view(bp_copy)
+        depth_mm = float(bp.part_thickness_mm)
 
         self.progress_bar.setRange(0, 0)
         self.progress_bar.show()
@@ -1752,9 +1772,35 @@ class BaseDrawingStudioDialog(QDialog):
         self.btn_cancel_analysis.setEnabled(busy and self._analyzing)
         self.btn_save_bp.setEnabled(not busy and has_bp)
         self.btn_load_bp.setEnabled(not busy)
-        self.btn_export_svg.setEnabled(not busy and has_bp)
-        self.btn_build_3d.setEnabled(not busy and has_bp)
-        self.btn_build_edit.setEnabled(not busy and has_bp)
+        source = self.source_blueprint or self.active_blueprint
+        understood = has_bp and source is not None and not not_understood_reason(source)
+        self.btn_export_svg.setEnabled(not busy and understood)
+        self.btn_build_3d.setEnabled(not busy and understood)
+        self.btn_build_edit.setEnabled(not busy and understood)
+        self.spin_thickness.setEnabled(understood or not has_bp)
+        for btn in self.variant_buttons.values():
+            btn.setEnabled(understood or not has_bp)
+        for chk in self.suggestion_checkboxes.values():
+            chk.setEnabled(understood or not has_bp)
+        self._refresh_build_reason(source if has_bp else None)
+
+    def _refresh_build_reason(self, bp: DrawingBlueprint | None) -> None:
+        """Next to the send buttons: why there is no part, what has to be typed, or what was only measured."""
+        text, color = "", "#9FB0C4"
+        if bp is not None and not_understood_reason(bp):
+            text, color = f"This sketch was not understood, so there is no part to build. {not_understood_reason(bp)}", "#F06464"
+        elif bp is not None and missing_sizes(bp):
+            asked = ", ".join(dict.fromkeys(m.what for m in missing_sizes(bp)))
+            text, color = f"Not on the drawing: {asked}. Type it under Dimensions & Thickness before the part can be built.", "#E8B04B"
+        elif bp is not None:
+            measured = measured_from_drawing(bp)
+            if measured:
+                text = f"Not written, so measured from the drawing: {', '.join(measured)}."
+            if any(c.code == "aspect_ratio_mismatch" for c in bp.conflicts):
+                text = f"{text} The written width and height do not fit the drawn shape: check them.".strip()
+        self.lbl_build_reason.setText(text)
+        self.lbl_build_reason.setStyleSheet(f"color: {color};")
+        self.lbl_build_reason.setVisible(bool(text))
 
     def wait_for_idle(self, timeout_ms: int = 10000) -> bool:
         deadline = time.monotonic() + (timeout_ms / 1000.0)
