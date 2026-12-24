@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
 from cad_core.modeling.feature_edit import PreviewResult
 from cad_core.modeling.measure import Measurement
 from cad_core.modeling.text_ops import MAX_CHARACTERS
+from cad_core.modeling.thread_ops import THREADS
 from cad_core.modeling.tool_edit import AXIS_KINDS, PLANE_FIELDS, ToolSession
 from cad_core.modeling.tool_features import MAX_COPIES, MIN_COPIES
 from cad_core.units import DocumentUnits, Length, Unit
@@ -149,6 +150,23 @@ class ToolPanel(QWidget):
         self.btn_center = QPushButton("Middle of the Face", self)
         self.btn_center.clicked.connect(self.center_requested.emit)
         self._add_row("center", "", self.btn_center)
+        self.cmb_size = QComboBox(self)
+        self.cmb_size.addItems(list(THREADS))
+        self.cmb_size.setToolTip("Chosen for you from the width of the rod or hole. Metric, coarse")
+        self.cmb_size.currentIndexChanged.connect(lambda *_: self._touch("size"))
+        self._add_row("size", "Size:", self.cmb_size)
+        self._add_length(
+            "gap", "Gap:",
+            "Room between a printed screw and a printed nut, on every side of the thread; each gives half. "
+            "Too tight: type more. Loose: type less. For a metal screw or nut on the other side, type twice as much",
+        )
+        self.chk_whole = QCheckBox("Along the whole face", self)
+        self.chk_whole.toggled.connect(self._on_whole_ticked)
+        self._add_row("whole", "", self.chk_whole)
+        self._add_length("length", "Length:", "From the open end")
+        self.chk_other_end = QCheckBox("Start at the other end", self)
+        self.chk_other_end.toggled.connect(lambda *_: self._touch("other_end"))
+        self._add_row("other_end", "", self.chk_other_end)
         self.spin_turn = QDoubleSpinBox(self)
         self.spin_turn.setDecimals(2)
         self.spin_turn.setRange(-360.0, 360.0)
@@ -296,6 +314,30 @@ class ToolPanel(QWidget):
         finally:
             self._loading = was
 
+    def _load_thread(self, session: ToolSession) -> None:
+        f = session.feature
+        self._show_rows("size", "gap", "whole", "length", "other_end")
+        self.show_size(session)
+        self._load_length("gap", f.gap, lowest_mm=0.0)
+        self.spins["gap"].setSingleStep(self._units.to_display(0.05))
+        self._load_length("length", f.length)
+        self.chk_other_end.setChecked(f.other_end)
+        self.chk_whole.setChecked(f.whole)
+        self._on_whole_ticked()
+
+    def show_size(self, session: ToolSession) -> None:
+        """The size (after a click on a rod or hole, which chooses one)."""
+        was, self._loading = self._loading, True
+        try:
+            self.cmb_size.setCurrentText(session.feature.size)
+        finally:
+            self._loading = was
+
+    def _on_whole_ticked(self, *_: Any) -> None:
+        for widget in (self.spins["length"], self.chk_other_end):
+            widget.setEnabled(not self.chk_whole.isChecked())
+        self._touch("whole")
+
     def _label_depth(self) -> None:
         self.form.labelForField(self.spins["depth"]).setText("Depth:" if self.cmb_cut.currentData() else "Stands out:")
 
@@ -377,6 +419,9 @@ class ToolPanel(QWidget):
         elif self.kind == "text":
             self._touched -= {"x", "y"}
             self.show_place(session)
+        elif self.kind == "thread":
+            self._touched.discard("size")
+            self.show_size(session)
 
     def show_picks(self, session: ToolSession) -> None:
         """The pick list (after a click)."""
@@ -416,6 +461,12 @@ class ToolPanel(QWidget):
             out["text"] = self.edit_text.text()
         if "cut" in self._touched:
             out["cut"] = bool(self.cmb_cut.currentData())
+        if "size" in self._touched:
+            out["size"] = self.cmb_size.currentText()
+        if "whole" in self._touched:
+            out["whole"] = self.chk_whole.isChecked()
+        if "other_end" in self._touched:
+            out["other_end"] = self.chk_other_end.isChecked()
         if "turn" in self._touched:
             out["angle"] = self.spin_turn.value()
         for key, spin in self.spins.items():
@@ -439,7 +490,7 @@ class ToolPanel(QWidget):
     def focus_value(self) -> None:
         """The tool's main number (or the text) takes the focus, selected."""
         spin = {"linear_pattern": self.spin_count, "circular_pattern": self.spin_count,
-                "shell": self.spins["thickness"], "plane": self.spins["offset"], "text": self.edit_text}.get(self.kind)
+                "shell": self.spins["thickness"], "plane": self.spins["offset"], "text": self.edit_text, "thread": self.spins["gap"]}.get(self.kind)
         if spin is not None:
             spin.setFocus(Qt.FocusReason.OtherFocusReason)
             spin.selectAll()
