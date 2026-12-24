@@ -14,13 +14,37 @@ state, the code map, known issues and the roadmap.
    test file, 10 at a time, takes about a minute: `ls tests/test_*.py | xargs -P 10 -n 1 python -m pytest -q -p no:cacheprovider`.
    All pass on Linux with Tesseract 5.5.6 since the number of a label is read apart from its unit (branch `text-reading-fixes`,
    2026-12-22; before, 3 OCR photo tests failed there). Not run on Windows or with other Tesseract versions yet.
-3. **Newest work (2026-12-22, night):** branches `text-reading-fixes`, `cad-stage-2` and `sketch-reading-frame-leg-front`, each on top of the one before, starting from
+3. **Only the local model reads the owner's sketch photos** (owner's rule, 2026-12-23). A hosted AI (Claude, Gemini or any other) never opens
+   them: no photo, crop, cleaned-up copy, or screenshot that shows one. This covers `Sketch Pics/` and `ScreenshotsExcludeFromGithub/` in the main
+   project folder (both git-ignored, never commit them). Look only at the text and numbers the local model gives back, and draw a made-up sheet
+   when a picture is needed. From the `overnight` folder, with `$PHOTO` set to the file:
+   ```
+   ../../../.venv/bin/python - "$PHOTO" <<'PY'
+   import sys
+   from PySide6.QtCore import QCoreApplication
+   QCoreApplication.setOrganizationName("CAD3DPrint"); QCoreApplication.setApplicationName("CAD3DPrint")  # finds the AI settings
+   from sketch_ingest import DrawingIngestHarness, missing_sizes, not_understood_reason
+   b = DrawingIngestHarness().ingest(sys.argv[1])
+   print("refused:", not_understood_reason(b) or "no", "| missing:", [m.what for m in missing_sizes(b)])
+   print([(d.kind, d.raw_text, d.provenance) for v in b.views for d in v.dimensions])
+   PY
+   ```
+4. **Current state (2026-12-23): start here.** The newest branch is **`bracket-to-stl`**, checked out in `.claude/worktrees/overnight`. It contains
+   all the branches below and is pushed to GitHub as a backup. It is **not merged into `main`**; merging needs the owner's OK. The main project folder
+   is still on the older `holes-and-edges`. The worktree has no venv of its own: run `../../../.venv/bin/python` from there.
+   - **Done last:** no part is built from guessed sizes, and a sketch that is not understood is refused (`138bc96`, §1). The size box fix is
+     hand-tested and works.
+   - **Waiting for the owner:** the rest of the hand test in `docs/OVERNIGHT.md` (parts A to E). Fix what is reported there first.
+   - **Next task:** solid parts from sketches, **`docs/SOLIDS_PLAN.md`**. Nothing of it is built. Start when the owner says so, in the order of the
+     plan; rims and hex heads come last, after the other shapes work on the owner's real sketches.
+   - Do not ask the owner for more sample sketches. The desk sheets were only a reading test: build nothing more for them.
+5. **Older work (2026-12-22, night):** branches `text-reading-fixes`, `cad-stage-2` and `sketch-reading-frame-leg-front`, each on top of the one before, starting from
    `holes-and-edges`. Stage 2
-   tools in the Solid menu: Measure, Mirror, Linear Pattern, Circular Pattern, Shell, Offset Plane. Not pushed, waiting for the
+   tools in the Solid menu: Measure, Mirror, Linear Pattern, Circular Pattern, Shell, Offset Plane. Waiting for the
    owner's hand test. Choices, limits and click tests: **`docs/OVERNIGHT.md`**. What the branches stand on:
 
-   **Current state / resume point:** the branch **`holes-and-edges`** (2026-12-22) joins two finished pieces of work, and
-   each waits for the owner's hand test. It is **not pushed**:
+   The branch **`holes-and-edges`** (2026-12-22) joins two finished pieces of work, and
+   each waits for the owner's hand test. It is on GitHub only as part of `bracket-to-stl`:
    - **Phase 3B run 2** (hole wizard; fillet / chamfer on picked edges), merged from `origin/wip-untested`: §4 "Hand-test
      checklist — Phase 3B run 2".
    - The **Base Drawing Studio** (local AI drawing ingest, phases A to D) from `claude/project-thread-rojqvr`: **hand test on
@@ -28,7 +52,7 @@ state, the code map, known issues and the roadmap.
 
    Phase 3B run 1 (Extrude, Revolve, face sketches) was hand-tested, approved 2026-12-07 and is on `origin/main` (`17d8e9c`).
    If the owner approves run 2: push the branch. If the owner reports problems: fix them in small commits (suite green
-   first), then hand test again. **Next task after that:** Phase 3B run 3 (§6 "NEXT"); propose a design to the owner before building.
+   first), then hand test again. The next task is in step 4 above.
    Local AI help in the CAD section is allowed now but not designed yet: propose a design to the owner first.
    **Never commit to `main` or push it without the owner's approval.**
 
@@ -667,7 +691,9 @@ Start: `.\.venv\Scripts\python.exe -m ui_desktop.app`.
 - **Phase 3B run 2 — merged into `holes-and-edges`, awaiting the owner's hand test:** items 3 (**hole wizard**:
   simple / counterbore / countersink, M2–M8 clearance / tap / heat-set insert presets, click placement on a face) and
   4 (**fillet / chamfer on picked edges** with live preview and persistent edge references). See §4.
-- **NEXT — Phase 3B run 3** (after run 2 is approved and pushed; team mode): items 5 (**Shell**, **Mirror / Linear /
+- **NEXT — solid parts from sketches** (`docs/SOLIDS_PLAN.md`): the local AI names the object and the written sizes, the owner confirms and types
+  the missing ones, normal code builds an editable part. Order: form, box and cylinder, bent bracket, cone and pyramid, then rims and hex heads.
+- **Phase 3B run 3** (Shell, Mirror, Linear / Circular pattern, Measure and Offset Plane are built on `cad-stage-2`, awaiting the hand test): items 5 (**Shell**, **Mirror / Linear /
   Circular pattern** of features) and 6 (**Measure** tool, **reference planes**: offset, through 3 points). Every
   feature: editable from the history tree, rebuilds downstream, a clear error, undo works. Also from 3A.5: **linked
   sketch patterns** (editable count / spacing) and rolling the model back while editing an older sketch (§5 item 9).
