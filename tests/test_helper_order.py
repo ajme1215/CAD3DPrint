@@ -55,7 +55,7 @@ def test_a_number_that_is_no_size(text):
 
 
 @pytest.mark.parametrize(
-    "text, mm", [("5 in the corners", 5), ("5 in each corner", 5), ("5 in from the edge", 5 * INCH), ("5 in deep", 5 * INCH), ("5 in in the middle", 5 * INCH)]
+    "text, mm", [("5 in the corners", 5), ("5 in each corner", 5), ("5 in from the edge", 5 * INCH), ("6 in a row", 6), ("5 in a line", 5), ("5 in deep", 5 * INCH), ("5 in in the middle", 5 * INCH)]
 )
 def test_in_is_a_place_or_inches(text, mm):
     assert numbers(text)[0].mm == pytest.approx(mm)

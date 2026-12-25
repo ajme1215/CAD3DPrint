@@ -43,7 +43,7 @@ _TOKEN_RE = re.compile(
 )
 _UNIT_AFTER_RE = re.compile(rf"\s*[-.]?\s*(?:(?P<u>{_UNIT})|(?P<other>{_OTHER_UNIT}))", re.IGNORECASE)
 # "holes of 5 in the corners": no inches
-_IN_A_PLACE_RE = re.compile(r"\s+(?:the|each|every|my|both|middle|cent(?:er|re)|corners?|this|that)\b", re.IGNORECASE)
+_IN_A_PLACE_RE = re.compile(r"\s+(?:the|each|every|my|both|middle|cent(?:er|re)|corners?|this|that|a\s+(?:row|line))\b", re.IGNORECASE)
 # "5 in deep", "1 in through", "2 in.": inches for sure. In a part in mm every other "5 in ..." can be 5 mm "in ..." or a slip, so it is asked about
 _SURE_INCHES_RE = re.compile(r"\s*(?:$|[,.;:!?)]|(?:deep|wide|across|thick|holes?|screws?|bolts?|drill|bit|away|through|thru)\b)", re.IGNORECASE)
 _PLAIN_SIGNS = frozenset(",.;:!?-–—()")

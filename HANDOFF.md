@@ -7,7 +7,7 @@ state, the code map, known issues and the roadmap.
 
 ## 0. Cold-start checklist
 1. Read `GEMINI.md` (hard rules) and this file.
-2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`11130 passed`** expected (~7.7k of them are the generated click matrix).
+2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`11316 passed`** expected (~7.7k of them are the generated click matrix).
    The generated sets (`test_sketch_click_matrix`, `test_sketch_random_actions`) carry the `slow` marker:
    `-m "not slow"` gives a quick check while iterating (814 tests, 7688 deselected), but the full `pytest -v` is what must pass before a commit.
    In one process the full run takes about 45 minutes, because every window a test leaves open slows the next ones. One process per
@@ -29,7 +29,15 @@ state, the code map, known issues and the roadmap.
    print([(d.kind, d.raw_text, d.provenance) for v in b.views for d in v.dimensions])
    PY
    ```
-4. **Current state (2026-12-24): start here.** The newest branch is **`ui-polish`** (made from `print-tools`: print checks, text, threads, Lay Flat, Move / Rotate), checked out in `.claude/worktrees/overnight`. It sits on
+4. **RESUME HERE (2026-12-25, stopped by the usage limit during the owner's night list).** Work only on `ui-polish` in `.claude/worktrees/overnight`. **No more pushes, do not move the test copy, never touch `main`.**
+   - **1 done:** privacy check found nothing, `ui-polish` pushed at `a87d99b`, test copy at `a87d99b` (its WallpaperEngine file is untouched). Everything after `a87d99b` is local.
+   - **2 done:** the ten sentences on both models, provisional. Results: `Sketch Pics/ten/` in the main folder (git-ignored). Never put their texts into git.
+   - **3 done:** rows, named edges, US screws, recess and slanted rim (`docs/AI_HELPER_PLAN.md`, "Second version"). "Swiss cheese" and "surprise me" are only ideas there.
+   - **4 NOT STARTED:** review of `print-tools..ui-polish` with the superpowers code review skill and fresh subagents (they only report; one agent changes code). Look for wrong geometry, lost work, crashes, slow spots,
+     Windows problems, code that is too complicated. Confirm each with a failing test, then fix. Look hard at the second version: it has had no review, nor a try in the real window with a real mouse.
+   - **5 NOT STARTED:** only after 4: branch `ai-edges` from `ui-polish`, teach the helper to round and slant edges with the same rules. Then stop.
+   - Fast full run (about 2 to 3 minutes, all tests, checks its own count): `python3 "<main folder>/Sketch Pics/ten/tools/suite.py"` from the worktree. The older `runtests.sh` misses 21 tests in its total.
+   **The state before that (2026-12-24):** The newest branch is **`ui-polish`** (made from `print-tools`: print checks, text, threads, Lay Flat, Move / Rotate), checked out in `.claude/worktrees/overnight`. It sits on
    `named-sizes`, which has a review of everything since `main` with its fixes (§1), and that sits on `bracket-to-stl`. The branch `named-sizes` itself is not pushed
    after `674f6b5`, but `print-tools` contains all of it. `print-tools` and `ui-polish` were pushed as backups on 2026-12-24 with the
    owner's OK. **Rule for pushes (owner, 2026-12-24): sizes that are already public on GitHub do not need the owner's OK again. Only photos, private files or new
@@ -71,7 +79,7 @@ state, the code map, known issues and the roadmap.
      - **5: built and reviewed** on the branch `named-sizes`, pushed as a backup (`docs/NAMED_SIZES_PLAN.md`). The click test is open;
        the state of each step is at the top of the plan.
      - **The owner's first click test** is worked in (`c781a68`, §1). The retest is open.
-     - **Test copy:** at `f7d8bb5` (moved on 2026-12-24 with the owner's OK): everything of click tests A to M, not N (the AI helper). Ask the owner before moving it again.
+     - **Test copy:** at `a87d99b` (moved on 2026-12-25 with the owner's OK): click tests A to N, not O. Ask the owner before moving it again.
    - **Waiting for the owner:** which words of the ten sentences were misread, the OK to move the test copy, and the click tests in `docs/CLICK_TESTS.md` (N the AI helper, M the printer list, L the new layout, K moving the view, clicking and tips, J the new look, H Lay Flat, I Move / Rotate; then the older A bracket and rim, B Sizes panel, C names and formulas, E what the review changed), and the rest of the hand test in
      `docs/OVERNIGHT.md` (parts A to E). Fix what is reported there first.
    - What the local model read on the owner's sketches is in `Sketch Pics/solid_reading_results.md` in the main project folder (git-ignored, text only).

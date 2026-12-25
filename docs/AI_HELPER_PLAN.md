@@ -3,6 +3,8 @@
 **State (2026-12-24): the first version (holes only) is built, steps 1 to 6, on the branch `ui-polish`. Now it is the owner's turn: click test N in `docs/CLICK_TESTS.md`.** Still open: the owner's
 ten sentences on both models (waiting for the corrected reading). Nothing new is built until the owner has answered.
 
+**Update (2026-12-25, night): the second version is built** (rows, named edges, US screws, room for the screw head): see "Second version" below. Not reviewed by fresh eyes yet.
+
 ## What the owner gets
 A line to type in, for example "add a 5 mm hole in each corner". Then:
 
@@ -66,7 +68,7 @@ calculates and never presses OK. Finding the corners, checking the sizes, the pr
 ## First version: holes, and nothing else
 In each corner, in the middle, at a clicked point; plain or for a screw M2 to M8. Then a click test. After that, one at a time, each with its own click test: round and bevel edges; hollow out;
 change a size (this needs a small preview of its own, "10 -> 15 mm", because today a changed size is written at once).
-**Holes in a row, and a hole measured from one edge,** are understood but not made: the line says how to do them by hand. The owner's list of sentences names both, so they are the first to add; the
+(Before the second version:) **Holes in a row, and a hole measured from one edge,** were understood but not made: the line says how to do them by hand. The owner's list of sentences names both, so they are the first to add; the
 owner wants them after the click test.
 Later, if the owner likes it: pins and blocks, text, threads, copies, Move / Rotate, holes that follow the corners, two changes in one sentence.
 Not planned: whole parts from a sentence, speech, a chat that remembers. Undo stays Ctrl+Z.
@@ -119,6 +121,21 @@ Set D was written by the same author as the checks, so a sentence nobody thought
 - **Not changed, with the reason:** "4 holes of 3 mm in each corner" stays four holes, one in each (16 would be very unusual, and the preview shows four). Stopping a model that hangs can hold the window
   for up to 2 seconds (a normal one takes under 0.1).
 - **Open:** on Windows the model still stays when the program crashes; nothing of this was tried on Windows or with the 2B model.
+
+## Second version (2026-12-25): rows, named edges, US screws, screw heads
+The owner asked for these after the ten sentences. The same rules hold: what is not said is asked, the Hole panel shows the preview, OK is the owner's.
+- **Row:** how many, how far apart (or the button "Spread them evenly") and which way it runs. Without an edge it goes through the middle of the side. One row only; a grid is refused.
+- **From named edges:** "20 mm from the left edge and 10 mm from the front edge". With one edge only, it asks for the other way. Left, front, top are as seen on the screen. An edge that is slanted, missing or
+  there twice is asked about.
+- **US screws** #2 to 1/4", also in the Hole panel (close, normal, loose). Sources are in `hole_standards.py`. No tap drills: they depend on the thread.
+- **Room for the head:** counterbore ("recess for the head") and countersink. With a screw the usual size is filled in and named; without one it is asked. A #12 has no standard recess: asked. "Slanted rim" only
+  offers the size as a button. "A recess" alone is asked: for the head, or a hole that does not go through?
+- **Code:** `assistant/phrases.py` (words), `order.py` (questions), `places.py` (places). The question to the model is unchanged.
+- **Score, 0 wrong everywhere:** set E (41 new sentences, asked once, unseen): 8B 35 right, 6 asked; 4B 34 right, 7 asked. After one fix, 4B on all 271: 241 right, 30 asked. 8B on A, B, C: 176 of 190 right.
+  8B was not asked D and E again after that fix.
+- **The owner's ten sentences** (provisional, texts and answers only in the private folder): both models before: 8 asked, 2 refused. After: 9 asked, 1 refused. None wrong, no size guessed, none complete without a question.
+- **Ideas only, not built:** (1) "Surprise me" / "Swiss cheese": the owner types how many, the smallest and largest size and the wall between holes; the program draws places with a number that can be typed again, so the same
+  picture comes back; a button "Another one"; only places that pass the checks for walls. (2) A part of a width ("three quarters of the way over"). (3) "gimme" and sentences about something else ("make sure ...").
 
 ## How it was built (steps 3 to 6, 2026-12-24)
 - `cad_core/modeling/face_outline.py` finds the corners, the middle and the side; `assistant/places.py` turns an order into points or a question; `assistant/engine.py` runs the model;
