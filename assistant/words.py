@@ -16,7 +16,7 @@ from sketch_ingest.size_text import UNIT_MM, size_text
 
 NUMBER_WORDS = {w: i for i, w in enumerate("one two three four five six seven eight nine ten eleven twelve".split(), 1)}
 SCREW_WORDS = frozenset({"screw", "screws", "bolt", "bolts"})
-_ALIASES = {"thru": "through", "frm": "from", "hol": "hole", "ad": "add", "u": "you", "pls": "please", "center": "middle", "centre": "middle",
+_ALIASES = {"thru": "through", "frm": "from", "hol": "hole", "ad": "add", "u": "you", "pls": "please", "plz": "please", "plese": "please", "pleas": "please", "center": "middle", "centre": "middle",
             "centered": "middle", "centred": "middle", "centers": "middle", "centres": "middle", "dia": "diameter", "ø": "diameter", "⌀": "diameter",
             "al": "all", "makea": "make", "adda": "add", "puta": "put", "drilla": "drill", "ahole": "hole"}
 

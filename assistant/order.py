@@ -50,7 +50,7 @@ _NOT_YET = {
 _FILLER = frozenset(
     """a an the add make making put drill bore cut create give place get do want need would like i i'd i'll we me my please can could you some new another
     more also of in on at to into with for it it's its is are be that which should will go goes going hole holes part plate piece body model object
-    just exactly about roughly size sized big small large have one ok okay so x at""".split()
+    just exactly about roughly size sized big small large tiny huge little have one ok okay so x at""".split()
 )
 _WORDS = {
     "size": frozenset("wide diameter across width drill fit fits".split()) | SCREW_WORDS,
@@ -60,7 +60,7 @@ _WORDS = {
     Place.EACH_CORNER: frozenset("corner corners each every all four".split()),
     Place.MIDDLE: frozenset("middle right dead".split()),
     Place.HERE: frozenset("here there this spot point clicked selected where".split()),
-    Place.ROW: frozenset("row line lined apart".split()),
+    Place.ROW: frozenset("row rows line lined apart grid".split()),
 }
 _SIDE_WORDS = {
     "top": frozenset({"top", "upper"}),
@@ -332,7 +332,7 @@ def _not_yet(tokens: list) -> Place | None:
     """Holes "in a row" and "20 mm from the left edge" are known by their words, whatever the form says."""
     names = [name_at(tokens, i) for i in range(len(tokens))]
     for i, n in enumerate(names):
-        if n == "apart" or (n in ("row", "line") and names[max(i - 2, 0) : i] == ["in", "a"]):
+        if n in ("apart", "grid") or (n in ("row", "line") and names[max(i - 2, 0) : i] == ["in", "a"]):
             return Place.ROW
         if n == "from" and _cue(tokens, i - 1 - (names[i - 1] in ("in", "away"))) in ("edge", "other"):
             to = names[i + 2] if names[i + 1 : i + 2] == ["the"] else name_at(tokens, i + 1)
@@ -410,9 +410,12 @@ def _claim_words(tokens: list, fields: set[str], used: dict[int, str]) -> None:
                 used[j] = used[i]
             elif names[j] not in _FILLER:
                 break
-        # "and 10 mm deep" goes on with the same hole; every other "and" may be a second wish
-        if i and names[i - 1] == "and" and _cue(tokens, i) == field:
-            used[i - 1] = ""
+        # "and 10 mm deep", "and make it 10 mm deep" go on with the same hole; every other "and" may be a second wish
+        j = i - 1
+        while j > 0 and names[j] in ("make", "it", "be", "should", "goes", "go"):
+            j -= 1
+        if j >= 0 and names[j] == "and" and _cue(tokens, i) == field:
+            used[j] = ""
         # "8 mm deep, not through"
         if field == "depth":
             for j, n in enumerate(names):

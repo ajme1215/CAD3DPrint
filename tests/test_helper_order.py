@@ -153,6 +153,7 @@ def test_words_that_were_not_used_stop_it(text, left):
         ("makea hole in the midle 5mm thru", form(size="5mm", depth="through", place="middle")),
         ("I would like to have holes of 4 mm in each of the corners, 5 mm from the edges, 3 deep", form(size="4 mm", depth="3", edge="5 mm", place="each_corner")),
         ("a small hole at this point, 2 mm, 1 mm deep", form(size="2 mm", depth="1 mm", place="here")),
+        ("plese put a tiny 5 mm hole here and make it 4 mm deep", form(size="5 mm", depth="4 mm", place="here")),
         ("only one 5 mm hole in the middle, through", form(size="5 mm", depth="through", place="middle")),
         ("one 5 mm hole in each corner, 6 mm from the edges, through", form(size="5 mm", depth="through", edge="6 mm", place="each_corner")),
     ],
@@ -173,6 +174,9 @@ def test_no_needless_question(text, filled):
         "a smaller 5 mm hole in the middle, through",
         "one 5 mm hole in the corners, through",
         "one 5 mm hole and one 3 mm hole in the middle, through",
+        "a 5 mm hole in the middle, through, and make it 3 mm wide",
+        "a 5 mm hole in the middle, through, and make the part 3 mm deep",
+        "a little bigger 5 mm hole in the middle, through",
     ],
 )
 def test_words_like_those_still_ask(text):
@@ -252,7 +256,7 @@ def test_a_row_and_a_place_from_one_edge_are_refused_with_the_way_by_hand():
     assert "Pattern" in check("3 holes in a row, 20 mm apart", form(place="row")).refused
     assert "sketch" in check("a hole 1 inch from the left edge", form(edge="1 inch", place="from_one_edge")).refused
     # also when the form calls it "each corner"
-    for text in ["3 5 mm holes in a row", "a 5 mm hole 1 inch from the left edge", "hole 10 mm in from the front and 20 mm from the right side", "holes 20 mm apart"]:
+    for text in ["3 5 mm holes in a row", "a 5 mm hole 1 inch from the left edge", "hole 10 mm in from the front and 20 mm from the right side", "holes 20 mm apart", "a grid of 5 mm holes"]:
         assert "not built in here yet" in check(text, form(size="5 mm", edge="1 inch", depth="through", place="each_corner")).refused, text
     for text in ["a 5 mm hole in the middle of the front, 8 mm deep", "5 mm holes on the left side in each corner, 3 mm from the edges", "a 5 mm hole in line with the rest"]:
         assert not check(text, form(size="5 mm")).refused, text

@@ -67,7 +67,7 @@ calculates and never presses OK. Finding the corners, checking the sizes, the pr
 In each corner, in the middle, at a clicked point; plain or for a screw M2 to M8. Then a click test. After that, one at a time, each with its own click test: round and bevel edges; hollow out;
 change a size (this needs a small preview of its own, "10 -> 15 mm", because today a changed size is written at once).
 **Holes in a row, and a hole measured from one edge,** are understood but not made: the line says how to do them by hand. The owner's list of sentences names both, so they are the first to add; the
-owner decides if that is before the click test.
+owner wants them after the click test.
 Later, if the owner likes it: pins and blocks, text, threads, copies, Move / Rotate, holes that follow the corners, two changes in one sentence.
 Not planned: whole parts from a sentence, speech, a chat that remembers. Undo stays Ctrl+Z.
 
@@ -87,18 +87,21 @@ Not planned: whole parts from a sentence, speech, a chat that remembers. Undo st
 - **Not known yet:** real sentences (I wrote both the examples and the test, so expect worse), changing a size by the names a real part has, other languages, the small 2B model, a computer without a
   graphics card.
 
-## Step 2 so far (2026-12-24)
-150 made-up sentences (`tests/helper_sentences.py`), asked through `assistant/question.py` and checked by `assistant/order.py`:
+## Step 2: the score (2026-12-24)
+Made-up sentences (`tests/helper_sentences.py`), asked with `scripts/try_helper.py`. **Asked** is a question, or a "no", more than was needed. **Wrong** is a hole that was not typed.
 
-| | half A, used while the question and the checks were written | half B, asked once, nothing changed after it | time for a sentence |
-|---|---|---|---|
-| Qwen3-VL 8B | 74 of 75 | **64 of 75 (85%)** | 0.35 s |
-| Qwen3-VL 4B | 73 of 75 | **62 of 75 (83%)** | 0.22 s |
+| | set A (75) | set B (75) | set C (40), **asked once, unseen** | C after its fixes | all 190 now |
+|---|---|---|---|---|---|
+| Qwen3-VL 8B | 74 right, 1 asked | 71 right, 4 asked (63 before the fixes) | **30 right, 10 asked, 0 wrong** | 33 right, 7 asked | 178 (94%), **0 wrong** |
+| Qwen3-VL 4B | 73 right, 2 asked | 68 right, 7 asked (61 before) | **30 right, 10 asked, 0 wrong** | 33 right, 7 asked | 174 (92%), **0 wrong** |
 
-- **The gate is 90%, so it is not passed.** In none of the 150 did the judge find a wrong size, place, side or count that the card would not show.
-- Most misses in B are needless questions of the checks, not of the model: *dead* center, *al* corners, *distance* from edges, *small*, *have*, *makea*, *only one*, "in from the edges **and** all the way
-  through". These are the next thing to fix in `assistant/order.py`. "Deep hole, 30 mm" and "5 by 20 slot" are read as a size, and "through both walls" as all the way through; the last two still ask.
-- After such a fix B is no longer unseen: the next honest test is the owner's ten sentences. Not tried: without a graphics card, and the 2B model (not downloaded).
+- **The owner's rule (2026-12-24): an extra question is OK, a wrong hole is not; after three real tries write down the score and go on.** Two tries were made. The honest number for new
+  sentences is the 30 of 40: the other columns were fixed for the sentences they are counted with.
+- 7 of the 10 that asked in C are trick sentences ("three of the corners", "6 to 8 mm", "nearly goes through"): stopping is right there, but the order also held a value that only the card
+  puts right, so they do not count as right.
+- Known, and left: "5 mm hole through both walls" asks about "both walls"; "deep hole, 30 mm" asks about "deep"; a tiny hole "..., 1 mm" at the end is sometimes asked about.
+- A sentence takes 0.2 to 0.4 s. Not tried: without a graphics card, and the 2B model (not downloaded).
+- **The owner's ten sentences** are in a private note that only the local 8B model has read. They are tested exactly as typed once the owner has corrected the reading, and nothing is tuned to them.
 
 ## Steps, one commit each, with tests
 1. The form and its checks (rules 1 and 2, the table of sizes), without model and window.
@@ -113,5 +116,5 @@ Not planned: whole parts from a sentence, speech, a chat that remembers. Undo st
 ## What the owner decides
 1. ~~May I build the first version (holes only)?~~ Yes (2026-12-24).
 2. ~~Where is the line?~~ Always at the top of the window, so that no key has to be remembered (2026-12-24).
-3. **Open:** ten sentences the way the owner types them, fast, with typing mistakes, for step 2. They must be the owner's own: nobody else writes them, and nothing is tuned to them.
-4. **Open:** holes in a row and holes measured from one edge: in the first version, or after the click test?
+3. Ten sentences the way the owner types them: given on 2026-12-24 as a private handwritten note. **Open:** the owner corrects what the local model misread.
+4. ~~Holes in a row and holes measured from one edge: in the first version, or after the click test?~~ After the click test. Until then the line says plainly that it cannot do them (2026-12-24).
