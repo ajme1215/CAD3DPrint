@@ -1,7 +1,7 @@
 # Open click tests (start here)
 
-Last updated 2026-12-24. Parts D, F and G were good. Open, in this order: **N (the AI helper)**, M (the printer list), L (the new layout), K (moving the view, clicking, tips), J (the new
-look), H (Lay Flat), I (Move / Rotate), then the older A, B, C and E. The test copy has all of it, N too (moved on 2026-12-25). Part O needs a newer test copy. Start it with:
+Last updated 2026-12-25. Parts D, F and G were good. Open, in this order: **P (the newest things)**, N and O (the AI helper), M (the printer list), L (the new layout), K (moving the view, clicking, tips), J (the new
+look), H (Lay Flat), I (Move / Rotate), then the older A, B, C and E. The test copy has all of it (moved to `ai-edges` on 2026-12-25). Start it with:
 
     cd ~/Projects/CAD3DPrint/.claude/worktrees/test && ../../../.venv/bin/python -m ui_desktop.app
 
@@ -123,14 +123,14 @@ Report what is wrong by its letter and step, for example "B3: ...". Older hand t
 4. Type **hollow it out**, then **make the plate 15 mm thick**. It must say plainly that it can't do that yet, and which tool does it.
 5. Now type three wishes for holes your own way, typing mistakes included. Tell me the sentence each time it made something else than you meant, or asked something silly.
 
-## O. AI helper, second version (needs the test copy moved to the newest commit first)
+## O. AI helper, second version
 1. On a plate, type **4 holes for #8 screws in a row, through**. Choose which way it runs and **Spread them evenly**. Four holes show, nothing is made yet. Press OK, then Ctrl+Z.
 2. Type **a 5 mm hole 20 mm from the left edge and 10 mm from the front edge, through**. Is it at the right place?
 3. Type **a countersunk hole for a #10 screw in the middle, through**. The panel shows Countersink and #10.
 4. Type **a hole in the middle with a recess for the bolt head**. It must ask for the size, not guess it.
 5. Type two wishes of your own and tell me what went wrong.
 
-## P. Newest things in one go: holes, edges and touching shapes (needs the test copy moved to the newest commit of `ai-edges` first)
+## P. Newest things in one go: holes, edges and touching shapes
 1. Make a plate (a rectangle of 60 x 40, Extrude 10). Type **round the top edges 2 mm** in the line at the top. The Fillet panel shows four rounded edges, and nothing is made yet. Press OK, then Ctrl+Z.
 2. Type **4 holes for #10 screws in a row, through**. Answer the questions. Are four holes in the preview where you want them? Press OK.
 3. Type **chamfer the bottom edges 1 mm**. It must ask whether the edges of the holes are meant too. Choose the outer ones.

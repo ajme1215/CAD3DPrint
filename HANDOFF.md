@@ -5,13 +5,55 @@ SciPy 2D constraint solver, PySide6 (Qt 6) + VTK desktop GUI, and an OpenCV + Te
 **Local AI is allowed across the whole program, cloud AI never** (owner's decision, 2026-12-22; replaces the old "zero AI" rule). AI runs only on the user's computer (`llama-server` on `127.0.0.1`), the internet is only for model / runtime downloads, and the geometry kernel (`cad_core/`, `print_export/`) stays deterministic with AI assisting on top. Drawing-ingest AI is off until enabled after a warning, then stays on until turned off in Settings; OpenCV + Tesseract is the non-AI fallback. Standing rules are in `GEMINI.md` (summarized in `CLAUDE.md`); this file is the current
 state, the code map, known issues and the roadmap.
 
-## 0. Cold-start checklist
+## START HERE (2026-12-25)
+This section is enough to go on. Everything below it is detail and history; where the two differ, this section is right.
+
+**The program:** draw a sketch, make a solid part, check it, export it for the 3D printer. Python 3.12, OpenCascade, Qt (PySide6), VTK. It is mostly for small printed parts.
+
+**Newest branch: `ai-edges`.** It contains all the work of every other branch except the old commits named under "Not on GitHub". `main` is much older and must not be
+touched without the owner's OK, so clone with `-b ai-edges`. Setup for Linux and Windows: `README.md`.
+
+**Before you change anything:**
+- Rules: `GEMINI.md` (all AI tools) and `CLAUDE.md`. The most important ones: AI only on the user's own computer, never in the cloud. `cad_core/` and `print_export/` never import AI or window code. All tests pass before
+  a commit, and no test is weakened. No commit or push without the owner's word; never rewrite history, never force a push.
+- **Private photos:** a hosted AI (Claude, Gemini, any other) never opens the owner's photos (`Sketch Pics/`, `ScreenshotsExcludeFromGithub/`, `10Holes*`), not even a crop. Only the local model reads them. They, and new sizes read
+  from them, never go into git: the repository is public. Before a push, check every new commit for photos, private files and such sizes.
+- All tests: `python scripts/run_tests.py` with the Python of `.venv` (**11548 passed** on Linux, about 4 minutes on 16 threads; it checks its own count). Quick look at one file: `python -m pytest -v tests/test_units.py`.
+
+**What works** (tested on Linux):
+- Sketching with constraints and dimensions; Extrude, Cut, Revolve, Hole (metric, and US #2 to 1/4"), Fillet, Chamfer, Shell, Mirror, patterns, Offset Plane, Text, Thread, Move / Rotate, Lay Flat, Measure.
+- Sizes panel with names and formulas; undo everywhere; save and open; export as 3MF, STL and STEP; print checks and a list of 52 printers.
+- Reading a paper sketch, without AI (Tesseract) or with the local model; it asks for each size that is not written.
+- The AI helper line: holes (also in a row, from an edge, for a screw, with a recess or slanted rim) and round or slanted edges from a typed sentence. It shows a preview, asks what is missing, and never makes up a size.
+  On 320 made-up sentences: 8B 286 right, 14 asked, 20 risky (a wrong value stood on the card behind another question), 0 wrong. How it is built: `docs/AI_HELPER_PLAN.md`.
+
+**What is open:**
+- **The owner's click tests** in `docs/CLICK_TESTS.md`: P first (the newest things), then N, M, L, K, J, H, I and the older A, B, C, E.
+- **Nothing since the first phases was tried on Windows:** setup, tests, local AI, Tesseract, start of the program.
+- The code for edges (`assistant/edges.py`, `cad_core/modeling/edge_sides.py`) was not reviewed by fresh eyes.
+- Small known problems: (a) of two touching rectangles with different heights, neither can be picked by its area in a sketch (Extrude makes both). (b) Holes that come out sideways by a hair: 5 rare cases in 1,900 random
+  parts are not said. (c) One random sketch of six shapes gave a Revolve volume 1.4% too large; it could not be made smaller. (d) Alt+F4 can be given to a tool as its key, and Ctrl+Alt+E is the euro sign on some
+  keyboards. (e) "All edges" on a part with more than 200 edges takes about a second. (f) Old code that could go: the older tooltips and key constants in `main_window.py` and `tips.py`. Older ones: section 5.
+- Waiting for the owner: which layout to keep (click test L), and whether the reading of their ten test sentences was right. Never tune the helper to those sentences, and keep them out of git.
+- Ideas, not built: random holes ("Swiss cheese"), "surprise me" (`docs/AI_HELPER_PLAN.md`).
+
+**What is next, in this order:** 1. what the owner reports from click test P. 2. A first run on Windows with the steps in `README.md`; correct them. 3. A fresh review of the code for edges. 4. The other click tests. 5. With the
+owner's OK, merge `ai-edges` into `main`.
+
+**Not on GitHub:** the owner keeps a private zip (`CAD3DPrint-private-<date>.zip`) with the photos, results of the local model, saved parts and settings. Unpack it on the new computer and put `Sketch Pics/`,
+`ScreenshotsExcludeFromGithub/` and `10Holes.jpg` into the project folder; git ignores them. It also holds `old-branches.bundle`, the two `backup/*-before-cleanup` branches: **never push those**, they
+have sizes from private sketches in them. AI models are downloaded again (`README.md`).
+
+**Paths below:** the older text speaks of the owner's Linux PC, with work folders in `.claude/worktrees/` (`overnight` is on `ai-edges`, `test` is the copy the owner runs) and one `.venv` in the main folder
+(`../../../.venv/bin/python` from there). In a fresh clone there is just the project folder and its `.venv`. Move the test copy only when the owner says the app is closed.
+
+## 0. Cold-start checklist (older detail)
 1. Read `GEMINI.md` (hard rules) and this file.
-2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`11548 passed`** expected (branch `ai-edges`; `ui-polish` has 11443) (~7.7k of them are the generated click matrix).
+2. Run the suite and confirm the baseline (START HERE has the fast command): `.\.venv\Scripts\python.exe -m pytest -v` → **`11548 passed`** expected (branch `ai-edges`; `ui-polish` has 11443) (~7.7k of them are the generated click matrix).
    The generated sets (`test_sketch_click_matrix`, `test_sketch_random_actions`) carry the `slow` marker:
    `-m "not slow"` gives a quick check while iterating (814 tests, 7688 deselected), but the full `pytest -v` is what must pass before a commit.
-   In one process the full run takes about 45 minutes, because every window a test leaves open slows the next ones. One process per
-   test file, 10 at a time, takes about a minute: `ls tests/test_*.py | xargs -P 10 -n 1 python -m pytest -q -p no:cacheprovider`.
+   In one process the full run takes about 45 minutes, because every window a test leaves open slows the next ones. `python scripts/run_tests.py`
+   runs all of them in several processes in about 4 minutes and checks that none was left out.
    All pass on Linux with Tesseract 5.5.6 since the number of a label is read apart from its unit (branch `text-reading-fixes`,
    2026-12-22; before, 3 OCR photo tests failed there). Not run on Windows or with other Tesseract versions yet.
 3. **Only the local model reads the owner's sketch photos** (owner's rule, 2026-12-23). A hosted AI (Claude, Gemini or any other) never opens
@@ -29,18 +71,8 @@ state, the code map, known issues and the roadmap.
    print([(d.kind, d.raw_text, d.provenance) for v in b.views for d in v.dimensions])
    PY
    ```
-4. **RESUME HERE (2026-12-25): the owner's night list is done.** The newest branch is **`ai-edges`** (made from `ui-polish`), checked out in `.claude/worktrees/overnight`. **Nothing after `a87d99b` is pushed, the test copy
-   is still at `a87d99b`, `main` is untouched.** Pushing and moving the test copy need the owner's word.
-   - **1** `ui-polish` pushed at `a87d99b` after the privacy check, test copy moved there (its WallpaperEngine file is untouched).
-   - **2** The ten sentences, provisional, on both models: 9 asked, 1 refused, none wrong, no size guessed. Texts and answers only in `Sketch Pics/ten/` in the main folder (git-ignored); never put them into git.
-   - **3** Rows, named edges, US screws, recess and slanted rim. "Swiss cheese" and "surprise me" are only ideas (`docs/AI_HELPER_PLAN.md`).
-   - **4** Reviewed by five fresh subagents, and the fixes by a sixth; each problem got a failing test first. What was found: `docs/AI_HELPER_PLAN.md`, "The review of the second version". Commits `09e71fe` and `d55db25` on `ui-polish`.
-   - **5** The helper rounds and slants edges (`assistant/edges.py`, `cad_core/modeling/edge_sides.py`), on `ai-edges` only. No fresh reviewer has looked at it; it was tried with the real model on a virtual screen.
-   - **Next:** the owner does click test **P** (needs the test copy moved to `ai-edges`), then what they report comes first.
-   - **Left open:** (a) of two touching rectangles with different heights, neither can be picked by its area in a sketch (Extrude makes both). (b) Holes that already come out sideways by a hair: 5 rare cases in 1,900 random
-     parts are not said. (c) One random sketch of six shapes gave a Revolve volume 1.4% too large; it could not be made smaller. (d) Alt+F4 can be given to a tool as its key, and Ctrl+Alt+E is the euro sign on some
-     keyboards. (e) Nothing of this was tried on Windows. (f) "All edges" on a part with more than 200 edges takes about a second. (g) Old code that could go: the older tooltips and key constants in `main_window.py` and `tips.py`.
-   - Fast full run (about 4 minutes, all tests, checks its own count): `python3 "<main folder>/Sketch Pics/ten/tools/suite.py"` from the worktree. The older `runtests.sh` misses 21 tests in its total.
+4. **How it got here.** On 2026-12-25 the owner's night list was done: rows, named edges, US screws, recess and slanted rim (`ui-polish`); a review by five fresh subagents, its fixes checked by a sixth (`09e71fe`, `d55db25`;
+   `docs/AI_HELPER_PLAN.md`, "The review of the second version"); round and slanted edges (`ai-edges`). The same day everything was pushed and tried from a fresh clone on Linux.
    **The state before that (2026-12-24):** The newest branch is **`ui-polish`** (made from `print-tools`: print checks, text, threads, Lay Flat, Move / Rotate), checked out in `.claude/worktrees/overnight`. It sits on
    `named-sizes`, which has a review of everything since `main` with its fixes (§1), and that sits on `bracket-to-stl`. The branch `named-sizes` itself is not pushed
    after `674f6b5`, but `print-tools` contains all of it. `print-tools` and `ui-polish` were pushed as backups on 2026-12-24 with the
@@ -75,7 +107,7 @@ state, the code map, known issues and the roadmap.
      3 better reading; 4 step 5 of `docs/SOLIDS_PLAN.md` (rim and hex head); 5 plan for named sizes on a new branch `named-sizes`.
      Never touch `main`. After the push of goal 1, push nothing.
      - **1: done.** The unpushed commits were cleaned of sizes read on the owner's sketches (owner's OK), checked and pushed as a backup. The commits from
-       before are in the local branches `backup/*-before-cleanup`: **never push those**. Push nothing more until the owner says so.
+       before are in the local branches `backup/*-before-cleanup`: **never push those**. Pushing needs the owner's word each time.
      - **2: done** (`28867fc` form and sizes, `353e679` geometry and history). §1 "Reviews of the solid parts" has what was left out.
      - **3: done** (whole page for the naming question, better question, sizes that cannot fit are marked; numbers in `docs/SOLIDS_PLAN.md`).
      - **4: done** (rim, round and hex head, `8b0ba99`; review fixes `af4b936`). Left as it is: a fillet on the bottom edge of a blind hole is lost, with a
@@ -83,8 +115,8 @@ state, the code map, known issues and the roadmap.
      - **5: built and reviewed** on the branch `named-sizes`, pushed as a backup (`docs/NAMED_SIZES_PLAN.md`). The click test is open;
        the state of each step is at the top of the plan.
      - **The owner's first click test** is worked in (`c781a68`, §1). The retest is open.
-     - **Test copy:** at `a87d99b` (moved on 2026-12-25 with the owner's OK): click tests A to N, not O. Ask the owner before moving it again.
-   - **Waiting for the owner:** which words of the ten sentences were misread, the OK to move the test copy, and the click tests in `docs/CLICK_TESTS.md` (N the AI helper, M the printer list, L the new layout, K moving the view, clicking and tips, J the new look, H Lay Flat, I Move / Rotate; then the older A bracket and rim, B Sizes panel, C names and formulas, E what the review changed), and the rest of the hand test in
+     - **Test copy:** at the newest commit of `ai-edges` (moved on 2026-12-25 with the owner's OK): click tests A to P. Ask the owner before moving it again.
+   - **Waiting for the owner:** which words of the ten sentences were misread, and the click tests in `docs/CLICK_TESTS.md` (P the newest things, N the AI helper, M the printer list, L the new layout, K moving the view, clicking and tips, J the new look, H Lay Flat, I Move / Rotate; then the older A bracket and rim, B Sizes panel, C names and formulas, E what the review changed), and the rest of the hand test in
      `docs/OVERNIGHT.md` (parts A to E). Fix what is reported there first.
    - What the local model read on the owner's sketches is in `Sketch Pics/solid_reading_results.md` in the main project folder (git-ignored, text only).
      No real sizes go into the public repo.
@@ -147,7 +179,7 @@ state, the code map, known issues and the roadmap.
     - Two ways to open, preview and close a panel (`tool_mode.py` and the older half of `main_window.py`), and three small writers of size texts. Joining them is
       a larger change without a visible gain now.
   - **Not tried:** Windows, and the real local model since the order of its questions changed in `e6e6bff` (the form is asked before the sizes).
-- **Workspace:** `C:\Projects\CAD3DPrint` · **Remote:** `https://github.com/ajme1215/CAD3DPrint.git` (public) · branch `main`.
+- **Remote:** `https://github.com/ajme1215/CAD3DPrint.git` (public). On Windows the project was in `C:\Projects\CAD3DPrint`. Newest branch: `ai-edges`.
 - **Phases done:** Phase 1 (core CAD engine, viewer, print export), Phase 2 (paper-sketch ingestion + review dialog),
   Phase 3A (interactive 2D sketching in the main window), **Phase 3A.5 (pro sketching UX)** and the **3A.5 hand-test
   fix round (owner feedback items 1–12, groups A–D)** — hand-tested and **approved by the owner on 2026-12-06,
@@ -278,10 +310,10 @@ state, the code map, known issues and the roadmap.
   must be re-cloned (or `git fetch` + `git reset --hard origin/main`).
 
 ## 2. How to Run
-All commands from `C:\Projects\CAD3DPrint` in PowerShell, always with the venv interpreter:
+Setup for Linux and Windows: `README.md`. The commands here are for PowerShell in the project folder; on Linux it is `.venv/bin/python`:
 ```powershell
 .\.venv\Scripts\python.exe -m ui_desktop.app        # desktop app (opens an empty part; samples: File menu)
-.\.venv\Scripts\python.exe -m pytest -v             # full suite (must pass before any commit)
+.\.venv\Scripts\python.exe scripts\run_tests.py     # full suite, several processes (must pass before any commit)
 .\.venv\Scripts\python.exe -m pytest tests\test_sketch_mode_core.py -v   # one file
 ```
 - UI tests run offscreen (`QT_QPA_PLATFORM=offscreen` is set by the tests); no display needed. `tests/conftest.py`
