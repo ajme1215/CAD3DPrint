@@ -7,7 +7,7 @@ state, the code map, known issues and the roadmap.
 
 ## 0. Cold-start checklist
 1. Read `GEMINI.md` (hard rules) and this file.
-2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`10174 passed`** expected (~7.7k of them are the generated click matrix).
+2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`10965 passed`** expected (~7.7k of them are the generated click matrix).
    The generated sets (`test_sketch_click_matrix`, `test_sketch_random_actions`) carry the `slow` marker:
    `-m "not slow"` gives a quick check while iterating (814 tests, 7688 deselected), but the full `pytest -v` is what must pass before a commit.
    In one process the full run takes about 45 minutes, because every window a test leaves open slows the next ones. One process per
@@ -52,7 +52,7 @@ state, the code map, known issues and the roadmap.
    a real graphics card, the owner's screen, a part with very many triangles in this layout. For tests with a real mouse: in Xvfb here the mouse stays inside 1280 x 1024
    pixels, however big the screen was asked for; move the window so that the target is in there.
    **The printer list is built and reviewed (2026-12-24):** 52 printers by name, any size, round beds, own printers, a default, nozzle and limits, and by how much a part is too big. Rules, sources and
-   what the review changed: `docs/PRINT_TOOLS_PLAN.md` part 6. Click test M is open. **`docs/AI_HELPER_PLAN.md` is written, challenged and waits for the owner's OK: build nothing of it before.** Nothing is
+   what the review changed: `docs/PRINT_TOOLS_PLAN.md` part 6. Click test M is open. **AI helper (`docs/AI_HELPER_PLAN.md`): the owner said yes to holes only, line always at the top.** Step 1 (`assistant/words.py`, `order.py`) is built; step 2 (`question.py`, `tests/helper_sentences.py`) got 85% / 83% on unseen sentences, the gate is 90%. Next: fix the needless questions listed in the plan, then try the owner's own ten sentences (never write them for the owner), then step 3. Nothing is
    **merged into `main`**; merging needs the owner's OK. The main project folder
    is still on the older `holes-and-edges`. The worktree has no venv of its own: run `../../../.venv/bin/python` from there.
    - **Test copy:** the owner runs the app only from `.claude/worktrees/test` (detached; start:
@@ -71,7 +71,7 @@ state, the code map, known issues and the roadmap.
        the state of each step is at the top of the plan.
      - **The owner's first click test** is worked in (`c781a68`, §1). The retest is open.
      - **Test copy:** moved to the newest `ui-polish` on 2026-12-24 with the owner's OK. It has everything of click tests A to L, not M (the printer list). Ask the owner before moving it again.
-   - **Waiting for the owner:** the OK for `docs/AI_HELPER_PLAN.md`, and the click tests in `docs/CLICK_TESTS.md` (M the printer list, L the new layout, K moving the view, clicking and tips, J the new look, H Lay Flat, I Move / Rotate; then the older A bracket and rim, B Sizes panel, C names and formulas, E what the review changed), and the rest of the hand test in
+   - **Waiting for the owner:** ten sentences in the owner's own words for the AI helper, whether rows and holes from one edge come before the click test, the OK to move the test copy, and the click tests in `docs/CLICK_TESTS.md` (M the printer list, L the new layout, K moving the view, clicking and tips, J the new look, H Lay Flat, I Move / Rotate; then the older A bracket and rim, B Sizes panel, C names and formulas, E what the review changed), and the rest of the hand test in
      `docs/OVERNIGHT.md` (parts A to E). Fix what is reported there first.
    - What the local model read on the owner's sketches is in `Sketch Pics/solid_reading_results.md` in the main project folder (git-ignored, text only).
      No real sizes go into the public repo.

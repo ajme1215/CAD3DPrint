@@ -1,6 +1,7 @@
 # AI helper: type what should change, and see it before it happens
 
-**State (2026-12-24): a plan, challenged by a fresh subagent and changed after it. Nothing is built. It waits for the owner's OK.**
+**State (2026-12-24): the owner has said yes to the first version (holes only), with the line always at the top. Step 1 is built (`assistant/`, `tests/test_helper_order.py`); nothing shows in the
+program yet. Step 2 is begun and **not through its gate** (see "Step 2 so far"); it also needs the owner's own ten sentences. A fresh subagent has challenged the plan; its points are worked in.**
 
 ## What the owner gets
 A line to type in, for example "add a 5 mm hole in each corner". Then:
@@ -26,7 +27,8 @@ calculates and never presses OK. Finding the corners, checking the sizes, the pr
 ## Rules
 1. **No size is ever made up.** A size in the form must be a whole size in the sentence, with its unit, or it counts as missing. A piece of one does not count: "15 mm" does not say "5 mm".
 2. **No word is dropped in silence.** The card shows the sentence and what each part of it was taken for. Words that were not used are listed ("not understood: except the front left"), and
-   nothing opens until the owner answers. Some words always stop it, for example *except, only, not, and, two, half, countersunk*. Ordinary code checks this, not the AI.
+   nothing opens until the owner answers. Some words always stop it, for example *except, only, half, countersunk*. Ordinary code checks this, not the AI. An "and" stops it too, except in
+   "8 wide and 12 deep", which is still the same hole; so does "not", except in "not through, 8 mm deep". Small typing mistakes are read as the word that was meant ("hoels", "teh").
 3. **What is missing is asked for**, all on one card. A suggestion is a button with its reason, never filled in silently. The panel cannot show an empty size (it would open with 3.4 mm and
    10 mm deep), so it opens only when the card is complete.
 4. **Preview first, always**, and OK is a press of its own: the Enter that sends a sentence or an answer must never reach the panel.
@@ -40,7 +42,8 @@ calculates and never presses OK. Finding the corners, checking the sizes, the pr
 |---|---|
 | 5 mm, 5,5 mm, 1/4", 1 1/2 in, 5 millimeters, half an inch | a size. The last two are not read by the boxes today and have to be added |
 | 5 | in the unit of the part, and the card says so: in a part in inches that is 127 mm |
-| M3 | a screw: a 3.4 mm hole it passes through. The card says so. The list goes from M2 to M8; M10 is refused |
+| M3, a 3 mm screw | a screw: a 3.4 mm hole it passes through. The card says so. The list goes from M2 to M8; M10 is refused |
+| 1/4 (in a part in mm) | 1/4" or 0.25 mm: the card asks |
 | 4 holes, four holes | a count. It must be the number of corners that were found, or the card asks |
 | 4 1/4 inch holes | could be four holes or one size: the card asks |
 | 5 by 20 slot | not possible: it says so |
@@ -63,6 +66,8 @@ calculates and never presses OK. Finding the corners, checking the sizes, the pr
 ## First version: holes, and nothing else
 In each corner, in the middle, at a clicked point; plain or for a screw M2 to M8. Then a click test. After that, one at a time, each with its own click test: round and bevel edges; hollow out;
 change a size (this needs a small preview of its own, "10 -> 15 mm", because today a changed size is written at once).
+**Holes in a row, and a hole measured from one edge,** are understood but not made: the line says how to do them by hand. The owner's list of sentences names both, so they are the first to add; the
+owner decides if that is before the click test.
 Later, if the owner likes it: pins and blocks, text, threads, copies, Move / Rotate, holes that follow the corners, two changes in one sentence.
 Not planned: whole parts from a sentence, speech, a chat that remembers. Undo stays Ctrl+Z.
 
@@ -82,6 +87,19 @@ Not planned: whole parts from a sentence, speech, a chat that remembers. Undo st
 - **Not known yet:** real sentences (I wrote both the examples and the test, so expect worse), changing a size by the names a real part has, other languages, the small 2B model, a computer without a
   graphics card.
 
+## Step 2 so far (2026-12-24)
+150 made-up sentences (`tests/helper_sentences.py`), asked through `assistant/question.py` and checked by `assistant/order.py`:
+
+| | half A, used while the question and the checks were written | half B, asked once, nothing changed after it | time for a sentence |
+|---|---|---|---|
+| Qwen3-VL 8B | 74 of 75 | **64 of 75 (85%)** | 0.35 s |
+| Qwen3-VL 4B | 73 of 75 | **62 of 75 (83%)** | 0.22 s |
+
+- **The gate is 90%, so it is not passed.** In none of the 150 did the judge find a wrong size, place, side or count that the card would not show.
+- Most misses in B are needless questions of the checks, not of the model: *dead* center, *al* corners, *distance* from edges, *small*, *have*, *makea*, *only one*, "in from the edges **and** all the way
+  through". These are the next thing to fix in `assistant/order.py`. "Deep hole, 30 mm" and "5 by 20 slot" are read as a size, and "through both walls" as all the way through; the last two still ask.
+- After such a fix B is no longer unseen: the next honest test is the owner's ten sentences. Not tried: without a graphics card, and the 2B model (not downloaded).
+
 ## Steps, one commit each, with tests
 1. The form and its checks (rules 1 and 2, the table of sizes), without model and window.
 2. The question to the model, and about 150 sentences with the right answers. The owner's own sentences are kept apart and never used to improve the question. Tried with 8B, 4B, 2B, and
@@ -93,6 +111,7 @@ Not planned: whole parts from a sentence, speech, a chat that remembers. Undo st
 7. A fresh review, then the owner's click test. Stop there until the owner has answered.
 
 ## What the owner decides
-1. May I build the first version (holes only)?
-2. Where is the line: always at the top of the window, next to "Find a tool" (my choice), or only after pressing a key?
-3. Ten sentences the way you would type them, for step 2.
+1. ~~May I build the first version (holes only)?~~ Yes (2026-12-24).
+2. ~~Where is the line?~~ Always at the top of the window, so that no key has to be remembered (2026-12-24).
+3. **Open:** ten sentences the way the owner types them, fast, with typing mistakes, for step 2. They must be the owner's own: nobody else writes them, and nothing is tuned to them.
+4. **Open:** holes in a row and holes measured from one edge: in the first version, or after the click test?
