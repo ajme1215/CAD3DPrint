@@ -2353,7 +2353,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
             return None
 
     def _on_inline_accepted(self, text: str) -> bool:
-        """Take the size that was typed in the drawing; False when it is none."""
+        """Take the size that was typed in the drawing; False when it is none, or cannot be."""
         ctx = self.inline_editor.context
         self._close_inline_editor()
         if self.sketch_session is None or not isinstance(ctx, tuple):
@@ -2366,7 +2366,8 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
             if value is None:
                 self._status_label.setText(f"'{text}' is not {'an angle' if angle else 'a length'}.")
                 return False
-            self.set_sketch_dimension_value(cid, value)
+            outcome = self.set_sketch_dimension_value(cid, value)
+            return outcome is not None and outcome.ok
         elif ctx[0] == "add":
             self.sketch_tools.end_dimension_pick()  # the value is committed: the next pick starts afresh
             request = ctx[1]
@@ -2374,7 +2375,9 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
             if value is None:
                 self._status_label.setText(f"'{text}' is not a value.")
                 return False
-            self._after_dimension_add(self.sketch_session.add_dimension(request, value))
+            outcome = self.sketch_session.add_dimension(request, value)
+            self._after_dimension_add(outcome)
+            return outcome.ok
         return True
 
     def _cancel_inline_editor(self) -> None:

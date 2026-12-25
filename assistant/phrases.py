@@ -114,12 +114,14 @@ def row_way(tokens: list[Token]) -> tuple[str, set[int]]:
 def evenly(tokens: list[Token]) -> set[int]:
     """The places of "evenly spaced", "spread evenly"."""
     names = _names(tokens)
-    at = {i for i, n in enumerate(names) if n in ("evenly", "equally")}
+    at = {i for i, n in enumerate(names) if n == "evenly" and name_at(tokens, i + 1) not in _LOOKS | {"sized"}}
+    at |= {i for i, n in enumerate(names) if n == "equally" and {name_at(tokens, i - 1), name_at(tokens, i + 1)} & {"spaced", "spread", "apart"}}  # not "equally big"
     return at | {k for i in at for k in (i - 1, i + 1) if name_at(tokens, k) in ("spaced", "spread", "apart")}
 
 
 _HOLES = frozenset({"hole", "holes"})
-_LOOKS = frozenset("big bigger small smaller large larger little tiny huge other first second last wide deep screw bolt drill drilled round existing old same mm x".split())
+_LOOKS = frozenset("big bigger small smaller large larger little tiny huge other first second last wide deep screw bolt drill drilled round existing old same mm x".split()) | RIM_WORDS
+_PLACES = frozenset("from middle here there spot corner corners".split())
 
 
 def other_wishes(tokens: list[Token]) -> set[int]:
@@ -152,6 +154,8 @@ def other_wishes(tokens: list[Token]) -> set[int]:
             if i > first or n != "also" and name_at(tokens, k) not in _HOLES | {"drill"}:
                 out.add(i)
         elif n in _HOLES and i > first:
+            if _PLACES & set(names[:i]) and _PLACES & set(names[i + 1 :]):  # "a hole in the middle, hole 10 mm from the left": two places
+                out.add(i)
             k = before(i)
             if k >= 0 and (names[k] in ("a", "an", "another", "or") or isinstance(tokens[k], Number)):  # a second one
                 out |= {k, i} if isinstance(tokens[k], Word) else {i}
