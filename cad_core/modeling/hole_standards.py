@@ -1,5 +1,5 @@
 """Hole wizard presets (Phase 3B run 2): ISO metric screw sizes M2-M8, their fits, counterbores, countersinks and
-heat-set inserts. Plain data, no geometry.
+heat-set inserts, and US screw sizes #2 to 1/4" with their clearance holes. Plain data, no geometry.
 
 A preset only *fills in* a ``HoleFeature``'s dimensions (``apply_preset``); the feature stores every dimension, so a
 changed table never changes a saved part. ``preset_matches`` tells the panel whether the feature's dimensions are
@@ -23,11 +23,21 @@ Sources of the table (all mm):
   length); the hole depth is the insert length + ``INSERT_EXTRA_DEPTH_MM`` so the insert does not bottom out.
   Insert makers differ: check these against the inserts you actually use and override them in the panel.
 
+Sources for the US sizes (inches in the tables, mm in the presets), looked up 2026-12-25:
+
+- Clearance holes: the usual close / normal / loose clearance drills, as in Albany County Fasteners' clearance hole
+  chart. It lists #12, which ASME B18.2.8 leaves out.
+- Counterbores: for ASME B18.3 socket head cap screws, the common counterbore diameters (amesweb.info); depth = head
+  height + ``US_CBORE_EXTRA_IN``. A #12 socket head cap screw is not standard, so #12 has none.
+- Countersinks: 82 deg; the larger heads of B18.3 flat socket screws (fasten.it), for #12 the B18.6.3 machine screw
+  head (aftfasteners.com), + ``CSK_EXTRA_DIA_MM``.
+- No tap drills and inserts: they depend on the thread (#10-24 or #10-32), which the size alone does not say.
+
 The counterbore / countersink belong to the screw size, so every fit of a size carries them (a counterbored tap
 hole is unusual but valid).
 
 Helpers for the panel: ``size_label`` ("M3 clearance (normal)"), ``fit_label`` ("clearance (normal)") and
-``all_presets`` (every preset, ``SIZES`` x ``FITS`` order).
+``all_presets`` (every preset, ``SIZES`` x ``FITS`` order, then the US ones). ``fits_of``: the fits a size has.
 """
 
 from __future__ import annotations
@@ -38,6 +48,9 @@ from typing import Any
 #: Sizes offered by the wizard, small to large
 SIZES: tuple[str, ...] = ("M2", "M2.5", "M3", "M4", "M5", "M6", "M8")
 
+#: What ``HoleFeature.standard`` says of a hole that was filled in from a preset
+STANDARDS = ("iso_metric", "us_inch")
+
 #: Fit key -> label shown in the panel
 FITS: dict[str, str] = {
     "close": "Clearance (close)",
@@ -47,12 +60,20 @@ FITS: dict[str, str] = {
     "insert": "Heat-set insert",
 }
 
+#: US screw sizes, small to large, and the fits they have
+US_SIZES: tuple[str, ...] = ("#2", "#4", "#6", "#8", "#10", "#12", '1/4"')
+US_FITS: tuple[str, ...] = ("close", "normal", "loose")
+
 #: Extra depth (mm) below a heat-set insert (insert hole depth = insert length + this)
 INSERT_EXTRA_DEPTH_MM = 1.0
 #: Included angle (deg) of a metric countersink
 CSK_ANGLE_DEG = 90.0
 #: A countersink's diameter at the surface is the screw head diameter + this (mm)
 CSK_EXTRA_DIA_MM = 0.2
+#: Included angle (deg) of a US countersink
+US_CSK_ANGLE_DEG = 82.0
+#: A US counterbore is so much (inches) deeper than the screw head is high
+US_CBORE_EXTRA_IN = 0.015
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +127,18 @@ _INSERT: dict[str, tuple[float, float]] = {
     "M8": (9.7, 12.7),
 }
 
+_INCH = 25.4
+# inches: size -> clearance (close, normal, loose), socket head counterbore (diameter, head height) or None, flat head diameter
+_US: dict[str, tuple[tuple[float, float, float], tuple[float, float] | None, float]] = {
+    "#2": ((0.0890, 0.0960, 0.1040), (3 / 16, 0.086), 0.197),
+    "#4": ((0.1160, 0.1285, 0.1440), (7 / 32, 0.112), 0.255),
+    "#6": ((0.1440, 0.1495, 0.1695), (9 / 32, 0.138), 0.307),
+    "#8": ((0.1695, 0.1800, 0.1935), (5 / 16, 0.164), 0.359),
+    "#10": ((0.1960, 0.2055, 0.2210), (3 / 8, 0.190), 0.411),
+    "#12": ((0.2210, 0.2344, 0.2500), None, 0.412),
+    '1/4"': ((0.2570, 0.2656, 0.2812), (7 / 16, 0.250), 0.531),
+}
+
 
 def _build_table() -> dict[tuple[str, str], HolePreset]:
     table: dict[tuple[str, str], HolePreset] = {}
@@ -118,6 +151,12 @@ def _build_table() -> dict[tuple[str, str], HolePreset]:
         table[(size, "tap")] = HolePreset(size, "tap", _TAP[size], None, **head)
         ins_d, ins_len = _INSERT[size]
         table[(size, "insert")] = HolePreset(size, "insert", ins_d, round(ins_len + INSERT_EXTRA_DEPTH_MM, 6), **head)
+    for size, (clearance, cbore, flat_head) in _US.items():
+        head = {"csk_diameter_mm": round(flat_head * _INCH + CSK_EXTRA_DIA_MM, 4), "csk_angle_deg": US_CSK_ANGLE_DEG}
+        if cbore is not None:
+            head |= {"cbore_diameter_mm": round(cbore[0] * _INCH, 4), "cbore_depth_mm": round((cbore[1] + US_CBORE_EXTRA_IN) * _INCH, 4)}
+        for fit, dia in zip(US_FITS, clearance):
+            table[(size, fit)] = HolePreset(size, fit, round(dia * _INCH, 4), None, **head)
     return table
 
 
@@ -133,8 +172,13 @@ def hole_preset(size: str, fit: str) -> HolePreset:
 
 
 def all_presets() -> list[HolePreset]:
-    """Every preset, sizes small to large, fits in ``FITS`` order."""
-    return [_TABLE[(size, fit)] for size in SIZES for fit in FITS]
+    """Every preset, sizes small to large (metric, then US), fits in ``FITS`` order."""
+    return [_TABLE[(size, fit)] for size in SIZES + US_SIZES for fit in fits_of(size)]
+
+
+def fits_of(size: str) -> tuple[str, ...]:
+    """The fits there are for a size."""
+    return US_FITS if size in US_SIZES else tuple(FITS)
 
 
 def fit_label(fit: str) -> str:
@@ -163,7 +207,7 @@ def preset_fields(size: str, fit: str, hole_type: Any) -> dict[str, Any]:
 
     p = hole_preset(size, fit)
     ht = HoleType(hole_type)
-    out: dict[str, Any] = {"standard": "iso_metric", "size": size, "fit": fit, "diameter": p.diameter_mm}
+    out: dict[str, Any] = {"standard": "us_inch" if size in US_SIZES else "iso_metric", "size": size, "fit": fit, "diameter": p.diameter_mm}
     if p.depth_mm is not None:
         out["depth"] = p.depth_mm
     if ht == HoleType.COUNTERBORE and p.cbore_diameter_mm is not None:
@@ -177,7 +221,7 @@ def preset_fields(size: str, fit: str, hole_type: Any) -> dict[str, Any]:
 
 def preset_matches(feature: Any, tol_mm: float = 1e-9) -> bool:
     """True when ``feature`` (a ``HoleFeature``) records a preset and its dimensions still equal that preset's."""
-    if feature.standard != "iso_metric" or not feature.size or not feature.fit:
+    if feature.standard not in STANDARDS or not feature.size or not feature.fit:
         return False
     try:
         want = preset_fields(feature.size, feature.fit, feature.hole_type)

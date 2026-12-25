@@ -782,3 +782,42 @@ def test_a_click_on_an_edge_that_cannot_be_picked_only_gives_a_hint(monkeypatch)
     monkeypatch.undo()
     win.cancel_solid_feature()
     win.close()
+
+
+def test_us_screw_sizes_in_the_hole_panel():
+    """A #10 screw has no tap drill or insert in the table: a fit it does not have becomes the normal one and cannot be chosen."""
+    win = _window(_plate(holes=True))
+    assert win.start_solid_feature("hole", "sk_2")
+    p, s = win.feature_panel, win.feature_session
+
+    def choose(combo, data):
+        i = combo.findData(data)
+        assert i >= 0
+        combo.setCurrentIndex(i)
+        combo.activated.emit(i)
+
+    def can(fit):
+        return p.cmb_fit.model().item(p.cmb_fit.findData(fit)).isEnabled()
+
+    choose(p.cmb_fit, "tap")
+    assert s.feature.fit == "tap" and can("insert")
+    choose(p.cmb_size, "#10")
+    assert (s.feature.size, s.feature.fit) == ("#10", "normal") and s.feature.diameter.mm == pytest.approx(0.2055 * 25.4, abs=1e-3)
+    assert p.cmb_fit.currentData() == "normal" and not can("tap") and not can("insert") and can("loose") and not p.custom_label.text()
+    choose(p.cmb_size, "M3")
+    assert s.preset_state() == ("M3", "normal") and can("tap")
+    win.cancel_solid_feature()
+    win.close()
+
+
+def test_a_screw_without_a_standard_recess_does_not_keep_the_recess_of_the_screw_before():
+    win = _window(_plate(holes=True))
+    assert win.start_solid_feature("hole", "sk_2")
+    s = win.feature_session
+    s.set_fields(hole_type="counterbore")
+    s.apply_preset("M4", "normal")
+    assert s.feature.cbore_diameter.mm == 8.0
+    s.apply_preset("#12", "normal")
+    assert s.feature.cbore_diameter.mm == pytest.approx(2 * s.feature.diameter.mm)
+    win.cancel_solid_feature()
+    win.close()

@@ -44,7 +44,7 @@ from cad_core.modeling.features import (
     OperationType,
     RevolveFeature,
 )
-from cad_core.modeling.hole_standards import FITS, SIZES
+from cad_core.modeling.hole_standards import FITS, SIZES, US_SIZES, fits_of
 from cad_core.units import DocumentUnits, Length, Unit
 from ui_desktop.theme import main_button
 from ui_desktop.window_layout import scrolling
@@ -168,9 +168,9 @@ class SolidFeaturePanel(QWidget):
             self.cmb_hole_type.addItem(text, ht.value)
         self.form.addRow("Type:", self.cmb_hole_type)
         self.cmb_size = QComboBox(self)
-        for size in SIZES:
+        for size in SIZES + US_SIZES:
             self.cmb_size.addItem(size, size)
-        self.cmb_size.setToolTip("ISO metric screw size: fills in the dimensions (choose it again to re-apply)")
+        self.cmb_size.setToolTip("Screw size, metric or US: fills in the dimensions (choose it again to re-apply)")
         self.form.addRow("Size:", self.cmb_size)
         self.cmb_fit = QComboBox(self)
         for key, text in FITS.items():
@@ -440,6 +440,7 @@ class SolidFeaturePanel(QWidget):
         self._set_combo(self.cmb_hole_direction, f.direction.value)
         self._set_preset_combo(self.cmb_size, f.size, f.size or "(custom)")
         self._set_preset_combo(self.cmb_fit, f.fit, FITS.get(f.fit, f.fit) if f.fit else "(custom)")
+        self._offer_fits(f.size)
         for key, spin in self.hole_spins.items():
             value: Length | None = getattr(f, key)
             shown = value if value is not None else self._placeholder_length(f, key)
@@ -455,6 +456,11 @@ class SolidFeaturePanel(QWidget):
         d = f.diameter.mm
         mm = {"cbore_diameter": 1.8 * d, "cbore_depth": d, "csk_diameter": 2.0 * d}.get(key, d)
         return Length.from_mm(max(mm, 0.01))
+
+    def _offer_fits(self, size: str) -> None:
+        """Only the fits there are for this screw size can be chosen."""
+        for key in FITS:
+            self.cmb_fit.model().item(self.cmb_fit.findData(key)).setEnabled(key in fits_of(size))
 
     @staticmethod
     def _set_preset_combo(cmb: QComboBox, data: str, text: str) -> None:
@@ -563,6 +569,8 @@ class SolidFeaturePanel(QWidget):
         size, fit = self.cmb_size.currentData(), self.cmb_fit.currentData()
         if size == "__other__" or fit == "__other__":
             return
+        if fit not in fits_of(size):
+            fit = DEFAULT_FIT
         self.preset_requested.emit(str(size), str(fit))
 
     @staticmethod

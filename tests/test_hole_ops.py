@@ -33,7 +33,10 @@ from cad_core.modeling.hole_standards import (
     FITS,
     INSERT_EXTRA_DEPTH_MM,
     SIZES,
+    US_FITS,
+    US_SIZES,
     all_presets,
+    fits_of,
     fit_label,
     hole_preset,
     preset_fields,
@@ -387,7 +390,7 @@ def test_validation_accepts_through_all_with_deep_counterbore_and_ignores_unused
 
 
 def test_every_preset_exists_and_fields_match():
-    assert len(all_presets()) == len(SIZES) * len(FITS)
+    assert len(all_presets()) == len(SIZES) * len(FITS) + len(US_SIZES) * len(US_FITS)
     for size in SIZES:
         clear = [hole_preset(size, f).diameter_mm for f in ("close", "normal", "loose")]
         assert clear == sorted(clear) and len(set(clear)) == 3
@@ -436,6 +439,37 @@ def test_preset_values_and_labels():
         size_label("M3", "snug")
     assert not preset_matches(hole(standard="custom", size="M3", fit="normal"))
     assert not preset_matches(hole(standard="iso_metric", size="M7", fit="normal"))
+
+
+def test_us_screw_sizes():
+    """Published values: clearance drills, ASME B18.3 socket heads and flat heads (see ``hole_standards``)."""
+    inch = 25.4
+    assert US_SIZES == ("#2", "#4", "#6", "#8", "#10", "#12", '1/4"')
+    assert [hole_preset("#10", f).diameter_mm for f in US_FITS] == pytest.approx([0.1960 * inch, 0.2055 * inch, 0.2210 * inch], abs=1e-3)
+    assert [hole_preset("#12", f).diameter_mm for f in US_FITS] == pytest.approx([0.2210 * inch, 0.2344 * inch, 0.2500 * inch], abs=1e-3)
+    ten = hole_preset("#10", "normal")
+    assert ten.cbore_diameter_mm == pytest.approx(3 / 8 * inch) and ten.cbore_depth_mm > 0.190 * inch  # the head is 0.312 x 0.190
+    assert ten.csk_diameter_mm > 0.411 * inch and ten.csk_angle_deg == 82.0
+    assert hole_preset("#12", "normal").cbore_diameter_mm is None  # no #12 socket head screw is standard: its recess is not guessed
+    assert hole_preset("#12", "normal").csk_diameter_mm > 0.412 * inch
+    for size in US_SIZES:
+        clear = [hole_preset(size, f).diameter_mm for f in US_FITS]
+        assert clear == sorted(clear) and len(set(clear)) == 3 and fits_of(size) == US_FITS
+        for fit in US_FITS:
+            for ht in HoleType:
+                fields = preset_fields(size, fit, ht)
+                assert fields["standard"] == "us_inch"
+                if ht == HoleType.COUNTERBORE and size == "#12":
+                    assert "cbore_diameter" not in fields
+                    continue
+                feat = hole(hole_type=ht, depth=12.0)
+                for k, v in fields.items():
+                    setattr(feat, k, Length.from_mm(v) if k in _LENGTHS else Angle.from_degrees(v) if k == "csk_angle" else v)
+                validate_hole(feat)
+                assert preset_matches(feat)
+    assert fits_of("M3") == tuple(FITS) and size_label("#10", "normal") == "#10 clearance (normal)"
+    with pytest.raises(KeyError):
+        hole_preset("#10", "tap")  # coarse or fine thread: not known
 
 
 def test_every_preset_builds_on_a_plate():

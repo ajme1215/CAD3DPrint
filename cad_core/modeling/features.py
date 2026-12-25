@@ -375,8 +375,8 @@ class HoleFeature:
     csk_diameter: Length | None = None
     csk_angle: Angle = field(default_factory=lambda: Angle.from_degrees(90.0))
     drill_point: bool = False
-    standard: str = "custom"  # "iso_metric" | "custom"
-    size: str = ""  # e.g. "M3"
+    standard: str = "custom"  # "iso_metric" | "us_inch" | "custom"
+    size: str = ""  # e.g. "M3", "#10"
     fit: str = ""  # a key of hole_standards.FITS ("close", "normal", "loose", "tap", "insert") or ""
     body_name: str = "Main"
     suppressed: bool = False

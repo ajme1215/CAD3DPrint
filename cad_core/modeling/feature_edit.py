@@ -77,7 +77,7 @@ from cad_core.modeling.features import (
     feature_from_dict,
 )
 from cad_core.modeling.hole_ops import CENTER_MERGE_TOL_MM, default_direction, hole_centers
-from cad_core.modeling.hole_standards import CSK_ANGLE_DEG, preset_fields, preset_matches
+from cad_core.modeling.hole_standards import CSK_ANGLE_DEG, STANDARDS, preset_fields, preset_matches
 from cad_core.modeling.operations import get_indexed_edges, select_edges
 from cad_core.modeling.moved_parts import put_at
 from cad_core.modeling.placement import Put
@@ -1122,9 +1122,11 @@ class SolidFeatureSession:
         ones no longer fit the new diameter, they are reset to the defaults (2 x diameter, 0.5 x depth, 90 deg)."""
         if self.kind != "hole":
             raise TypeError("presets apply to a hole")
-        self.set_fields(**preset_fields(size, fit, self.feature.hole_type))
+        fields = preset_fields(size, fit, self.feature.hole_type)
+        self.set_fields(**fields)
         f = self.feature
-        if not self._seat_valid(f, f.hole_type):
+        no_seat = f.hole_type == HoleType.COUNTERBORE and "cbore_diameter" not in fields  # nor the one of the screw before
+        if no_seat or not self._seat_valid(f, f.hole_type):
             for key, value in self._seat_defaults(f, f.hole_type).items():
                 setattr(f, key, value)
 
@@ -1200,7 +1202,7 @@ class SolidFeatureSession:
             values = {k: getattr(orig, k) for k in self._SEAT_FIELDS}
         elif new != HoleType.SIMPLE:
             filled: dict[str, Any] = {}
-            if f.standard == "iso_metric" and f.size and f.fit:
+            if f.standard in STANDARDS and f.size and f.fit:
                 try:
                     pf = preset_fields(f.size, f.fit, new)
                 except KeyError:
