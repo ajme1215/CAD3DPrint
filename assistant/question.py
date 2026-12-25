@@ -67,11 +67,17 @@ class Client(Protocol):
     def chat_json(self, system_prompt: str, user_prompt: str, *, json_schema: dict[str, object], max_tokens: int = ...) -> dict[str, Any]: ...
 
 
-def ask(client: Client, sentence: str, unit: str = "mm") -> Order:
-    """The checked order for ``sentence``. Errors of the model server come through as they are."""
+def tidy(sentence: str) -> str:
+    """Without line breaks and double spaces. ``ValueError`` for nothing and for too much."""
     sentence = " ".join(sentence.split())
     if not sentence:
         raise ValueError("Type what should change.")
     if len(sentence) > MAX_SENTENCE:
         raise ValueError(f"That is too long. Use at most {MAX_SENTENCE} letters.")
+    return sentence
+
+
+def ask(client: Client, sentence: str, unit: str = "mm") -> Order:
+    """The checked order for ``sentence``. Errors of the model server come through as they are."""
+    sentence = tidy(sentence)
     return check(sentence, client.chat_json(SYSTEM, "Sentence: " + sentence, json_schema=SCHEMA, max_tokens=_MAX_TOKENS), unit)

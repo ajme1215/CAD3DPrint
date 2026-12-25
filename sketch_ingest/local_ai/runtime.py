@@ -97,8 +97,11 @@ class LlamaServerConfig:
 class LlamaServerManager:
     """Manages a single loopback-bound llama-server subprocess with clean shutdown guarantees."""
 
-    def __init__(self, config: LlamaServerConfig) -> None:
+    def __init__(self, config: LlamaServerConfig, *, gives_way: bool = False) -> None:
+        """``gives_way``: this one is stopped when another one starts (only one model fits on most graphics cards)."""
         self.config = config
+        self.gives_way = gives_way
+        self.gave_way = False  # it was stopped for another one
         assert_loopback_host(config.host)
         self._proc: subprocess.Popen[bytes] | None = None
         self._log_file = None
@@ -155,6 +158,11 @@ class LlamaServerManager:
         """Start llama-server on loopback, wait until ``/health`` reports OK, and return base URL."""
         if self.is_running() and self._base_url:
             return self._base_url
+
+        for other in list(_LIVE_MANAGERS):
+            if other is not self and other.gives_way:
+                other.gave_way = True
+                other.stop()
 
         host = assert_loopback_host(self.config.host)
         for label, path in (
@@ -259,6 +267,11 @@ class LlamaServerManager:
 
     def __exit__(self, _exc_type, _exc, _tb) -> None:
         self.stop()
+
+
+def another_model_runs(than: LlamaServerManager | None = None) -> bool:
+    """Is a model running that does not give way, such as the one that reads a drawing?"""
+    return any(m is not than and not m.gives_way and m.is_running() for m in list(_LIVE_MANAGERS))
 
 
 def _cleanup_live_managers() -> None:
