@@ -75,6 +75,7 @@ class PropertyInspectorWidget(QWidget):
     """The sizes of the selected step, and what the selected face or edge of the part measures."""
 
     feature_modified = Signal()
+    chosen_changed = Signal()  # a step, a face or an edge is shown, or no longer
     add_fillet_on_edge_requested = Signal(int, float)  # edge_index, radius_mm
     add_chamfer_on_edge_requested = Signal(int, float)  # edge_index, distance_mm
 
@@ -164,7 +165,16 @@ class PropertyInspectorWidget(QWidget):
         elif self._last_edge_info is not None:
             self.show_edge_info(self._last_edge_info, units)
 
+    @property
+    def has_something(self) -> bool:
+        """A step, a face or an edge is chosen."""
+        return self._feature is not None or self._last_face_info is not None or self._last_edge_info is not None
+
     def set_feature(self, doc: PartDocument, feature: Feature | None) -> None:
+        self._set_feature(doc, feature)
+        self.chosen_changed.emit()
+
+    def _set_feature(self, doc: PartDocument, feature: Feature | None) -> None:
         self._doc = doc
         self._feature = feature
         self._units = doc.units
@@ -521,6 +531,7 @@ class PropertyInspectorWidget(QWidget):
         self._units = units
         self._last_face_info = info
         self._last_edge_info = None
+        self.chosen_changed.emit()
         self._selected_edge_id = None
         self._edge_action_box.setVisible(False)
         self._sel_placeholder.setVisible(False)
@@ -542,6 +553,7 @@ class PropertyInspectorWidget(QWidget):
         self._units = units
         self._last_edge_info = info
         self._last_face_info = None
+        self.chosen_changed.emit()
         self._selected_edge_id = info.edge_index
         self._sel_placeholder.setVisible(False)
         self._clear_form(self._sel_form)
@@ -567,6 +579,7 @@ class PropertyInspectorWidget(QWidget):
         self._edge_action_box.setVisible(False)
         self._clear_form(self._sel_form)
         self._sel_placeholder.setVisible(True)
+        self.chosen_changed.emit()
 
     def _on_apply_clicked(self) -> None:
         if not self.isEnabled():  # locked while a sketch / the feature panel is open

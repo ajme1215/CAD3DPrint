@@ -1,7 +1,7 @@
 # Open click tests (start here)
 
-Last updated 2026-12-24. Parts D, F and G were good. Open, in this order: K (moving the view, clicking, tips), J (the new look), H (Lay Flat), I (Move / Rotate), then the
-older A, B, C and E. There is no test for a printer list: the program has none, only the boxes under "Your printer" in the Printing tab. The test copy has all of it. Start it with:
+Last updated 2026-12-24. Parts D, F and G were good. Open, in this order: L (the new layout, needs a newer test copy), K (moving the view, clicking, tips), J (the new look), H (Lay Flat), I (Move / Rotate), then the
+older A, B, C and E. There is no test for a printer list: the program has none, only the boxes under "Your printer" in the Printing tab. The test copy has A to K. Start it with:
 
     cd ~/Projects/CAD3DPrint/.claude/worktrees/test && ../../../.venv/bin/python -m ui_desktop.app
 
@@ -95,3 +95,12 @@ Report what is wrong by its letter and step, for example "B3: ...". Older hand t
    shows the keys that help.
 4. Rest the mouse on some tools, also in the menus. Then press **Ctrl+F** and type "round the corners" or words of your own. Which words did not find the tool?
 5. Press **F1**, search for "hole" and give it a key that another tool has. You are warned first. Use it, try the new key, then **Reset All Keys**.
+
+## L. The new layout (new, about 4 minutes)
+1. Start with a new part. All tools stand at the left with icon and name, in the groups Sketch, Create, Modify, Inspect and Print. Click **Sketch** and choose Top: now only
+   the sketch tools are there. Draw a rectangle and click **Finish**.
+2. Click **Extrude** and give it 10 mm. Its sizes lie beside the tools, over the view. Drag that panel by the dots at its upper edge. Press Enter: it goes away.
+3. Only the history is open at the right. Click a face: the Inspector opens below it. Click beside the part: it closes. Click **Sizes** twice: the table opens and closes. The part must
+   not jump while you do this.
+4. Sketch a circle on the top face, finish, and click **Cut** (new): the shape is taken away.
+5. **View > Tools on Top** shows layout A, with the same tools. Work with it a little, then click it again to come back to B. Which one do you want to keep?

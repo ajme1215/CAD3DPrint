@@ -102,6 +102,8 @@ def _an_edge(win):
 
 
 def _close(win) -> None:
+    for dock in (win.sizes_dock, win.print_dock):
+        dock.hide()
     if win.sketch_state == "editing":
         win.quick_tips.hide()
         win.cancel_sketch(confirm=False)
@@ -130,6 +132,29 @@ def test_nothing_is_cut_off(win, size, state):
         assert cut_off(win) == []
     finally:
         _close(win)
+        settle()
+
+
+@pytest.mark.parametrize("size", SIZES, ids=lambda s: f"{s[0]}x{s[1]}")
+def test_nothing_is_cut_off_with_the_tools_on_top(win, size):
+    win.act_tools_on_top.setChecked(True)
+    try:
+        for state in ("dock:inspector", "dock:printing", "sketch", "hole", "move"):
+            end = time.monotonic() + 5
+            while (win.width(), win.height()) != size and time.monotonic() < end:
+                win.resize(*size)
+                settle()
+            _open(win, state)
+            settle()
+            assert (win.width(), win.height()) == size, f"{state}: the window grew"
+            assert win.viewport.width() >= 0.3 * size[0] and win.viewport.height() >= 0.35 * size[1], state
+            assert cut_off(win) == [], state
+            _close(win)
+            settle()
+    finally:
+        _close(win)
+        win.act_tools_on_top.setChecked(False)
+        win.reset_layout()
         settle()
 
 

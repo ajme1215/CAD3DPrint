@@ -344,6 +344,16 @@ def _extrude(p: Pen, t: float) -> None:
     p.arrow((x, y), (x, y - 14))
 
 
+def _cut(p: Pen, t: float) -> None:
+    p.box(-20, -20, -8, 40, 40, 18)
+    k = ease(t)
+    p.flat([(0.45 * x, 0.45 * y) for x, y in SQUARE], 34 - 24 * min(1.0, 2 * k), GOLD)
+    if k > 0.5:
+        p.line([iso(x, y, 10) for x, y in ((-9, -9), (9, -9), (9, 9), (-9, 9))], QColor("#1B2028"), 1.4, closed=True, fill=QColor("#2B323D"))
+    x, y = iso(0, 0, 34 - 24 * min(1.0, 2 * k))
+    p.arrow((x, y - 14), (x, y))
+
+
 def _revolve(p: Pen, t: float) -> None:
     a = 360 * ease(t)
     for i in range(int(a // 12) + 1):
@@ -490,7 +500,7 @@ PICTURES: dict[str, Callable[[Pen, float], None]] = {
     "parallel": _turning((66, 26), (66, 58), 14, -20, 72), "perpendicular": _turning((66, 52), (66, 34), 100, 70, 44),
     "tangent": _tangent, "equal": _equal, "concentric": _concentric, "midpoint": _midpoint, "fix": _fix, "symmetric": _symmetric,
     "dimension": _dimension, "select": _select, "look_at": _look_at, "grid_snap": _grid,
-    "sketch": _sketch, "sketch_face": _sketch_face, "extrude": _extrude, "revolve": _revolve, "hole": _hole,
+    "sketch": _sketch, "sketch_face": _sketch_face, "extrude": _extrude, "cut": _cut, "revolve": _revolve, "hole": _hole,
     "solid_fillet": _solid_corner(True), "solid_chamfer": _solid_corner(False), "mirror_body": _solid_mirror, "linear_pattern_body": _solid_row,
     "circular_pattern_body": _solid_around, "shell": _shell, "plane": _plane, "text": _text, "thread": _thread, "move": _move, "measure": _measure,
     "lay_flat": _standing(-57.5, 0), "as_drawn": _standing(0, -57.5), "bed": _bed, "print_check": _print_check,

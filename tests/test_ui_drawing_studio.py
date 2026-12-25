@@ -506,7 +506,8 @@ def test_main_window_opens_both_screens():
     win = CadMainWindow(init_vtk=False)
     assert win.act_drawing_studio.shortcut().toString() == "Ctrl+Shift+I"
     assert "Local AI" in win.act_local_ai_settings.text()
-    assert win.act_tb_drawing_studio in win._sketch_locked
+    assert win.act_drawing_studio in win._sketch_locked
+    assert win.act_drawing_studio in win.part_tools.all_buttons()["paper"].menu().actions()
     win.close()
 
 

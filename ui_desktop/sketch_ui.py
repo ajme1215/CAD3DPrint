@@ -37,7 +37,7 @@ from PySide6.QtWidgets import (
 
 from cad_core.sketch.commands import SKETCH_COMMANDS
 from ui_desktop.icons import DRAWINGS, draw
-from ui_desktop.theme import ACCENT_HOVER, BACK, DEEP, DIM, LINE, main_button
+from ui_desktop.theme import ACCENT_HOVER, BACK, DEEP, DIM, LINE, LINK, main_button
 
 _INK = QColor("#D7E3F0")
 _ACCENT = QColor("#59C7FF")
@@ -323,31 +323,27 @@ def flow_row(parent: QWidget) -> tuple[QWidget, FlowLayout]:
 
 
 class RibbonGroup(QFrame):
-    """One labeled section of the tool panel: a grid of icon + text buttons, title underneath."""
+    """One labeled group of tools, each with its icon and name: two beside each other down the side of the window (``SIDE``), one row with
+    the names below the icons (``STRIP``), or two rows with the names beside them (``ROWS``)."""
 
-    def __init__(self, title: str, parent: QWidget | None = None, rows: int = 2) -> None:
+    SIDE, STRIP, ROWS = "side", "strip", "rows"
+    #: So many tools stand beside each other at the side when they only show their icons
+    SMALL = 6
+
+    def __init__(self, title: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName(f"ribbon_{title.lower()}")
         self.title = title
-        self.setStyleSheet(
-            f"RibbonGroup {{ border: 1px solid {LINE}; border-radius: 4px; }}"
-            "QToolButton { padding: 2px 4px; }"
-        )
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(4, 3, 4, 2)
-        outer.setSpacing(1)
+        self._outer = QVBoxLayout(self)
+        self._outer.setSpacing(1)
         self._grid = QGridLayout()
         self._grid.setHorizontalSpacing(2)
         self._grid.setVerticalSpacing(1)
-        outer.addLayout(self._grid)
-        lbl = QLabel(title, self)
-        lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lbl.setStyleSheet(f"color:{DIM}; font-size:8.5pt;")
-        outer.addWidget(lbl)
-        self.title_label = lbl
-        self._with_text: list[QToolButton] = []
-        self._rows = max(1, rows)
+        self._outer.addLayout(self._grid)
+        self.title_label = QLabel(title, self)
+        self._outer.addWidget(self.title_label)
         self.buttons: dict[str, QToolButton] = {}
+        self._shape: tuple[str, bool] | None = None
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
 
     def add_action(self, key: str, action: QAction, *, icon_only: bool = False) -> QToolButton:
@@ -358,28 +354,40 @@ class RibbonGroup(QFrame):
         )
         btn.setIconSize(QSize(18, 18))
         btn.setAutoRaise(True)
-        self._place(btn)
         self.buttons[key] = btn
-        if not icon_only:
-            self._with_text.append(btn)
+        self._shape = None
         return btn
 
-    def set_compact(self, *, icons_only: bool, title: bool) -> None:
-        """Take less room: the names of the tools go to their tooltips, the title of the group goes away."""
-        style = Qt.ToolButtonStyle.ToolButtonIconOnly if icons_only else Qt.ToolButtonStyle.ToolButtonTextBesideIcon
-        for btn in self._with_text:
-            btn.setToolButtonStyle(style)
+    def arrange(self, kind: str, *, icons_only: bool = False, title: bool = True) -> None:
+        """Put the tools in place. With ``icons_only`` their names are in the tooltips."""
+        side = kind == self.SIDE
+        if self._shape != (kind, icons_only):
+            self._shape = (kind, icons_only)
+            across = (self.SMALL if icons_only else 2) if side else 0
+            deep = 1 if kind == self.STRIP else 2
+            styles = Qt.ToolButtonStyle
+            style = styles.ToolButtonIconOnly if icons_only else styles.ToolButtonTextUnderIcon if kind == self.STRIP else styles.ToolButtonTextBesideIcon
+            for n, btn in enumerate(self.buttons.values()):
+                self._grid.removeWidget(btn)
+                btn.setToolButtonStyle(style)
+                btn.setIconSize(QSize(22, 22) if kind == self.STRIP else QSize(18, 18))
+                btn.setSizePolicy(QSizePolicy.Policy.Expanding if side else QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+                self._grid.addWidget(btn, *(divmod(n, across) if side else (n % deep, n // deep)))
+            for column in range(self._grid.columnCount()):
+                self._grid.setColumnStretch(column, 1 if side and column < across else 0)
+            self._outer.removeWidget(self.title_label)
+            self._outer.insertWidget(0 if side else 1, self.title_label)
+            self.title_label.setAlignment(Qt.AlignmentFlag.AlignLeft if side else Qt.AlignmentFlag.AlignCenter)
+            self.title_label.setStyleSheet(f"color:{LINK}; padding:4px 0 1px 4px;" if side else f"color:{DIM}; font-size:8.5pt;")
+            self._outer.setContentsMargins(*((2, 0, 2, 0) if side else (4, 3, 4, 2)))
+            self.setStyleSheet(("" if side else f"RibbonGroup {{ border: none; border-right: 1px solid {LINE}; }}") + "QToolButton { padding: 3px 4px; } QToolButton::menu-indicator { image: none; width: 0; }")
         self.title_label.setVisible(title)
         self._grid.invalidate()
         self.layout().activate()
         self.updateGeometry()
 
-    def _place(self, btn: QToolButton) -> None:
-        n = len(self.buttons)
-        self._grid.addWidget(btn, n % self._rows, n // self._rows)  # fill the rows column by column
-
     def add_menu(self, key: str, text: str, icon_key: str, actions: list[QAction], tooltip: str) -> QToolButton:
-        """A dropdown button for less common tools."""
+        """A button that opens a list: less common tools, or several of a kind."""
         btn = QToolButton(self)
         btn.setText(text)
         btn.setIcon(command_icon(icon_key))
@@ -392,13 +400,15 @@ class RibbonGroup(QFrame):
             menu.addAction(a)
         btn.setMenu(menu)
         btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self._place(btn)
+        btn.setText(f"{text} \u25be")  # (Qt's own arrow would sit in the corner of the button)
+        self._shape = None
         self.buttons[key] = btn
         return btn
 
 
 class SketchRibbon(QWidget):
-    """The sketch tool panel: labeled groups in a wrapping flow (never hides tools)."""
+    """Labeled groups of tools, down the side of the window or across its top. No tool is ever hidden: at the top the groups go on in the
+    next row, at the side they scroll. (The tools of the sketch and those of the part are one of these each.)"""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -406,8 +416,8 @@ class SketchRibbon(QWidget):
         self.groups: dict[str, RibbonGroup] = {}
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
 
-    def add_group(self, title: str, rows: int = 2) -> RibbonGroup:
-        g = RibbonGroup(title, self, rows)
+    def add_group(self, title: str) -> RibbonGroup:
+        g = RibbonGroup(title, self)
         self.flow.addWidget(g)
         self.groups[title] = g
         return g
@@ -419,21 +429,45 @@ class SketchRibbon(QWidget):
         return self.flow.heightForWidth(w)
 
     def sizeHint(self) -> QSize:  # noqa: N802 (Qt API)
-        w = max(self.width(), 400)
+        w = max(self.width(), 100)
         return QSize(w, self.flow.heightForWidth(w))
 
-    #: The most of the height of the window the tools may take
+    #: The most of the height of the window the tools may take when they are at the top
     MOST = 0.32
 
-    def fit(self, width: int, window_height: int) -> None:
-        """Take the height the groups need at ``width``. In a low window they lose their titles, and only when that is not enough
-        the constraints show just their signs (with the name in the tooltip)."""
+    def _arrange(self, kind: str, *, small: bool = False, title: bool = True) -> None:
+        for name, group in self.groups.items():
+            group.arrange(kind, icons_only=small and name == "Constrain", title=title)
+        self.flow.invalidate()
+
+    def side_width(self) -> int:
+        """What the widest group needs at the side."""
+        self._arrange(RibbonGroup.SIDE)
+        m = self.flow.contentsMargins()
+        return max(g.sizeHint().width() for g in self.groups.values()) + m.left() + m.right()
+
+    def fit_side(self, width: int, height: int) -> None:
+        """Down the side. In a low window the constraints show just their signs, and then the groups lose their titles."""
+        m = self.flow.contentsMargins()
+        for group in self.groups.values():
+            group.setFixedWidth(width - m.left() - m.right())
         for step in range(3):
-            for title, group in self.groups.items():
-                group.set_compact(icons_only=step == 2 and title == "Constrain", title=step == 0)
-            self.flow.invalidate()
-            if self.flow.heightForWidth(width) <= self.MOST * window_height:
+            self._arrange(RibbonGroup.SIDE, small=step > 0, title=step < 2)
+            if self.flow.heightForWidth(width) <= height:
                 break
+        self.setFixedHeight(self.flow.heightForWidth(width))
+
+    def fit_top(self, width: int, window_height: int) -> None:
+        """Across the top: one row with the names below the icons if there is room for it, else rows of small buttons."""
+        for group in self.groups.values():
+            group.setMinimumWidth(0)
+            group.setMaximumWidth(16777215)
+        self._arrange(RibbonGroup.STRIP)
+        if self.flow.rows(width) > 1:
+            for step in range(3):
+                self._arrange(RibbonGroup.ROWS, small=step == 2, title=step == 0)
+                if self.flow.heightForWidth(width) <= self.MOST * window_height:
+                    break
         self.setFixedHeight(self.flow.heightForWidth(width))
 
     def all_buttons(self) -> dict[str, QToolButton]:
@@ -517,6 +551,8 @@ class CommandLine(QFrame):
         need = self.prompt_label.heightForWidth(max(self.prompt_label.width(), 100))
         line = self.prompt_label.fontMetrics().lineSpacing()
         self.prompt_label.setMinimumHeight(max(self.prompt_label.minimumHeight(), self._lines() * line, min(need, 3 * line)))
+        m = self.layout().contentsMargins()
+        self.setFixedHeight(self.prompt_label.minimumHeight() + m.top() + m.bottom() + 2)
 
     def resizeEvent(self, ev) -> None:  # noqa: N802 (Qt API)
         super().resizeEvent(ev)
@@ -571,7 +607,7 @@ QUICK_TIPS: tuple[str, ...] = (
 
 #: For a small window, where all of them would cover the sketch
 SHORT_TIPS: tuple[str, ...] = (
-    "Pick a tool above. The <b>Next</b> line below says what to click.",
+    "Pick a tool, such as Line. The <b>Next</b> line below says what to click.",
     "While drawing, <b>type numbers</b> for exact sizes.",
     "<b>Esc</b> cancels. Rest the mouse on a tool to see its key.",
 )

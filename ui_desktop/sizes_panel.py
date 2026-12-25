@@ -12,6 +12,7 @@ from PySide6.QtWidgets import QAbstractItemView, QHBoxLayout, QHeaderView, QLabe
 from cad_core.modeling.document import PartDocument
 from cad_core.modeling.sizes import SizeRef, list_sizes, name_values
 from sketch_ingest.size_text import size_text
+from ui_desktop.window_layout import WholeLabel
 
 COL_SIZE, COL_VALUE, COL_FORMULA = range(3)
 WAS = "was "
@@ -79,12 +80,12 @@ class SizesPanel(QWidget):
         super().__init__(parent)
         box = QVBoxLayout(self)
         box.setContentsMargins(6, 6, 6, 6)
-        self.lbl_hint = QLabel(self)
-        self.lbl_hint.setWordWrap(True)
+        self.lbl_hint = WholeLabel(self)
         self.lbl_hint.setStyleSheet(f"color:{_GREY};")
         box.addWidget(self.lbl_hint)
         self.table = _Table(0, 3, self)
         self.table.setHorizontalHeaderLabels(["Size", "Value", "Formula"])
+        self.table.setMinimumHeight(80)  # it scrolls
         self.table.verticalHeader().hide()
         self.table.verticalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)  # long names wrap
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)

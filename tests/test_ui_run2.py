@@ -514,9 +514,10 @@ def test_hole_and_fillet_keys_do_not_clash_with_sketch_keys():
     assert win.act_chamfer.shortcut().toString() == "C"  # the circle's key, which only works in a sketch
     for key in (HOLE_KEY, FILLET_KEY):
         assert key not in SKETCH_TOOL_KEYS and key not in SKETCH_COMMAND_KEYS and key != EXTRUDE_KEY
-    menu_texts = [a.text() for a in win.solid_toolbar.actions()]
-    assert menu_texts == ["Extrude...", "Revolve...", "Hole...", "Fillet...", "Chamfer..."]
-    assert all(not a.icon().isNull() for a in win.solid_toolbar.actions())
+    buttons = [win.part_tools.all_buttons()[key] for key in ("extrude", "revolve", "hole", "fillet", "chamfer")]
+    assert [b.defaultAction().text() for b in buttons] == ["Extrude...", "Revolve...", "Hole...", "Fillet...", "Chamfer..."]
+    assert [b.text() for b in buttons] == ["Extrude", "Revolve", "Hole", "Fillet", "Chamfer"]
+    assert all(not b.icon().isNull() for b in buttons)
     win.start_sketch_on_plane("XY")
     assert not win.act_hole.isEnabled() and not win.act_fillet.isEnabled()
     win.cancel_sketch(confirm=False)

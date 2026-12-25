@@ -10,7 +10,7 @@ from __future__ import annotations
 import numpy as np
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction
-from PySide6.QtWidgets import QApplication, QDockWidget, QMenu
+from PySide6.QtWidgets import QApplication, QMenu
 
 from cad_core.modeling.feature_edit import PreviewResult, kind_of
 from cad_core.modeling.features import PlaneFeature
@@ -20,6 +20,7 @@ from ui_desktop.crash_guard import log_handled_exception
 from ui_desktop.sketch_ui import command_icon
 from ui_desktop.tool_panel import ToolPanel
 from ui_desktop.viewport import SelectionInfo
+from ui_desktop.window_layout import FloatingPanel
 
 #: kind -> (menu text, tooltip)
 TOOL_MENU: dict[str, tuple[str, str]] = {
@@ -49,13 +50,7 @@ class ToolModeMixin:
         self.tool_session: ToolSession | None = None
         self.last_tool_preview: PreviewResult | None = None
         self.tool_panel = ToolPanel(self)
-        self.tool_dock = QDockWidget("Tool", self)
-        self.tool_dock.setObjectName("dock_tool")
-        self.tool_dock.setWidget(self.tool_panel)
-        self.tool_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetMovable)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.tool_dock)
-        self.tabifyDockWidget(self.inspector_dock, self.tool_dock)
-        self.tool_dock.hide()
+        self.tool_dock = FloatingPanel(self.tool_panel, self, self.viewport)
         self.tool_panel.preview_requested.connect(self.update_tool_preview)
         self.tool_panel.ok_requested.connect(self.commit_tool)
         self.tool_panel.cancel_requested.connect(self.cancel_tool)
@@ -151,7 +146,6 @@ class ToolModeMixin:
         self.viewport.clear_preview()
         self._restore_document_model()
         self.tool_dock.hide()
-        self.inspector_dock.raise_()
         self._update_reference_sketches()  # without the tool's own lines
         self._update_sketch_ui()
         self.viewport.render()

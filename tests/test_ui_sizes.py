@@ -105,6 +105,9 @@ def test_the_panel_has_a_place_in_the_view_menu_and_comes_back(win):
     win.show()
     win.sizes_dock.hide()
     win.reset_layout()
+    assert win.sizes_dock.isHidden()  # it opens when it is asked for, in one place with the Inspector
+    win.panel_actions["Sizes"].trigger()
+    win.panel_actions["Inspector"].trigger()
     assert not win.sizes_dock.isHidden() and win.sizes_dock in win.tabifiedDockWidgets(win.inspector_dock)
 
 

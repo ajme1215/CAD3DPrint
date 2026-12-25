@@ -401,7 +401,8 @@ class TipsMixin:
         self.tip_card = TipCard(self)
         self.tool_search = ToolSearch(self, self.keymap, self.command_ready)
         self.tool_search.chosen.connect(self.run_command)
-        self.menuBar().setCornerWidget(self.tool_search, Qt.Corner.TopRightCorner)
+        self.top_row.row.addWidget(self.tool_search)
+        self.menuBar().setCornerWidget(self.top_row, Qt.Corner.TopRightCorner)
         self.apply_keys()
 
     def apply_keys(self) -> None:

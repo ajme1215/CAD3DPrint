@@ -42,6 +42,7 @@ QToolButton {{ border: 1px solid transparent; border-radius: 4px; padding: 4px 5
 QToolButton:hover {{ background-color: {RAISED_HOVER}; }}
 QToolButton:pressed, QToolButton:checked {{ background-color: #28476A; border-color: {ACCENT_HOVER}; }}
 QToolButton:disabled {{ color: {OFF}; }}
+QToolButton[open="true"], QToolButton[open="true"]:disabled {{ background-color: #28476A; border-color: {ACCENT_HOVER}; color: {TEXT}; }}
 QDockWidget {{ font-weight: 600; }}
 QDockWidget::title {{ background-color: {RAISED}; padding: 6px 8px; }}
 QMainWindow::separator {{ background: {DEEP}; width: 5px; height: 5px; }}

@@ -47,7 +47,8 @@ COMMANDS: dict[str, Command] = {c.id: c for c in (
     Command("sketch_face", "Sketch on Face", "Click a flat face of the part and draw on it.", "draw on the part, on a surface", PART, "Ctrl+4", "sketch_face"),
     Command("sketch_offset_plane", "Sketch on Offset Plane", "Draw on the plane you made with Offset Plane.", "draw on a work plane", PART, "Ctrl+5", "sketch"),
     # Shape the part
-    Command("extrude", "Extrude", "Give a sketch thickness: pull it up into a solid, or push it in to cut.", "pull, push, raise, thickness, height, make 3d, cut a shape, pocket, pad", PART, "E", "extrude"),
+    Command("extrude", "Extrude", "Give a sketch thickness: pull it up into a solid, or push it in to cut.", "pull, push, raise, thickness, height, make 3d, pad", PART, "E", "extrude"),
+    Command("cut", "Cut", "Push a sketch into the part and take that shape away.", "cut a shape, pocket, take away, remove material, opening, slot, notch", PART, "X", "cut"),
     Command("revolve", "Revolve", "Spin a sketch around a line to make a round part.", "turn, spin, lathe, rotate a sketch, wheel, bottle", PART, "R", "revolve"),
     Command("hole", "Hole", "Click a flat face and put screw holes in it.", "drill, screw, bolt, bore, m3, m4, countersink, counterbore", PART, "H", "hole"),
     Command("fillet", "Fillet", "Round the edges you click.", "round the corners, round edges, radius, soften, smooth, blend", PART, "F", "solid_fillet"),
@@ -97,6 +98,7 @@ COMMANDS: dict[str, Command] = {c.id: c for c in (
     Command("panel_sizes", "Panel: Sizes", "Show or hide the table of all sizes.", "parameters, variables, names, dimensions, dock", BOTH, "Ctrl+Shift+3", "panel"),
     Command("panel_printing", "Panel: Printing", "Show or hide the print checks and the printer.", "printer, nozzle, dock", BOTH, "Ctrl+Shift+4", "panel"),
     Command("panel_sketch", "Panel: Sketch", "Show or hide the sizes of the open sketch.", "dock", BOTH, "Ctrl+Shift+5", "panel"),
+    Command("tools_on_top", "Tools on Top", "Put the tools in a strip across the top instead of down the left side.", "layout, ribbon, toolbar, strip, left side", BOTH, "Ctrl+Shift+6", "panel"),
     Command("reset_layout", "Reset Layout", "Put all panels back where they started.", "panels, windows, lost, dock", BOTH, "Ctrl+Shift+0", "panel"),
     Command("next_thing", "Next Thing Under the Mouse", "When several things overlap, light up the next one.", "behind, cycle, hidden, overlap, select other", BOTH, "Space", "select"),
     Command("find", "Find a Tool", "Type what you want to do and pick the tool.", "search, help, where is", BOTH, "Ctrl+F", "find"),

@@ -252,7 +252,7 @@ def test_exit_asks_for_an_open_sketch_and_for_a_part_from_a_drawing(win, monkeyp
 
 
 def test_a_tool_shows_its_card(win):
-    btn = win.solid_toolbar.widgetForAction(win.act_fillet)
+    btn = win.part_tools.all_buttons()["fillet"]
     assert _tip(btn, QPoint(5, 5)) and win.tip_card.isVisible()
     text = win.tip_card.words.text()
     assert "Fillet" in text and ">F<" in text and COMMANDS["fillet"].sentence in text and win.tip_card.picture.picture == "solid_fillet"

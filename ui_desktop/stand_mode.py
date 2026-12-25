@@ -201,8 +201,7 @@ class StandModeMixin:
         stays as it is."""
         if self._document_locked():
             return
-        self.print_dock.show()
-        self.print_dock.raise_()
+        self._open_panel(self.print_dock)
         panel, build, design, mesh = self.print_panel, self._last_build, self._design_mesh, self._last_print_mesh
         self._forget_print_check()
         if build is None or build.shape is None or mesh is None or design is None:

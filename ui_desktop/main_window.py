@@ -53,6 +53,7 @@ from cad_core.modeling.features import (
     ExtrudeExtent,
     ExtrudeFeature,
     HoleFeature,
+    OperationType,
     PlaneFeature,
     RevolveFeature,
     SketchFeature,
@@ -135,7 +136,7 @@ from ui_desktop.solid_panel import SolidFeaturePanel
 from ui_desktop.stand_mode import StandModeMixin
 from ui_desktop.tips import ShortcutsDialog, TipsMixin
 from ui_desktop.tool_mode import ToolModeMixin
-from ui_desktop.window_layout import NoTitle, ShortLabel, WindowLayoutMixin
+from ui_desktop.window_layout import ON_TOP_KEY, FloatingPanel, NoTitle, ShortLabel, TopRow, WindowLayoutMixin, scrolling
 from ui_desktop.viewport import CadViewportWidget, SelectionInfo
 
 # Screen-pixel pick / snap tolerance in sketch mode (same as the import dialog's draw tools).
@@ -208,26 +209,41 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
 
         # Central 3D viewport
         self.viewport = CadViewportWidget(self, init_vtk=init_vtk)
-        # Centre: sketch tool panel (while sketching) / viewport / command prompt line
+        # Centre: the view
         central = QWidget(self)
         cbox = QVBoxLayout(central)
         cbox.setContentsMargins(0, 0, 0, 0)
         cbox.setSpacing(0)
         cbox.addWidget(self.viewport, 1)
-        self.command_line = CommandLine(central)
-        cbox.addWidget(self.command_line)
         self.setCentralWidget(central)
-        # Sketch tool panel: a title-less top dock spanning the whole window width (shown while sketching)
+        # What to do next, across the whole width below the view
+        self.command_line = CommandLine(self)
+        self.command_bar = QToolBar("Next", self)
+        self.command_bar.setObjectName("command_bar")
+        self.command_bar.setMovable(False)
+        self.command_bar.setStyleSheet("QToolBar { border: none; padding: 0; spacing: 0; }")
+        self.command_bar.toggleViewAction().setVisible(False)
+        self.command_bar.addWidget(self.command_line)
+        self.addToolBar(Qt.ToolBarArea.BottomToolBarArea, self.command_bar)
+        # The tools, with icon and name: those of the part, and while sketching those of the sketch. A dock without a title, at the left
+        # side or across the top (ui_desktop/window_layout.py)
         self.sketch_ribbon = SketchRibbon(self)
-        self.ribbon_dock = QDockWidget("Sketch Tools", self)
-        self.ribbon_dock.setObjectName("dock_sketch_tools")
+        self.part_tools = SketchRibbon(self)
+        both = QWidget(self)
+        both_box = QVBoxLayout(both)
+        both_box.setContentsMargins(0, 0, 0, 0)
+        both_box.setSpacing(0)
+        both_box.addWidget(self.part_tools)
+        both_box.addWidget(self.sketch_ribbon)
+        both_box.addStretch(1)
+        self.tools_area = scrolling(both)
+        self.ribbon_dock = QDockWidget("Tools", self)
+        self.ribbon_dock.setObjectName("dock_tools")
         self.ribbon_dock.setTitleBarWidget(NoTitle(self.ribbon_dock))
         self.ribbon_dock.setFeatures(QDockWidget.DockWidgetFeature.NoDockWidgetFeatures)
-        self.ribbon_dock.setWidget(self.sketch_ribbon)
+        self.ribbon_dock.setWidget(self.tools_area)
         self.setCorner(Qt.Corner.TopLeftCorner, Qt.DockWidgetArea.TopDockWidgetArea)
         self.setCorner(Qt.Corner.TopRightCorner, Qt.DockWidgetArea.TopDockWidgetArea)
-        self.addDockWidget(Qt.DockWidgetArea.TopDockWidgetArea, self.ribbon_dock)
-        self.ribbon_dock.hide()
         self.viewport.entity_selected.connect(self._on_entity_selected)
 
         # Left Dock: Feature History Tree
@@ -235,7 +251,6 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         left_dock = QDockWidget("Feature History", self)
         left_dock.setObjectName("dock_feature_history")
         left_dock.setWidget(self.feature_tree)
-        self.addDockWidget(Qt.DockWidgetArea.LeftDockWidgetArea, left_dock)
         self.history_dock = left_dock
 
         self.feature_tree.feature_selected.connect(self._on_feature_selected)
@@ -249,36 +264,24 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         self.inspector_dock = QDockWidget("Inspector", self)
         self.inspector_dock.setObjectName("dock_inspector")
         self.inspector_dock.setWidget(self.inspector)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.inspector_dock)
         # Sketch panel: its own dock, tabbed with the Inspector, raised while sketching
         self.sketch_dock = QDockWidget("Sketch", self)
         self.sketch_dock.setObjectName("dock_sketch")
         self.sketch_dock.setWidget(self.sketch_panel)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.sketch_dock)
-        self.tabifyDockWidget(self.inspector_dock, self.sketch_dock)
-        self.sketch_dock.hide()
         # Phase 3B: Extrude / Revolve panel, also tabbed with the Inspector, raised while a solid feature is edited
         self.feature_panel = SolidFeaturePanel(self)
-        self.feature_dock = QDockWidget("Feature", self)
-        self.feature_dock.setObjectName("dock_feature")
-        self.feature_dock.setWidget(self.feature_panel)
-        self.feature_dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetMovable)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.feature_dock)
-        self.tabifyDockWidget(self.inspector_dock, self.feature_dock)
-        self.feature_dock.hide()
+        self.feature_dock = FloatingPanel(self.feature_panel, self, self.viewport)
         # Every length of the part in one table, tabbed with the Inspector
         self.sizes_panel = SizesPanel(self)
         self.sizes_dock = QDockWidget("Sizes", self)
         self.sizes_dock.setObjectName("dock_sizes")
         self.sizes_dock.setWidget(self.sizes_panel)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.sizes_dock)
-        self.tabifyDockWidget(self.inspector_dock, self.sizes_dock)
         self.print_panel = PrintCheckPanel(load_limits(QSettings()), self)
         self.print_dock = QDockWidget("Printing", self)
         self.print_dock.setObjectName("dock_printing")
         self.print_dock.setWidget(self.print_panel)
-        self.addDockWidget(Qt.DockWidgetArea.RightDockWidgetArea, self.print_dock)
-        self.tabifyDockWidget(self.sizes_dock, self.print_dock)
+        for dock in (self.inspector_dock, self.sketch_dock, self.sizes_dock, self.print_dock):
+            dock.hide()  # they open below the history when they are needed
         self._init_stand_mode()
         self.sizes_panel.value_typed.connect(self.change_size)
         self.sizes_panel.renamed.connect(lambda old, new: self._edit_sizes("Rename Size", lambda: rename_size(self.document, old, new)))
@@ -289,8 +292,6 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         )
         self.sizes_panel.relink_requested.connect(lambda ref: self._edit_sizes("Follow Formula", lambda: link_again(self.document, ref)))
         self._init_tool_mode()  # stage 2 tools: Measure, ... (ui_desktop/tool_mode.py)
-        self._set_first_sizes()
-        self.inspector_dock.raise_()
         # View state (not part of the document / undo): hidden bodies and hidden finished sketches
         self.hidden_bodies: set[str] = set()
         self.hidden_sketches: set[str] = set()
@@ -407,7 +408,8 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         self.viewport.arrow_released.connect(self.arrow_release_display)
 
         self._build_menus_and_toolbar()
-        self._default_layout = self.saveState()  # View > Reset Layout
+        self.inspector.chosen_changed.connect(self._show_inspector)
+        self._line_up()
         self.rebuild_document(reset_camera=True)
         self._reset_doc_history()
 
@@ -469,10 +471,10 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
 
         # Edit Menu: Undo / Redo go to the sketch while sketching, otherwise to the document
         edit_menu = menubar.addMenu("&Edit")
-        self.act_undo = QAction("Undo", self)
+        self.act_undo = QAction(command_icon("undo"), "Undo", self)
         self.act_undo.triggered.connect(self.undo)
         edit_menu.addAction(self.act_undo)
-        self.act_redo = QAction("Redo", self)
+        self.act_redo = QAction(command_icon("redo"), "Redo", self)
         self.act_redo.triggered.connect(self.redo)
         edit_menu.addAction(self.act_redo)
         edit_menu.addSeparator()
@@ -497,6 +499,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
             act = QAction(command_icon("sketch"), f"New Sketch on {plane_name} Plane ({PLANE_WORDS[plane_name].split()[0].lower()})", self)
             act.triggered.connect(lambda _=False, pn=plane_name: self.start_sketch_on_plane(pn))
             sketch_menu.addAction(act)
+            act.setIconText(PLANE_WORDS[plane_name])
             self._act_new_sketch[plane_name] = act
             self._sketch_locked.append(act)
         self.act_sketch_on_face = QAction(command_icon("sketch_face"), "Sketch on Face...", self)
@@ -511,10 +514,12 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         sketch_menu.addSeparator()
         self.act_finish_sketch = QAction(command_icon("finish"), "Finish Sketch", self)
         self.act_finish_sketch.setToolTip(rich_tooltip("finish"))
+        self.act_finish_sketch.setIconText("Finish")
         self.act_finish_sketch.triggered.connect(self.finish_sketch)
         sketch_menu.addAction(self.act_finish_sketch)
         self.act_cancel_sketch = QAction(command_icon("cancel"), "Cancel Sketch", self)
         self.act_cancel_sketch.setToolTip(rich_tooltip("cancel"))
+        self.act_cancel_sketch.setIconText("Cancel")
         self.act_cancel_sketch.triggered.connect(lambda: self.cancel_sketch())
         sketch_menu.addAction(self.act_cancel_sketch)
 
@@ -566,6 +571,10 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         )
         self.act_extrude.triggered.connect(lambda: self.start_solid_feature("extrude"))
         solid_menu.addAction(self.act_extrude)
+        self.act_cut = QAction(command_icon("cut"), "Cut...", self)
+        self.act_cut.setToolTip("Push the selected sketch (else the latest one) into the part and take that shape away")
+        self.act_cut.triggered.connect(lambda: self.start_cut())
+        solid_menu.addAction(self.act_cut)
         self.act_revolve = QAction(command_icon("revolve"), "Revolve...", self)
         self.act_revolve.setToolTip(
             "<b>Revolve</b><br>Turn the selected sketch (else the latest one) around an axis: the sketch X / Y "
@@ -573,7 +582,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         )
         self.act_revolve.triggered.connect(lambda: self.start_solid_feature("revolve"))
         solid_menu.addAction(self.act_revolve)
-        self._sketch_locked.extend([self.act_extrude, self.act_revolve])
+        self._sketch_locked.extend([self.act_extrude, self.act_cut, self.act_revolve])
         # Phase 3B run 2: hole wizard, fillet / chamfer on picked edges
         solid_menu.addSeparator()
         self.act_hole = QAction(command_icon("hole"), "Hole...", self)
@@ -624,36 +633,6 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         self.addAction(self.act_sketch_escape)
         sketch_menu.addAction(self.act_sketch_delete)
 
-        # Sketch toolbar (start a sketch) and Sketch Tools toolbar (visible while sketching)
-        sk_tb = QToolBar("Sketch", self)
-        sk_tb.setObjectName("sketch_toolbar")  # saveState() needs an objectName per toolbar
-        sk_tb.setMovable(False)
-        sk_tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.start_sketch_toolbar = sk_tb
-        for plane_name, act in self._act_new_sketch.items():
-            tb_act = QAction(command_icon("sketch"), f"Sketch {PLANE_WORDS[plane_name]}", self)
-            tb_act.setToolTip(act.text())
-            tb_act.triggered.connect(act.trigger)
-            sk_tb.addAction(tb_act)
-            self._sketch_locked.append(tb_act)
-        tb_face = QAction(command_icon("sketch_face"), "Sketch on Face", self)
-        tb_face.triggered.connect(self.act_sketch_on_face.trigger)
-        sk_tb.addAction(tb_face)
-        self._sketch_locked.append(tb_face)
-        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, sk_tb)
-        # Solid toolbar (Phase 3B): the menu's actions, icon + text
-        solid_tb = QToolBar("Solid", self)
-        solid_tb.setObjectName("solid_toolbar")
-        solid_tb.setMovable(False)
-        solid_tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        solid_tb.addAction(self.act_extrude)
-        solid_tb.addAction(self.act_revolve)
-        solid_tb.addAction(self.act_hole)
-        solid_tb.addAction(self.act_fillet)
-        solid_tb.addAction(self.act_chamfer)
-        self.solid_toolbar = solid_tb
-        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, solid_tb)
-
         # Sketch tool panel (visible while sketching): labeled groups, icon + text, wraps instead of hiding
         self._sketch_tool_group = QActionGroup(self)
         self._sketch_tool_group.setExclusive(True)
@@ -673,12 +652,6 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         self.act_grid_snap.setChecked(True)
         self.act_grid_snap.toggled.connect(self._on_grid_snap_toggled)
         sketch_menu.addAction(self.act_grid_snap)
-        tb_undo = QAction(command_icon("undo"), "Undo", self)
-        tb_undo.setToolTip(rich_tooltip("undo"))
-        tb_undo.triggered.connect(self.undo)
-        tb_redo = QAction(command_icon("redo"), "Redo", self)
-        tb_redo.setToolTip(rich_tooltip("redo"))
-        tb_redo.triggered.connect(self.redo)
         tb_del = QAction(command_icon("delete"), "Delete", self)
         tb_del.setToolTip(rich_tooltip("delete"))
         tb_del.triggered.connect(self.delete_sketch_selection)
@@ -708,11 +681,10 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         sk.add_action("select", ta[SELECT])
         sk.add_action("look_at", self.act_look_at)
         sk.add_action("grid_snap", self.act_grid_snap)
-        for key, act in (("delete", tb_del), ("undo", tb_undo), ("redo", tb_redo)):
-            sk.add_action(key, act)
+        sk.add_action("delete", tb_del)
         sk.add_action("finish", self.act_finish_sketch)
         sk.add_action("cancel", self.act_cancel_sketch)
-        # names kept from the 3A toolbars: the panel, and its Constrain group
+        # names from before the tools were one panel: all sketch tools, and the Constrain group
         self.sketch_toolbar = rb
         self.constraint_toolbar = constrain
 
@@ -753,6 +725,14 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
             panels.addAction(act)
             view_menu.addAction(act)
             self.panel_actions[key] = act
+            act.triggered.connect(lambda on, d=dock: self._panel_opened_by_hand(d, on))
+        self.act_tools_on_top = QAction("Tools on Top", self)
+        self.act_tools_on_top.setCheckable(True)
+        self.act_tools_on_top.setToolTip("The other layout: a strip of tools across the top, the history at the left")
+        self.tools_on_top = self.settings.value(ON_TOP_KEY, False, type=bool)
+        self.act_tools_on_top.setChecked(self.tools_on_top)
+        self.act_tools_on_top.toggled.connect(self.set_tools_on_top)
+        view_menu.addAction(self.act_tools_on_top)
         self.act_reset_layout = QAction("Reset Layout", self)
         self.act_reset_layout.triggered.connect(self.reset_layout)
         view_menu.addAction(self.act_reset_layout)
@@ -770,90 +750,9 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         tools_menu.addAction(act_validate)
         self._sketch_locked.append(act_validate)
 
-        # View and file toolbars
-        tb = QToolBar("View", self)
-        tb.setObjectName("view_toolbar")  # saveState() needs an objectName per toolbar
-        tb.setMovable(False)
-        self.view_toolbar = tb
-        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, tb)
-
-        for label, preset in [("Iso", "iso"), ("Front", "front"), ("Top", "top"), ("Right", "right")]:
-            act = QAction(label, self)
-            act.triggered.connect(lambda _=False, p=preset: self.viewport.set_view_preset(p))
-            tb.addAction(act)
-            views[preset].append(act)
-
-        act_fit = QAction("Fit", self)
-        act_fit.setToolTip("Show the whole part")
-        act_fit.triggered.connect(self.viewport.fit_all)
-        tb.addAction(act_fit)
-        views["fit"].append(act_fit)
-        tb.addSeparator()
-
-        tb.addWidget(QLabel(" Show: ", self))
-        self._cmb_display = QComboBox(self)
-        self._cmb_display.addItem("With edges", "shaded_edges")
-        self._cmb_display.addItem("Without edges", "shaded")
-        self._cmb_display.addItem("Lines only", "wireframe")
-        self._cmb_display.currentIndexChanged.connect(
-            lambda: self.viewport.set_display_mode(self._cmb_display.currentData())
-        )
-        tb.addWidget(self._cmb_display)
-
-        tb.addWidget(QLabel(" Pick: ", self))
-        self._cmb_pick = QComboBox(self)
-        self._cmb_pick.addItem("Edges and faces", "auto")
-        self._cmb_pick.addItem("Only faces", "face")
-        self._cmb_pick.addItem("Only edges", "edge")
-        self._cmb_pick.currentIndexChanged.connect(
-            lambda: self.viewport.set_selection_mode(self._cmb_pick.currentData())
-        )
-        tb.addWidget(self._cmb_pick)
-
-        tb.addSeparator()
-        tb.addWidget(QLabel(" Units: ", self))
-        self._cmb_units = QComboBox(self)
-        self._cmb_units.addItem("mm", Unit.MM.value)
-        self._cmb_units.addItem("in", Unit.INCH.value)
-        self._cmb_units.currentIndexChanged.connect(self._on_unit_changed)
-        tb.addWidget(self._cmb_units)
-        self._sketch_locked.append(self._cmb_units)
-
-        tb = QToolBar("File", self)
-        tb.setObjectName("file_toolbar")
-        tb.setMovable(False)
-        tb.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self.file_toolbar = tb
-        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, tb)
-        self.act_tb_drawing_studio = QAction(command_icon("studio"), "Drawing Studio (AI)", self)
-        self.act_tb_drawing_studio.setToolTip("Open Base Drawing Studio (Ctrl+Shift+I)")
-        self.act_tb_drawing_studio.triggered.connect(self._open_drawing_studio_dialog)
-        tb.addAction(self.act_tb_drawing_studio)
-
-        act_tb_import = QAction(command_icon("photo"), "Import Sketch", self)
-        act_tb_import.triggered.connect(self._open_sketch_import_dialog)
-        act_tb_import.setToolTip("Read a paper sketch without AI (Ctrl+I)")
-        tb.addAction(act_tb_import)
-
-        act_tb_val = QAction(command_icon("mesh_check"), "Check Export", self)
-        act_tb_val.triggered.connect(self._show_validation_dialog)
-        tb.addAction(act_tb_val)
-
-        act_tb_3mf = QAction(command_icon("export"), "Export 3MF", self)
-        act_tb_3mf.triggered.connect(lambda: self._export_dialog("3mf"))
-        act_tb_3mf.setToolTip("Export for the slicer (3MF, in mm)")
-        tb.addAction(act_tb_3mf)
-
-        act_tb_stl = QAction(command_icon("export"), "Export STL", self)
-        act_tb_stl.triggered.connect(lambda: self._export_dialog("stl"))
-        act_tb_stl.setToolTip("Export for the slicer (STL, in mm)")
-        tb.addAction(act_tb_stl)
-
-        act_tb_step = QAction(command_icon("export"), "Export STEP", self)
-        act_tb_step.triggered.connect(lambda: self._export_dialog("step"))
-        act_tb_step.setToolTip("Export for another CAD program (STEP)")
-        tb.addAction(act_tb_step)
-        self._sketch_locked.extend([self.act_tb_drawing_studio, act_tb_import, act_tb_val, act_tb_3mf, act_tb_stl, act_tb_step])
+        self._build_part_tools()
+        self._build_top_row({"new": act_new, "open": act_open, "save": act_save, "fit": views["fit"][0]},
+                            studio=[self.act_drawing_studio, act_import_sketch], export=[act_exp_3mf, act_exp_stl, act_exp_step, act_validate])
 
         # What each command is called by (ui_desktop/commands.py): the one action that has its key, then other buttons for it
         first: dict[str, QAction] = {
@@ -861,10 +760,10 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
             "drawing_studio": self.act_drawing_studio, "import_sketch": act_import_sketch, "export_3mf": act_exp_3mf, "export_stl": act_exp_stl,
             "export_step": act_exp_step, "exit": act_exit, "undo": self.act_undo, "redo": self.act_redo, "settings": self.act_settings,
             "ai_settings": self.act_local_ai_settings, "rebuild": act_rebuild, "sketch_face": self.act_sketch_on_face,
-            "sketch_offset_plane": self.act_sketch_on_offset_plane, "extrude": self.act_extrude, "revolve": self.act_revolve, "hole": self.act_hole,
+            "sketch_offset_plane": self.act_sketch_on_offset_plane, "extrude": self.act_extrude, "cut": self.act_cut, "revolve": self.act_revolve, "hole": self.act_hole,
             "fillet": self.act_fillet, "chamfer": self.act_chamfer, "lay_flat": self.act_lay_flat, "as_drawn": self.act_as_drawn,
             "on_bed": self.act_on_bed, "print_check": self.act_print_check, "check_export": act_validate, "show_bodies": self.act_show_bodies_sketching,
-            "reset_layout": self.act_reset_layout, "next_thing": self.act_next_thing, "find": self.act_find, "shortcuts": self.act_shortcuts,
+            "reset_layout": self.act_reset_layout, "tools_on_top": self.act_tools_on_top, "next_thing": self.act_next_thing, "find": self.act_find, "shortcuts": self.act_shortcuts,
             "quick_tips": self.act_quick_tips, "fit": views["fit"][0], "sketch.construction": self.act_toggle_construction,
             "sketch.linear_pattern": self.act_linear_pattern, "sketch.circular_pattern": self.act_circular_pattern, "sketch.look_at": self.act_look_at,
             "sketch.grid_snap": self.act_grid_snap, "sketch.delete": self.act_sketch_delete, "sketch.finish": self.act_finish_sketch,
@@ -876,36 +775,103 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
             **{f"sketch.{kind}": act for kind, act in self.sketch_constraint_actions.items()},
         }
         also: dict[str, list[QAction]] = {
-            "sketch_face": [tb_face], "undo": [tb_undo], "redo": [tb_redo], "sketch.delete": [tb_del], "drawing_studio": [self.act_tb_drawing_studio],
-            "import_sketch": [act_tb_import], "check_export": [act_tb_val], "export_3mf": [act_tb_3mf], "export_stl": [act_tb_stl],
-            "export_step": [act_tb_step], "fit": views["fit"][1:], **{f"view_{p}": acts[1:] for p, acts in views.items() if p != "fit"},
-            **{f"sketch_{p.lower()}": [act] for p, act in zip(self._act_new_sketch, sk_tb.actions(), strict=False)},
+            "sketch.delete": [tb_del],
             **{f"sketch.{tool}": [act] for tool, act in self.sketch_tool_actions.items()},
         }
         self._sketch_locked.extend(act for name, act in first.items() if COMMANDS[name].where == PART and act not in self._sketch_locked)
         self._init_tips(first, also)
         self._update_sketch_ui()
 
+    def _build_part_tools(self) -> None:
+        """The tools of the part in five groups (the same actions as in the menus)."""
+        tools, solid = self.part_tools, self.tool_actions
+        for act, short in ((self.act_print_check, "Check"), (self.act_on_bed, "On the Bed"), (solid["move"], "Move"), (self.act_sketch_on_face, "On a Face"),
+                           (solid["plane"], "Plane"), (self.act_sketch_on_offset_plane, "On an Offset Plane")):
+            act.setIconText(short)
+        sketch = tools.add_group("Sketch")
+        sketch.add_menu("sketch", "Sketch", "sketch", [*self._act_new_sketch.values(), self.act_sketch_on_offset_plane],
+                        "<b>Sketch</b><br>Draw on a plane: from the top, the front or the side")
+        sketch.add_action("sketch_face", self.act_sketch_on_face)
+        create = tools.add_group("Create")
+        for key, act in (("extrude", self.act_extrude), ("revolve", self.act_revolve), ("hole", self.act_hole), ("thread", solid["thread"]),
+                         ("text", solid["text"]), ("plane", solid["plane"])):
+            create.add_action(key, act)
+        modify = tools.add_group("Modify")
+        for key, act in (("fillet", self.act_fillet), ("chamfer", self.act_chamfer), ("shell", solid["shell"]), ("cut", self.act_cut),
+                         ("move", solid["move"]), ("mirror", solid["mirror"])):
+            modify.add_action(key, act)
+        modify.add_menu("pattern", "Pattern", "linear_pattern_body", [solid["linear_pattern"], solid["circular_pattern"]],
+                        "<b>Pattern</b><br>Repeat a step in a row or in a circle")
+        inspect = tools.add_group("Inspect")
+        inspect.add_action("measure", solid["measure"])
+        self.panel_actions["Sizes"].setIcon(command_icon("dimension"))
+        inspect.add_action("sizes", self.panel_actions["Sizes"])
+        printing = tools.add_group("Print")
+        for key, act in (("print_check", self.act_print_check), ("lay_flat", self.act_lay_flat), ("on_bed", self.act_on_bed)):
+            printing.add_action(key, act)
+        self._side_width = max(self.part_tools.side_width(), self.sketch_ribbon.side_width())
+
+    def _build_top_row(self, files: dict[str, QAction], studio: list[QAction], export: list[QAction]) -> None:
+        """The lists that open from the tools, the row beside the menus, and what the status bar shows at the right."""
+        self.part_tools.groups["Sketch"].add_menu("paper", "From Paper", "photo", studio, "<b>From Paper</b><br>Read a drawing or a sketch on paper")
+        self.part_tools.groups["Print"].add_menu("export", "Export", "export", export, "<b>Export</b><br>Files for the slicer (3MF, STL) or another CAD program (STEP)")
+        self._side_width = max(self._side_width, self.part_tools.side_width())
+        self.top_row = TopRow(self)
+        files["fit"].setIcon(command_icon("fit"))
+        for act in (files["open"], files["save"], self.act_undo, self.act_redo, files["fit"]):
+            self.top_row.add_action(act)
+        self._cmb_units = QComboBox(self)
+        self._cmb_units.setToolTip("Units: millimeters or inches")
+        self._cmb_units.addItem("mm", Unit.MM.value)
+        self._cmb_units.addItem("in", Unit.INCH.value)
+        self._cmb_units.currentIndexChanged.connect(self._on_unit_changed)
+        self.top_row.row.addSpacing(4)
+        self.top_row.row.addWidget(self._cmb_units)
+        self.top_row.row.addSpacing(4)
+        self._sketch_locked.append(self._cmb_units)
+        self._cmb_display = QComboBox(self)
+        for text, mode in (("With edges", "shaded_edges"), ("Without edges", "shaded"), ("Lines only", "wireframe")):
+            self._cmb_display.addItem(text, mode)
+        self._cmb_display.currentIndexChanged.connect(lambda: self.viewport.set_display_mode(self._cmb_display.currentData()))
+        self._cmb_pick = QComboBox(self)
+        for text, mode in (("Edges and faces", "auto"), ("Only faces", "face"), ("Only edges", "edge")):
+            self._cmb_pick.addItem(text, mode)
+        self._cmb_pick.currentIndexChanged.connect(lambda: self.viewport.set_selection_mode(self._cmb_pick.currentData()))
+        for word, box in (("Show:", self._cmb_display), ("Pick:", self._cmb_pick)):
+            self.statusBar().addPermanentWidget(QLabel(word, self))
+            self.statusBar().addPermanentWidget(box)
+
+    def _panel_opened_by_hand(self, dock: QDockWidget, on: bool) -> None:
+        if dock is self.inspector_dock:
+            self._inspector_kept = on
+        if on:
+            dock.hide()
+            self._open_panel(dock) if dock is not self.history_dock else dock.show()
+
+    def start_cut(self, sketch_id: str | None = None) -> bool:
+        """Solid > Cut...: Extrude that takes the shape away."""
+        if self.sketch_state == "idle" and (self._last_build is None or self._last_build.shape is None):
+            self._status_label.setText("Cut: there is no solid to cut into yet. Extrude or revolve a sketch first.")
+            return False
+        if not self.start_solid_feature("extrude", sketch_id):
+            return False
+        box = self.feature_panel.cmb_operation
+        box.setCurrentIndex(box.findData(OperationType.CUT.value))
+        self.update_feature_preview()
+        self._mark_open_tool()
+        return True
+
     def reset_layout(self) -> None:
-        """View > Reset Layout: every dock back where it started (the Sketch panel only while sketching)."""
-        self.restoreState(self._default_layout)
-        self._set_first_sizes()
-        for dock in (self.history_dock, self.inspector_dock, self.sizes_dock, self.print_dock):
-            dock.show()
+        """View > Reset Layout: every panel back where it started, and only those open that are needed now."""
+        self._inspector_kept = False
+        for dock in self._panels():
+            dock.setFloating(False)
+            dock.hide()
+        self.history_dock.setFloating(False)
+        self._line_up()
+        self._show_inspector()
         if self.sketch_state == "editing":
-            self.sketch_dock.show()
-            self.sketch_dock.raise_()
-        else:
-            self.sketch_dock.hide()
-            self.inspector_dock.raise_()
-        self.feature_dock.setVisible(self.sketch_state == "feature")
-        if self.sketch_state == "feature":
-            self.feature_dock.raise_()
-        self.tool_dock.setVisible(self.sketch_state == "tool")
-        if self.sketch_state == "tool":
-            self.tool_dock.raise_()
-        self.ribbon_dock.setVisible(self.sketch_state == "editing")
-        self.arrange_toolbars()
+            self._open_panel(self.sketch_dock)
 
     def displayed_body_names(self) -> list[str]:
         """Bodies shown in the viewport: the active body, or all of them when the rebuild fused them."""
@@ -1573,15 +1539,14 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         center, half = self._sketch_view_extent(session)
         self.viewport.begin_sketch_view(session.plane, center, half)
         self.sketch_overlay.set_plane(session.plane, center, half, self.document.units.display_unit)
-        self.sketch_dock.show()
-        self.sketch_dock.raise_()
+        self._open_panel(self.sketch_dock)
         self._update_sketch_ui()
         self._update_reference_sketches()
         self.viewport.vtk_widget.setFocus(Qt.FocusReason.OtherFocusReason)  # keys go to the sketch at once
         if not self._quick_tips_closed and not self.settings.value("ui/quick_tips_dismissed", False, type=bool):
             self.quick_tips.show_panel()
         where = "a face of the part" if session.plane.name.startswith("Face ") else f"the {session.plane.name} plane"
-        self._refresh_sketch_view(f"Sketching on {where}. Pick a tool in the panel above the view (hover a button for help).")
+        self._refresh_sketch_view(f"Sketching on {where}. Pick a tool, such as Line (rest the mouse on it for help).")
 
     def _exit_sketch_mode(self) -> None:
         if self.sketch_state == "pick_face":
@@ -1600,7 +1565,6 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
             self.viewport.end_sketch_view()
         self.viewport.render()
         self.sketch_dock.hide()
-        self.inspector_dock.raise_()
         self._update_sketch_ui()
 
     def finish_sketch(self) -> str | None:
@@ -1688,12 +1652,12 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
                 return "The part as it stands on the printer. View > Show on the Printer Bed goes back to the design."
             if self._last_build is not None and self._last_build.shape is not None:
                 return "Click a face or an edge to see its sizes, or choose a tool."
-            return "Start a sketch: click Sketch Top, Front or Side above. Then draw a shape and give it thickness with Extrude."
+            return "Start a sketch: click Sketch and choose Top, Front or Side. Then draw a shape and give it thickness with Extrude."
         if self.constraint_pick is not None:
             return re.sub(r"\.\.\. (Enter to apply, )?Esc to cancel\.$", ".", self.constraint_pick.prompt())  # the keys stand beside it
         text = self.sketch_tools.prompt()
         if self.sketch_tools.tool == SELECT and self.sketch_session is not None and not self.sketch_session.sketch.entities:
-            return "Select: nothing is drawn yet. Choose Line, Circle or another tool above."
+            return "Select: nothing is drawn yet. Choose Line, Circle or another tool."
         n = len(self.sketch_selection)
         if self.sketch_tools.tool == SELECT and n:
             text += f" {n} selected: right-click for what fits."
@@ -1716,11 +1680,9 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         run2_open = self.sketch_state == "feature" and session is not None and session.kind in RUN2_KINDS
         if hasattr(self, "_cmb_pick"):
             self._cmb_pick.setEnabled(not run2_open and self.sketch_state != "tool")
-        self.arrange_toolbars()
-        if editing:
-            self.sketch_ribbon.fit(self.width(), self.height())
-        self.ribbon_dock.setVisible(editing)
-        self.sketch_ribbon.setVisible(editing)
+        self.arrange_tools()
+        self._show_inspector()
+        self._mark_open_tool()
         for act in [
             *self.sketch_menu_actions.values(), *self.sketch_constraint_actions.values(),
             self.act_toggle_construction, self.act_linear_pattern, self.act_circular_pattern, self.act_look_at,
@@ -2929,7 +2891,6 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         self.viewport.clear_arrow()
         self._restore_document_model()
         self.feature_dock.hide()
-        self.inspector_dock.raise_()
         self._update_sketch_ui()
         self.viewport.render()
 
