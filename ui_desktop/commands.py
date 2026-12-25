@@ -97,7 +97,7 @@ COMMANDS: dict[str, Command] = {c.id: c for c in (
     Command("panel_inspector", "Panel: Inspector", "Show or hide the sizes of what you clicked.", "properties, dock", BOTH, "Ctrl+Shift+2", "panel"),
     Command("panel_sizes", "Panel: Sizes", "Show or hide the table of all sizes.", "parameters, variables, names, dimensions, dock", BOTH, "Ctrl+Shift+3", "panel"),
     Command("panel_printing", "Panel: Printing", "Show or hide the print checks and the printer.", "printer, nozzle, dock", BOTH, "Ctrl+Shift+4", "panel"),
-    Command("panel_sketch", "Panel: Sketch", "Show or hide the sizes of the open sketch.", "dock", BOTH, "Ctrl+Shift+5", "panel"),
+    Command("panel_sketch", "Panel: Sketch", "Show or hide the sizes of the open sketch.", "dock", SKETCH, "Ctrl+Shift+5", "panel"),
     Command("tools_on_top", "Tools on Top", "Put the tools in a strip across the top instead of down the left side.", "layout, ribbon, toolbar, strip, left side", BOTH, "Ctrl+Shift+6", "panel"),
     Command("reset_layout", "Reset Layout", "Put all panels back where they started.", "panels, windows, lost, dock", BOTH, "Ctrl+Shift+0", "panel"),
     Command("next_thing", "Next Thing Under the Mouse", "When several things overlap, light up the next one.", "behind, cycle, hidden, overlap, select other", BOTH, "Space", "select"),

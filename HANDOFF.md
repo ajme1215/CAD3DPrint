@@ -7,7 +7,7 @@ state, the code map, known issues and the roadmap.
 
 ## 0. Cold-start checklist
 1. Read `GEMINI.md` (hard rules) and this file.
-2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`10076 passed`** expected (~7.7k of them are the generated click matrix).
+2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`10088 passed`** expected (~7.7k of them are the generated click matrix).
    The generated sets (`test_sketch_click_matrix`, `test_sketch_random_actions`) carry the `slow` marker:
    `-m "not slow"` gives a quick check while iterating (814 tests, 7688 deselected), but the full `pytest -v` is what must pass before a commit.
    In one process the full run takes about 45 minutes, because every window a test leaves open slows the next ones. One process per
@@ -44,7 +44,13 @@ state, the code map, known issues and the roadmap.
    2026-12-24 ("lets start with b and save the a somewhere to flip back and look later").** B is built and the default: tools with icon and name down the left side, the history at the
    right, the Inspector / Sizes / Printing / Sketch panels only while they are needed, the sizes of an open tool in a panel over the view. **A is kept** as a switch in the same program,
    **View > Tools on Top**, and as the picture `docs/mockups/mockup_A.png`. Click test L asks which one to keep. "Combine" in the mockups does not exist as a tool and was left out; **Cut** is new (Extrude set
-   to cut, key X). **The "printer list":** the owner has named it twice (UI polish was to come after it, and a click test for it), but
+   to cut, key X). A fresh subagent criticized the layout (12 findings); fixed: a double click on a step missed because the Inspector slid in under the mouse, heights
+   of panels were forgotten, Cut took the sketch of the holes and called itself Extrude, loose panels got lost when the layout changed, Finish / Cancel cut off at 2x, names of the
+   constraints gone in a small window, and more. **Left as it is:** (1) the panel of an open tool lies over a part of the view, as in mockup B; it can be dragged, stays there for the next
+   tools, and a double click on its upper edge puts it back. (2) When the history is closed, the view gets narrower as soon as the Inspector opens. (3) The X of the Inspector closes it
+   only until the next click on a face or step. (4) In a very small window (about 960 x 540) the constraints may show only their signs, with the name in the tip card. (5) Not tried: Windows,
+   a real graphics card, the owner's screen, a part with very many triangles in this layout. For tests with a real mouse: in Xvfb here the mouse stays inside 1280 x 1024
+   pixels, however big the screen was asked for; move the window so that the target is in there. **The "printer list":** the owner has named it twice (UI polish was to come after it, and a click test for it), but
    nothing like it was ever built or planned: the Printing tab only has boxes under "Your printer" to type the size of the bed. Perhaps a list of printers to choose from, which
    fills these boxes. Ask what it should be before building it. **Then `docs/AI_HELPER_PLAN.md`** (roadmap stage 5: plan only, wait for the owner's OK). Nothing is
    **merged into `main`**; merging needs the owner's OK. The main project folder
@@ -64,7 +70,7 @@ state, the code map, known issues and the roadmap.
      - **5: built and reviewed** on the branch `named-sizes`, pushed as a backup (`docs/NAMED_SIZES_PLAN.md`). The click test is open;
        the state of each step is at the top of the plan.
      - **The owner's first click test** is worked in (`c781a68`, §1). The retest is open.
-     - **Test copy:** moved to the newest `ui-polish` on 2026-12-24 with the owner's OK. It has everything of click tests A to K, not L (the new layout). Ask the owner before moving it again.
+     - **Test copy:** moved to the newest `ui-polish` on 2026-12-24 with the owner's OK. It has everything of click tests A to L. Ask the owner before moving it again.
    - **Waiting for the owner:** the click tests in `docs/CLICK_TESTS.md` (L the new layout, K moving the view, clicking and tips, J the new look, H Lay Flat, I Move / Rotate; then the older A bracket and rim, B Sizes panel, C names and formulas, E what the review changed), and the rest of the hand test in
      `docs/OVERNIGHT.md` (parts A to E). Fix what is reported there first.
    - What the local model read on the owner's sketches is in `Sketch Pics/solid_reading_results.md` in the main project folder (git-ignored, text only).

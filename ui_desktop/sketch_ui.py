@@ -343,7 +343,7 @@ class RibbonGroup(QFrame):
         self.title_label = QLabel(title, self)
         self._outer.addWidget(self.title_label)
         self.buttons: dict[str, QToolButton] = {}
-        self._shape: tuple[str, bool] | None = None
+        self._shape: tuple[str, bool, bool] | None = None
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
 
     def add_action(self, key: str, action: QAction, *, icon_only: bool = False) -> QToolButton:
@@ -358,11 +358,11 @@ class RibbonGroup(QFrame):
         self._shape = None
         return btn
 
-    def arrange(self, kind: str, *, icons_only: bool = False, title: bool = True) -> None:
-        """Put the tools in place. With ``icons_only`` their names are in the tooltips."""
+    def arrange(self, kind: str, *, icons_only: bool = False, title: bool = True, tight: bool = False) -> None:
+        """Put the tools in place. With ``icons_only`` their names are in the tooltips; ``tight`` lines are lower."""
         side = kind == self.SIDE
-        if self._shape != (kind, icons_only):
-            self._shape = (kind, icons_only)
+        if self._shape != (kind, icons_only, tight):
+            self._shape = (kind, icons_only, tight)
             across = (self.SMALL if icons_only else 2) if side else 0
             deep = 1 if kind == self.STRIP else 2
             styles = Qt.ToolButtonStyle
@@ -370,7 +370,7 @@ class RibbonGroup(QFrame):
             for n, btn in enumerate(self.buttons.values()):
                 self._grid.removeWidget(btn)
                 btn.setToolButtonStyle(style)
-                btn.setIconSize(QSize(22, 22) if kind == self.STRIP else QSize(18, 18))
+                btn.setIconSize(QSize(22, 22) if kind == self.STRIP else QSize(16, 16) if tight else QSize(18, 18))
                 btn.setSizePolicy(QSizePolicy.Policy.Expanding if side else QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
                 self._grid.addWidget(btn, *(divmod(n, across) if side else (n % deep, n // deep)))
             for column in range(self._grid.columnCount()):
@@ -378,9 +378,9 @@ class RibbonGroup(QFrame):
             self._outer.removeWidget(self.title_label)
             self._outer.insertWidget(0 if side else 1, self.title_label)
             self.title_label.setAlignment(Qt.AlignmentFlag.AlignLeft if side else Qt.AlignmentFlag.AlignCenter)
-            self.title_label.setStyleSheet(f"color:{LINK}; padding:4px 0 1px 4px;" if side else f"color:{DIM}; font-size:8.5pt;")
+            self.title_label.setStyleSheet(f"color:{LINK}; padding:{'1px 0 0 4px' if tight else '4px 0 1px 4px'};" if side else f"color:{DIM}; font-size:8.5pt;")
             self._outer.setContentsMargins(*((2, 0, 2, 0) if side else (4, 3, 4, 2)))
-            self.setStyleSheet(("" if side else f"RibbonGroup {{ border: none; border-right: 1px solid {LINE}; }}") + "QToolButton { padding: 3px 4px; } QToolButton::menu-indicator { image: none; width: 0; }")
+            self.setStyleSheet(("" if side else f"RibbonGroup {{ border: none; border-right: 1px solid {LINE}; }}") + f"QToolButton {{ padding: {1 if tight else 3}px 4px; }}" + "QToolButton::menu-indicator { image: none; width: 0; }")
         self.title_label.setVisible(title)
         self._grid.invalidate()
         self.layout().activate()
@@ -435,9 +435,9 @@ class SketchRibbon(QWidget):
     #: The most of the height of the window the tools may take when they are at the top
     MOST = 0.32
 
-    def _arrange(self, kind: str, *, small: bool = False, title: bool = True) -> None:
+    def _arrange(self, kind: str, *, small: bool = False, title: bool = True, tight: bool = False) -> None:
         for name, group in self.groups.items():
-            group.arrange(kind, icons_only=small and name == "Constrain", title=title)
+            group.arrange(kind, icons_only=small and name == "Constrain", title=title, tight=tight)
         self.flow.invalidate()
 
     def side_width(self) -> int:
@@ -447,12 +447,13 @@ class SketchRibbon(QWidget):
         return max(g.sizeHint().width() for g in self.groups.values()) + m.left() + m.right()
 
     def fit_side(self, width: int, height: int) -> None:
-        """Down the side. In a low window the constraints show just their signs, and then the groups lose their titles."""
+        """Down the side. In a low window the lines get lower, then the groups lose their titles, and only when that is not enough the
+        constraints show just their signs."""
         m = self.flow.contentsMargins()
         for group in self.groups.values():
             group.setFixedWidth(width - m.left() - m.right())
-        for step in range(3):
-            self._arrange(RibbonGroup.SIDE, small=step > 0, title=step < 2)
+        for step in range(4):
+            self._arrange(RibbonGroup.SIDE, small=step == 3, title=step < 2, tight=step > 0)
             if self.flow.heightForWidth(width) <= height:
                 break
         self.setFixedHeight(self.flow.heightForWidth(width))
@@ -465,7 +466,7 @@ class SketchRibbon(QWidget):
         self._arrange(RibbonGroup.STRIP)
         if self.flow.rows(width) > 1:
             for step in range(3):
-                self._arrange(RibbonGroup.ROWS, small=step == 2, title=step == 0)
+                self._arrange(RibbonGroup.ROWS, small=step == 2, title=step == 0, tight=step > 0)
                 if self.flow.heightForWidth(width) <= self.MOST * window_height:
                     break
         self.setFixedHeight(self.flow.heightForWidth(width))
@@ -595,7 +596,7 @@ class HoverTip(QLabel):
 
 
 QUICK_TIPS: tuple[str, ...] = (
-    "Pick a tool in the <b>Draw</b> group. Rest the mouse on a tool to see what it does and its key. "
+    "Pick a tool, such as <b>Line</b>. Rest the mouse on a tool to see what it does and its key. "
     "The <b>Next</b> line under the view always says what to click next, and which keys help right now.",
     "While drawing, <b>type numbers</b> for exact sizes: <b>Tab</b> moves to the next box, <b>Enter</b> places the point.",
     "Select geometry and <b>right-click</b>: the menu lists only the constraints and dimensions that fit it.",

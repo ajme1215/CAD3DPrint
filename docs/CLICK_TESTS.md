@@ -1,7 +1,7 @@
 # Open click tests (start here)
 
-Last updated 2026-12-24. Parts D, F and G were good. Open, in this order: L (the new layout, needs a newer test copy), K (moving the view, clicking, tips), J (the new look), H (Lay Flat), I (Move / Rotate), then the
-older A, B, C and E. There is no test for a printer list: the program has none, only the boxes under "Your printer" in the Printing tab. The test copy has A to K. Start it with:
+Last updated 2026-12-24. Parts D, F and G were good. Open, in this order: L (the new layout), K (moving the view, clicking, tips), J (the new look), H (Lay Flat), I (Move / Rotate), then the
+older A, B, C and E. There is no test for a printer list: the program has none, only the boxes under "Your printer" in the Printing tab. The test copy has all of it. Start it with:
 
     cd ~/Projects/CAD3DPrint/.claude/worktrees/test && ../../../.venv/bin/python -m ui_desktop.app
 
@@ -15,14 +15,14 @@ Report what is wrong by its letter and step, for example "B3: ...". Older hand t
 5. Open the sketch `BushingWithRim`, correct the orange boxes, answer the questions and build it.
 
 ## B. Sizes panel
-1. Build any part and click the **Sizes** tab next to the Inspector.
+1. Build any part and click **Sizes** (group Inspect).
 2. Double-click a value and type another size, also a fraction with a unit. The part should follow.
 3. Type something impossible, such as a hole wider than the part. Nothing should change, and the reason shows in red below the table.
 4. Shorten a bracket leg until its hole reaches the end. The change is made, with an orange warning.
 5. Press Ctrl+Z a few times. Each press should take back one size.
 
 ## C. Names and formulas
-1. Build a bracket with holes in both legs. In the **Sizes** tab select the Diameter of one hole, click **Name This Size...** and call it `bore`.
+1. Build a bracket with holes in both legs. In the **Sizes** panel select the Diameter of one hole, click **Name This Size...** and call it `bore`.
 2. In the Formula box of the other hole type `bore * 2`. Change `bore` at the top of the table. Both holes should change.
 3. In the Formula box of `bore` itself type `bore + 1`. It should be refused, with the reason.
 4. Open the panel of the hole with `bore * 2` and type a plain number for its diameter. The Sizes tab should say "was bore * 2", and
@@ -96,11 +96,11 @@ Report what is wrong by its letter and step, for example "B3: ...". Older hand t
 4. Rest the mouse on some tools, also in the menus. Then press **Ctrl+F** and type "round the corners" or words of your own. Which words did not find the tool?
 5. Press **F1**, search for "hole" and give it a key that another tool has. You are warned first. Use it, try the new key, then **Reset All Keys**.
 
-## L. The new layout (new, about 4 minutes)
-1. Start with a new part. All tools stand at the left with icon and name, in the groups Sketch, Create, Modify, Inspect and Print. Click **Sketch** and choose Top: now only
-   the sketch tools are there. Draw a rectangle and click **Finish**.
-2. Click **Extrude** and give it 10 mm. Its sizes lie beside the tools, over the view. Drag that panel by the dots at its upper edge. Press Enter: it goes away.
-3. Only the history is open at the right. Click a face: the Inspector opens below it. Click beside the part: it closes. Click **Sizes** twice: the table opens and closes. The part must
-   not jump while you do this.
-4. Sketch a circle on the top face, finish, and click **Cut** (new): the shape is taken away.
-5. **View > Tools on Top** shows layout A, with the same tools. Work with it a little, then click it again to come back to B. Which one do you want to keep?
+## L. The new layout (new, about 5 minutes)
+1. New part. All tools stand at the left, in the groups Sketch, Create, Modify, Inspect and Print. Click **Sketch** and choose Top: now only the sketch tools are there. Draw a
+   rectangle, click **Finish**, then **Extrude** it by 10 mm.
+2. Open **Hole** or **Move**. Its sizes lie beside the tools, over the view. Drag that panel by the dots at its upper edge, close it and open another tool: it opens where you left it.
+   A double click on the dots puts it back.
+3. Click a face: the Inspector opens below the history. Click beside the part: it closes. The part must not jump. Then double-click a few steps in the history: each one opens.
+4. Click **On a Face**, choose the top of the part, draw a circle on it, finish, and click **Cut** (new): the shape is taken away, and the step is called "Cut 1".
+5. **View > Tools on Top** shows layout A with the same tools. Work with it a little, then click it again to come back to B. Which one do you want to keep?

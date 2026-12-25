@@ -6,19 +6,23 @@ the panels that open when they are needed, and what the window remembers.
 
 from __future__ import annotations
 
-from PySide6.QtCore import QByteArray, QEvent, QPoint, QRect, QSettings, QSize, Qt, QTimer
+from PySide6.QtCore import QByteArray, QEvent, QObject, QPoint, QRect, QSettings, QSize, Qt, QTimer
 from PySide6.QtGui import QAction, QColor, QMouseEvent, QPainter, QPaintEvent, QResizeEvent
-from PySide6.QtWidgets import QDockWidget, QFrame, QHBoxLayout, QLabel, QScrollArea, QSizePolicy, QToolButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QDockWidget, QFrame, QHBoxLayout, QLabel, QScrollArea, QSizePolicy, QToolButton, QVBoxLayout, QWidget
 
 from cad_core.modeling.features import OperationType
 from ui_desktop.theme import ACCENT_HOVER, BACK, OFF
+from ui_desktop.view_cube import CUBE_GAP_PX, CUBE_PX
 
 #: Changed when docks or toolbars get other names, so that an old layout is not forced onto them
 #: (the one with the tools at the top is the next number)
 LAYOUT_VERSION = 3
 COLUMN_WIDTH = 324  # to begin with
-HISTORY_LEAST, PANEL_LEAST = 200, 324
+PANEL_LEAST = 324
+#: So much of its column the history keeps when a panel opens below it, until the user moves the line between them
+HISTORY_SHARE = 0.36
 ON_TOP_KEY = "view/tools_on_top"
+SHARE_KEY = "window/history_share"
 
 
 class ShortLabel(QLabel):
@@ -48,7 +52,7 @@ class WholeLabel(QLabel):
         self.setWordWrap(True)
 
     def _keep_height(self) -> None:
-        self.setMinimumHeight(self.heightForWidth(max(self.width(), 260)))  # (before it is shown it is very narrow)
+        self.setMinimumHeight(max(0, self.heightForWidth(max(self.width(), 260))))  # (before it is shown it is very narrow)
 
     def setText(self, text: str) -> None:  # noqa: N802 (Qt API)
         super().setText(text)
@@ -58,6 +62,18 @@ class WholeLabel(QLabel):
         super().resizeEvent(event)
         if event.size().width() != event.oldSize().width():
             self._keep_height()
+
+
+class Message(WholeLabel):
+    """A warning or an error; it takes no room while there is none."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.hide()
+
+    def setText(self, text: str) -> None:  # noqa: N802 (Qt API)
+        super().setText(text)
+        self.setVisible(bool(text))
 
 
 class NoTitle(QWidget):
@@ -87,7 +103,9 @@ class _Scrolling(QScrollArea):
 
 class FloatingPanel(QFrame):
     """The sizes of the tool that is open: it lies over the view beside the tools, so the view keeps its size. It can be dragged away from
-    what it covers. In a small window it lies over the history, which does nothing while a tool is open."""
+    what it covers, and the next tool opens there too; a double click on its upper edge puts it back. In a small window it lies over the
+    history, which does nothing while a tool is open."""
+
 
     GRIP = 12
     #: With less room than this for the view (pixels) the panel leaves it alone
@@ -100,7 +118,6 @@ class FloatingPanel(QFrame):
         self.setAutoFillBackground(True)
         self.inside, self.view = inside, view
         self.at_right = False
-        self._moved: QPoint | None = None  # where the user dragged it, until it closes
         self._grab: QPoint | None = None
         box = QVBoxLayout(self)
         box.setContentsMargins(1, self.GRIP, 1, 3)
@@ -113,6 +130,17 @@ class FloatingPanel(QFrame):
         view.installEventFilter(self)
         self.hide()
 
+    def _shared(self) -> dict[str, QPoint]:
+        """The place is the same for all tools of a window."""
+        window = self.parentWidget()
+        if not hasattr(window, "_panel_place"):
+            window._panel_place = {}
+        return window._panel_place
+
+    def put_back(self) -> None:
+        self._shared().clear()
+        self.place()
+
     def place(self) -> None:
         """Beside the tools, as high as what is in it needs."""
         window = self.window()
@@ -121,12 +149,16 @@ class FloatingPanel(QFrame):
         # (what scrolls asks for less than it needs, so that has to be added)
         hidden = sum(max(0, a.widget().sizeHint().height() - a.sizeHint().height()) for a in self.inside.findChildren(QScrollArea) if a.widget() is not None and not a.isHidden())
         high = min(max(self.sizeHint().height() + hidden, self.minimumSizeHint().height()), room.height() - 16)
-        if self.at_right or room.width() < self.ROOM:
-            spot = QPoint(window.width() - wide - 6, room.top() + 8)
+        moved = self._shared().get("spot")
+        if moved is not None:
+            spot = QPoint(max(0, min(moved.x(), window.width() - wide)), max(room.top(), min(moved.y(), room.bottom() - high)))
+        elif room.width() < self.ROOM:  # over the history
+            spot = QPoint(6 if self.at_right else window.width() - wide - 6, room.top() + 8)
+        elif self.at_right:
+            cube = CUBE_PX + 2 * CUBE_GAP_PX
+            spot = QPoint(room.right() - wide - 6, room.top() + (cube if high + cube + 8 <= room.height() else 8))
         else:
             spot = QPoint(room.left() + 10, room.top() + 8)
-        if self._moved is not None:
-            spot = QPoint(max(0, min(self._moved.x(), window.width() - wide)), max(room.top(), min(self._moved.y(), room.bottom() - high)))
         self.setGeometry(QRect(spot, QSize(wide, high)))
 
     def showEvent(self, event) -> None:  # noqa: N802 (Qt API)
@@ -134,10 +166,6 @@ class FloatingPanel(QFrame):
         self.place()
         self.raise_()
         self._later.start()  # once more when the panel knows how high it is
-
-    def hideEvent(self, event) -> None:  # noqa: N802
-        self._moved = None
-        super().hideEvent(event)
 
     def event(self, event: QEvent) -> bool:
         if event.type() == QEvent.Type.LayoutRequest and self.isVisible():
@@ -155,11 +183,15 @@ class FloatingPanel(QFrame):
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if self._grab is not None:
-            self._moved = self.mapToParent(event.position().toPoint()) - self._grab
+            self._shared()["spot"] = self.mapToParent(event.position().toPoint()) - self._grab
             self.place()
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         self._grab = None
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.position().y() <= self.GRIP:
+            self.put_back()
 
     def paintEvent(self, event: QPaintEvent) -> None:  # noqa: N802
         super().paintEvent(event)
@@ -169,6 +201,17 @@ class FloatingPanel(QFrame):
         for k in range(-3, 4):  # dots that say "drag me"
             painter.drawEllipse(QPoint(self.width() // 2 + 7 * k, self.GRIP // 2 + 1), 1, 1)
         painter.end()
+
+
+class _PanelWatch(QObject):
+    """Notices when a panel goes away: how high it was, and whether the user closed it with its X."""
+
+    def eventFilter(self, dock, event: QEvent) -> bool:  # noqa: N802 (Qt API)
+        if event.type() == QEvent.Type.Hide and not event.spontaneous():
+            self.parent()._note_share(dock)
+        elif event.type() == QEvent.Type.Close and dock is self.parent().inspector_dock:
+            self.parent()._inspector_kept = False
+        return False
 
 
 class TopRow(QWidget):
@@ -200,6 +243,36 @@ class WindowLayoutMixin:
     #: The panels that open below the history when they are needed
     tools_on_top = False
     _inspector_kept = False  # opened by hand (View > Panels), so it stays
+    _share = HISTORY_SHARE
+    _lining_up = False
+    _in_front: QDockWidget | None = None  # the panel the Inspector went in front of
+
+    def _init_panels(self) -> None:
+        self._watch = _PanelWatch(self)
+        for dock in self._panels():
+            dock.installEventFilter(self._watch)
+        self._inspector_later = QTimer(self)
+        self._inspector_later.setSingleShot(True)
+        self._inspector_later.timeout.connect(lambda: self._show_inspector(at_once=True))
+        self.inspector.chosen_changed.connect(self._on_chosen)
+
+    def _note_share(self, dock: QDockWidget) -> None:
+        """Remember where the user has put the line between the history and the panel below it."""
+        if self._lining_up or dock.isFloating() or self.history_dock.isHidden() or dock.x() != self.history_dock.x() or dock.y() <= self.history_dock.y():
+            return
+        self._share = self.history_dock.height() / max(1, self.history_dock.height() + dock.height())
+
+    def _split_column(self, dock: QDockWidget) -> None:
+        total = max(self.centralWidget().height(), 200)
+        self.resizeDocks([self.history_dock, dock], [round(total * self._share), round(total * (1 - self._share))], Qt.Orientation.Vertical)
+        QTimer.singleShot(0, self._show_current_step)
+
+    def _show_current_step(self) -> None:
+        """The history is lower now: keep the chosen step in sight, or the last ones."""
+        tree = self.feature_tree.tree
+        item = tree.currentItem() or (tree.topLevelItem(0).child(tree.topLevelItem(0).childCount() - 1) if tree.topLevelItemCount() else None)
+        if item is not None:
+            tree.scrollToItem(item)
 
     def arrange_tools(self) -> None:
         """The tools for what is being done, in the room there is."""
@@ -232,17 +305,20 @@ class WindowLayoutMixin:
     def _line_up(self) -> None:
         """Every panel where it starts."""
         area = Qt.DockWidgetArea
+        self._lining_up = True
+        for dock in (self.history_dock, *self._panels()):
+            dock.setFloating(False)  # (Qt loses a loose panel that is put somewhere else)
         open_now = [d for d in self._panels() if not d.isHidden()]
         for dock in (self.ribbon_dock, self.history_dock, *self._panels()):
             self.removeDockWidget(dock)
         self.addDockWidget(area.TopDockWidgetArea if self.tools_on_top else area.LeftDockWidgetArea, self.ribbon_dock)
-        self.addDockWidget(area.LeftDockWidgetArea if self.tools_on_top else area.RightDockWidgetArea, self.history_dock)
+        column = area.LeftDockWidgetArea if self.tools_on_top else area.RightDockWidgetArea
+        self.addDockWidget(column, self.history_dock)
         first, *rest = self._panels()
-        self.addDockWidget(area.RightDockWidgetArea, first)
-        if not self.tools_on_top:
-            self.splitDockWidget(self.history_dock, first, Qt.Orientation.Vertical)
+        self.addDockWidget(column, first)
+        self.splitDockWidget(self.history_dock, first, Qt.Orientation.Vertical)
         for dock in rest:
-            self.addDockWidget(area.RightDockWidgetArea, dock)
+            self.addDockWidget(column, dock)
             self.tabifyDockWidget(first, dock)
         for floating in (self.feature_dock, self.tool_dock):
             floating.at_right = self.tools_on_top
@@ -252,6 +328,9 @@ class WindowLayoutMixin:
             dock.setVisible(dock in open_now)
         self.arrange_tools()
         self._set_first_sizes()
+        if open_now:
+            self._split_column(open_now[0])
+        self._lining_up = False
 
     def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802 (Qt API)
         super().resizeEvent(event)
@@ -267,17 +346,37 @@ class WindowLayoutMixin:
         dock.show()
         if in_front or not others:
             dock.raise_()
-        if new and not others and not self.tools_on_top:
-            high = self.history_dock.height()
-            self.resizeDocks([self.history_dock, dock], [round(0.36 * high), round(0.64 * high)], Qt.Orientation.Vertical)
+        if new and not others and not dock.isFloating():
+            self._split_column(dock)
 
-    def _show_inspector(self) -> None:
-        """Open while a step, a face or an edge is chosen."""
+    def _on_chosen(self) -> None:
+        """A step, a face or an edge was chosen, or none is any more."""
+        self._show_inspector()
+        if self.inspector_dock.isHidden() or not (self.inspector.has_geometry or self.feature_tree.tree.hasFocus()):
+            return
+        for dock in self._panels():
+            if dock is not self.inspector_dock and not dock.isHidden() and not dock.visibleRegion().isEmpty():
+                self._in_front = dock
+        self.inspector_dock.raise_()
+
+    def _show_inspector(self, *, at_once: bool = False) -> None:
+        """Open while a step, a face or an edge is chosen. After a click on a step it waits until that can no longer become a double
+        click: the steps move when it opens, and the second click would miss."""
         chosen = self.inspector.has_something and self.sketch_state == "idle"
         if chosen and self.inspector_dock.isHidden():
-            self._open_panel(self.inspector_dock, in_front=False)
-        elif not chosen and not self._inspector_kept:
-            self.inspector_dock.hide()
+            if at_once or self.inspector.has_geometry:
+                self._open_panel(self.inspector_dock, in_front=at_once and self.feature_tree.tree.hasFocus())
+            else:
+                self._inspector_later.start(QApplication.doubleClickInterval() + 50)
+                # On a slow computer the first click may keep the program busy for longer than that: count from when it is free again
+                QTimer.singleShot(0, lambda: self._inspector_later.isActive() and self._inspector_later.start())
+        elif not chosen:
+            self._inspector_later.stop()
+            if not self._inspector_kept and not self.inspector_dock.isHidden():
+                self.inspector_dock.hide()
+                if self._in_front is not None and not self._in_front.isHidden():
+                    self._in_front.raise_()
+            self._in_front = None
 
     def _mark_open_tool(self) -> None:
         """The button of the tool that is open stays lit."""
@@ -306,11 +405,10 @@ class WindowLayoutMixin:
 
     def _set_first_sizes(self) -> None:
         # (in one column with the others it is as wide as they are, so that the view keeps its size when one opens)
-        self.history_dock.setMinimumWidth(HISTORY_LEAST if self.tools_on_top else PANEL_LEAST)
+        self.history_dock.setMinimumWidth(PANEL_LEAST)
         for dock in self._panels():
             dock.setMinimumWidth(PANEL_LEAST)
-        docks = [self.history_dock, *([self.inspector_dock] if self.tools_on_top else [])]
-        self.resizeDocks(docks, [COLUMN_WIDTH] * len(docks), Qt.Orientation.Horizontal)
+        self.resizeDocks([self.history_dock], [COLUMN_WIDTH], Qt.Orientation.Horizontal)
 
     def _version(self) -> int:
         return LAYOUT_VERSION + int(self.tools_on_top)
@@ -320,6 +418,7 @@ class WindowLayoutMixin:
         self._remembers = True
         saved = QSettings()
         shape, state = saved.value("window/geometry"), saved.value("window/state")
+        self._share = min(0.8, max(0.15, saved.value(SHARE_KEY, HISTORY_SHARE, type=float)))
         if isinstance(shape, QByteArray):
             self.restoreGeometry(shape)
         if isinstance(state, QByteArray) and self.restoreState(state, self._version()):
@@ -331,5 +430,9 @@ class WindowLayoutMixin:
     def _save_layout(self) -> None:
         if self._remembers:
             saved = QSettings()
+            for dock in self._panels():
+                if not dock.isHidden():
+                    self._note_share(dock)
+            saved.setValue(SHARE_KEY, self._share)
             saved.setValue("window/geometry", self.saveGeometry())
             saved.setValue("window/state", self.saveState(self._version()))

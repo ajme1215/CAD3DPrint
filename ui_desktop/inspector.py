@@ -166,12 +166,23 @@ class PropertyInspectorWidget(QWidget):
             self.show_edge_info(self._last_edge_info, units)
 
     @property
+    def has_geometry(self) -> bool:
+        """A face or an edge is chosen."""
+        return self._last_face_info is not None or self._last_edge_info is not None
+
+    def _show_cards(self) -> None:
+        """Only the card that has something to say; both when neither has."""
+        self._feat_group.setVisible(self._feature is not None or not self.has_geometry)
+        self._sel_group.setVisible(self.has_geometry or self._feature is None)
+
+    @property
     def has_something(self) -> bool:
         """A step, a face or an edge is chosen."""
         return self._feature is not None or self._last_face_info is not None or self._last_edge_info is not None
 
     def set_feature(self, doc: PartDocument, feature: Feature | None) -> None:
         self._set_feature(doc, feature)
+        self._show_cards()
         self.chosen_changed.emit()
 
     def _set_feature(self, doc: PartDocument, feature: Feature | None) -> None:
@@ -531,6 +542,7 @@ class PropertyInspectorWidget(QWidget):
         self._units = units
         self._last_face_info = info
         self._last_edge_info = None
+        self._show_cards()
         self.chosen_changed.emit()
         self._selected_edge_id = None
         self._edge_action_box.setVisible(False)
@@ -553,6 +565,7 @@ class PropertyInspectorWidget(QWidget):
         self._units = units
         self._last_edge_info = info
         self._last_face_info = None
+        self._show_cards()
         self.chosen_changed.emit()
         self._selected_edge_id = info.edge_index
         self._sel_placeholder.setVisible(False)
@@ -579,6 +592,7 @@ class PropertyInspectorWidget(QWidget):
         self._edge_action_box.setVisible(False)
         self._clear_form(self._sel_form)
         self._sel_placeholder.setVisible(True)
+        self._show_cards()
         self.chosen_changed.emit()
 
     def _on_apply_clicked(self) -> None:

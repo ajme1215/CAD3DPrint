@@ -136,7 +136,7 @@ from ui_desktop.solid_panel import SolidFeaturePanel
 from ui_desktop.stand_mode import StandModeMixin
 from ui_desktop.tips import ShortcutsDialog, TipsMixin
 from ui_desktop.tool_mode import ToolModeMixin
-from ui_desktop.window_layout import ON_TOP_KEY, FloatingPanel, NoTitle, ShortLabel, TopRow, WindowLayoutMixin, scrolling
+from ui_desktop.window_layout import HISTORY_SHARE, ON_TOP_KEY, FloatingPanel, NoTitle, ShortLabel, TopRow, WindowLayoutMixin, scrolling
 from ui_desktop.viewport import CadViewportWidget, SelectionInfo
 
 # Screen-pixel pick / snap tolerance in sketch mode (same as the import dialog's draw tools).
@@ -407,8 +407,8 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         self.viewport.arrow_dragged.connect(self.arrow_drag_display)
         self.viewport.arrow_released.connect(self.arrow_release_display)
 
+        self._init_panels()
         self._build_menus_and_toolbar()
-        self.inspector.chosen_changed.connect(self._show_inspector)
         self._line_up()
         self.rebuild_document(reset_camera=True)
         self._reset_doc_history()
@@ -804,6 +804,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
                         "<b>Pattern</b><br>Repeat a step in a row or in a circle")
         inspect = tools.add_group("Inspect")
         inspect.add_action("measure", solid["measure"])
+        self._sketch_locked.append(self.panel_actions["Sizes"])  # nothing can be typed there while something is open
         self.panel_actions["Sizes"].setIcon(command_icon("dimension"))
         inspect.add_action("sizes", self.panel_actions["Sizes"])
         printing = tools.add_group("Print")
@@ -845,7 +846,9 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         if dock is self.inspector_dock:
             self._inspector_kept = on
         if on:
+            self._lining_up = True  # (Qt has shown it already, with a height of its own)
             dock.hide()
+            self._lining_up = False
             self._open_panel(dock) if dock is not self.history_dock else dock.show()
 
     def start_cut(self, sketch_id: str | None = None) -> bool:
@@ -853,8 +856,22 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         if self.sketch_state == "idle" and (self._last_build is None or self._last_build.shape is None):
             self._status_label.setText("Cut: there is no solid to cut into yet. Extrude or revolve a sketch first.")
             return False
+        if self.sketch_state != "idle":
+            return False
+        chosen = self.document.get_feature(self.feature_tree.selected_feature_id() or "")
+        if sketch_id is None and not isinstance(chosen, SketchFeature):
+            used = {getattr(f, "sketch_id", None) for f in self.document.features}
+            free = [f.id for f in self.document.features if isinstance(f, SketchFeature) and not f.suppressed and f.id not in used]
+            if not free:
+                self._status_label.setText("Cut: draw the shape to cut out first. Click On a Face, then a face of the part.")
+                return False
+            sketch_id = free[-1]
         if not self.start_solid_feature("extrude", sketch_id):
             return False
+        feature = self.feature_session.feature
+        names = {f.name for f in self.document.features}
+        feature.name = next(name for n in range(1, len(names) + 2) if (name := f"Cut {n}") not in names)
+        self.feature_panel.title_label.setText(f"<b>{feature.name} (new)</b>")
         box = self.feature_panel.cmb_operation
         box.setCurrentIndex(box.findData(OperationType.CUT.value))
         self.update_feature_preview()
@@ -864,11 +881,13 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
     def reset_layout(self) -> None:
         """View > Reset Layout: every panel back where it started, and only those open that are needed now."""
         self._inspector_kept = False
+        self._share = HISTORY_SHARE
+        self._lining_up = True
         for dock in self._panels():
-            dock.setFloating(False)
             dock.hide()
-        self.history_dock.setFloating(False)
         self._line_up()
+        for panel in (self.feature_dock, self.tool_dock):
+            panel.put_back()
         self._show_inspector()
         if self.sketch_state == "editing":
             self._open_panel(self.sketch_dock)
@@ -1695,6 +1714,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
             self._sketch_conflict_ids = ()
             self._sketch_sel_order.clear()
         self.act_finish_sketch.setEnabled(editing)
+        self.panel_actions["Sketch"].setEnabled(editing)
         self.act_cancel_sketch.setEnabled(self.sketch_state in ("pick_face", "editing"))
         self.act_sketch_escape.setEnabled(not idle)
         self.act_sketch_delete.setEnabled(editing)
@@ -2912,6 +2932,8 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         if session.kind in RUN2_KINDS:
             return self._run2_prompt(session)
         if session.kind == "extrude":
+            if session.feature.operation == OperationType.CUT:
+                return "Cut: type how deep it goes, or drag the arrow in the view."
             return "Extrude: type the distance or drag the arrow in the view."
         return "Revolve: choose the axis and type the angle."
 
@@ -2938,6 +2960,8 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
             res = session.update()
         else:
             res = session.update(**self.feature_panel.values())
+        if self._cuts_nothing(session, res):
+            res.warning = "This takes nothing away. Turn the Direction around, or go deeper"
         self.last_feature_preview = res
         # the session may pick the side itself (cut from a face sketch, Up to Face): show it
         if hasattr(session.feature, "direction"):  # (a fillet / chamfer has none)
@@ -2961,6 +2985,13 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         self._status_label.setText(text)
         self._refresh_prompt()
         return res
+
+    def _cuts_nothing(self, session: SolidFeatureSession, res: PreviewResult) -> bool:
+        """A new cut that leaves the part as it was."""
+        if not (session.is_new and res.ok and not res.warning and getattr(session.feature, "operation", None) == OperationType.CUT):
+            return False
+        now, then = res.build and res.build.metrics, self._last_build and self._last_build.metrics
+        return bool(now and then) and abs(now.volume_mm3 - then.volume_mm3) <= 1e-9 * max(1.0, then.volume_mm3)
 
     def _show_feature_preview(self, res: PreviewResult) -> None:
         session = self.feature_session

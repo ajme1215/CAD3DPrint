@@ -36,6 +36,7 @@ from cad_core.units import DocumentUnits, Length, Unit
 from ui_desktop.solid_panel import PREVIEW_DEBOUNCE_MS
 from ui_desktop.theme import main_button
 from ui_desktop.window_layout import scrolling
+from ui_desktop.window_layout import Message
 
 SLOW_PREVIEW_MS = 500
 
@@ -78,12 +79,10 @@ class ToolPanel(QWidget):
         self._rows: dict[str, QWidget] = {}
         self._build_rows()
 
-        self.error_label = QLabel("", self)
-        self.error_label.setWordWrap(True)
+        self.error_label = Message(self)
         self.error_label.setStyleSheet("color:#F0706A; font-weight:600;")
         layout.addWidget(self.error_label)
-        self.warning_label = QLabel("", self)
-        self.warning_label.setWordWrap(True)
+        self.warning_label = Message(self)
         self.warning_label.setStyleSheet("color:#F2B457;")
         layout.addWidget(self.warning_label)
         self.hint_label = QLabel(KEYS_HINT, self)

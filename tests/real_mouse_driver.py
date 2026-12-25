@@ -76,7 +76,7 @@ class Hand:
         self.view.mouse_at = None  # wait for this move, not for the last one
         at = round(corner.x() * self.ratio + x), round((corner.y() + height) * self.ratio - 1 - y)
         self.run("mousemove", *at)
-        self.wait(lambda: self.view.mouse_at is not None and math.dist(self.view.mouse_at, (x, y)) < 3 and not self.view._hover_timer.isActive(), 1.0)
+        self.wait(lambda: self.view.mouse_at is not None and math.dist(self.view.mouse_at, (x, y)) < 3 and not self.view._hover_timer.isActive(), 10.0)  # (long: the computer may be busy)
 
     def aim(self, point, miss=(0, 0)) -> tuple[float, float]:
         x, y = world_to_display(self.view.camera_state(), point)
@@ -85,7 +85,7 @@ class Hand:
     def click(self, button: int = 1) -> None:
         n = len(self.picked)
         self.run("click", button)
-        self.wait(lambda: len(self.picked) > n, 1.0)
+        self.wait(lambda: len(self.picked) > n, 10.0)
 
     def pick(self, point, miss=(0, 0)) -> dict:
         self.goto(*self.aim(point, miss))

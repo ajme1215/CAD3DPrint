@@ -48,6 +48,7 @@ from cad_core.modeling.hole_standards import FITS, SIZES
 from cad_core.units import DocumentUnits, Length, Unit
 from ui_desktop.theme import main_button
 from ui_desktop.window_layout import scrolling
+from ui_desktop.window_layout import Message
 
 PREVIEW_DEBOUNCE_MS = 120
 
@@ -255,12 +256,10 @@ class SolidFeaturePanel(QWidget):
         self.edges_row = edges_row
         self.form.addRow("Edges:", edges_row)
 
-        self.error_label = QLabel("", self)
-        self.error_label.setWordWrap(True)
+        self.error_label = Message(self)
         self.error_label.setStyleSheet("color:#F0706A; font-weight:600;")
         layout.addWidget(self.error_label)
-        self.warning_label = QLabel("", self)
-        self.warning_label.setWordWrap(True)
+        self.warning_label = Message(self)
         self.warning_label.setStyleSheet("color:#F2B457;")
         layout.addWidget(self.warning_label)
         self.hint_label = QLabel("Enter = OK, Esc = Cancel", self)
