@@ -59,7 +59,7 @@ def test_no_cloud_ai_packages_or_imports():
         assert f'"{banned}' not in pyproject_text, f"Cloud AI dependency in pyproject.toml: {banned}"
 
     modules = tuple(name.replace("-", ".") for name in CLOUD_AI_PACKAGES) + ("google.generativeai", "google.genai")
-    for folder in ("cad_core", "print_export", "sketch_ingest", "ui_desktop", "scripts"):
+    for folder in ("cad_core", "print_export", "sketch_ingest", "assistant", "ui_desktop", "scripts"):
         for py_file in (root / folder).rglob("*.py"):
             for node in ast.walk(ast.parse(py_file.read_text(encoding="utf-8"))):
                 names = [a.name for a in node.names] if isinstance(node, ast.Import) else []

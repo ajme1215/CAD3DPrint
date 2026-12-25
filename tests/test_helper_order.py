@@ -1,0 +1,290 @@
+"""The AI helper's order form (docs/AI_HELPER_PLAN.md, step 1): sizes only from the sentence, and no word dropped in silence. No model, no window."""
+
+from __future__ import annotations
+
+import ast
+import itertools
+import random
+from pathlib import Path
+
+import pytest
+
+from assistant.order import ACTIONS, KNOWN, LITTLE, SIDES, THROUGH, Order, Place, check
+from assistant.words import Number, Word, split
+
+INCH = 25.4
+
+
+def form(action="hole", size="not said", depth="not said", edge="not said", place="not_said", side="not_said"):
+    return {"action": action, "size": size, "depth": depth, "edge_distance": edge, "place": place, "side": side}
+
+
+def keys(order: Order) -> list[str]:
+    return [q.key for q in order.questions()]
+
+
+def left_over(order: Order) -> list[str]:
+    return [order.sentence[a:b] for a, b in order.unused]
+
+
+def numbers(text: str, unit: str = "mm") -> list[Number]:
+    return [t for t in split(text, unit, KNOWN) if isinstance(t, Number)]
+
+
+# ---- Sizes ------------------------------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text, unit, mm",
+    [
+        ("5 mm", "in", 5), ("5mm", "mm", 5), ("5,5 mm", "mm", 5.5), (".5 cm", "mm", 5), ("5 millimeters", "in", 5), ("5 milimeter", "in", 5),
+        ("2 centimeters", "mm", 20), ('1/4"', "mm", INCH / 4), ("1 1/2 in", "mm", 1.5 * INCH), ("1-1/2 inches", "mm", 1.5 * INCH), ("½ inch", "mm", INCH / 2),
+        ('1½"', "mm", 1.5 * INCH), ("half an inch", "mm", INCH / 2), ("half inch", "mm", INCH / 2), ("a quarter inch", "mm", INCH / 4),
+        ("three quarters of an inch", "mm", 0.75 * INCH), ("one and a half inches", "mm", 1.5 * INCH), ("an inch", "mm", INCH), ("two inches", "mm", 2 * INCH),
+        ("5", "mm", 5), ("5", "in", 5 * INCH), ("1/4", "in", INCH / 4),
+    ],
+)  # fmt: skip
+def test_a_size_is_read_with_its_unit(text, unit, mm):
+    (number,) = numbers(text, unit)
+    assert number.mm == pytest.approx(mm) and not number.choices and (number.start, number.end) == (0, len(text))
+
+
+@pytest.mark.parametrize("text", ["0 mm", "1,000 mm", "90 degrees", "5 m", "5 feet", "-5 mm", "#8", "9" * 400])
+def test_a_number_that_is_no_size(text):
+    assert not any(n.is_size for n in numbers(text))
+
+
+@pytest.mark.parametrize(
+    "text, mm", [("5 in the corners", 5), ("5 in each corner", 5), ("5 in from the edge", 5 * INCH), ("5 in deep", 5 * INCH), ("5 in in the middle", 5 * INCH)]
+)
+def test_in_is_a_place_or_inches(text, mm):
+    assert numbers(text)[0].mm == pytest.approx(mm)
+
+
+@pytest.mark.parametrize("text", ["4 holes", "four holes", "4 small holes", "4x 5 mm holes", "4 M3 holes", "four 5mm holes", "all 4 corners"])
+def test_how_many(text):
+    assert [n.count for n in numbers(text)][0] == 4
+    assert all(n.is_size for n in numbers(text)[1:])
+
+
+def test_a_screw_needs_more_room_than_its_own_width():
+    """A 5 mm hole for a 5 mm screw is too tight, and nobody would see it on the card."""
+    order = check("a hole for a 5 mm screw in the middle, all the way through", form(size="5 mm", depth="through", place="middle"))
+    assert order.ready and (order.screw, order.size, order.depth) == ("M5", 5.5, THROUGH) and "5.5 mm" in order.notes[0]
+    assert check("M3 hole", form(size="M3")).size == 3.4 and check("m2.5 hole", form(size="M2.5")).screw == "M2.5"
+    order = check("a hole for an M10 bolt", form(size="M10"))
+    assert "M2 to M8" in order.refused and not order.ready and order.questions() == []
+    for text, size in [('hole for a 1/4" bolt', '1/4"'), ("hole for a #8 screw", "8"), ("hole for a 7 mm screw", "7 mm")]:
+        order = check(text, form(size=size))
+        assert order.size is None and {"number", "size"} <= set(keys(order)), text
+
+
+# ---- Rule 1: a size counts only if it stands in the sentence -------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("size", ["5 mm", "4 mm", "15 cm", "1", "", "15 mm 5 mm", "as wide as the other one"])
+def test_a_size_that_is_not_in_the_sentence_is_never_taken(size):
+    order = check("a hole of about 15 mm in the middle", form(size=size, place="middle"))
+    assert order.size is None and "size" in keys(order)
+    assert [n.text for n in order.spare] == ["15 mm"]  # and the one that is there is asked about
+
+
+def test_the_words_next_to_a_number_win_over_the_form():
+    order = check("8 mm holes in the corners, 5 mm from the edges, 12 deep", form(size="5 mm", depth="8 mm", edge="12", place="each_corner"))
+    assert (order.size, order.edge, order.depth) == (8, 5, 12) and order.ready
+
+
+def test_a_unit_the_form_left_out_or_added_is_no_other_size():
+    assert check("hole, 5 cm", form(size="5")).size == 50
+    assert check("hole, 5", form(size="5 mm"), "in").size == pytest.approx(5 * INCH)
+    assert check("hole, 5 cm", form(size="5 mm")).size is None
+
+
+def test_a_number_without_a_unit_is_said():
+    assert check("hole of 5", form(size="5"), "in").notes == ('"5" has no unit: it is 5 inches.',)
+    assert check("hole of 5 mm", form(size="5 mm"), "in").notes == ()
+
+
+def test_two_ways_to_read_it_are_asked():
+    order = check("make 4 1/4 inch holes in the corners", form(size="1/4 inch", place="each_corner"))
+    (question,) = [q for q in order.questions() if q.key == "number"]
+    assert question.choices == ('4 1/4"', '4 holes, 1/4"') and order.size is None
+    number = order.unclear[0][1]
+    many, one = order.with_reading(number, 1), order.with_reading(number, 0)
+    assert (many.count, many.size) == (4, pytest.approx(INCH / 4)) and (one.count, one.size) == (None, pytest.approx(4.25 * INCH))
+    order = check("1/4 hole", form(size="1/4"))  # a part in mm
+    assert [q.choices for q in order.questions() if q.key == "number"] == [('1/4"', "0.25 mm")]
+    assert not check("1/4 hole", form(size="1/4"), "in").unclear
+
+
+# ---- Rule 2: no word is dropped in silence -------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "text, left",
+    [
+        ("a 5 mm hole in each corner except the front left", ["except the front left"]),
+        ("5 mm countersunk holes in each corner", ["countersunk"]),
+        ("a 5 mm hole in each corner and round the top edges", ["and round the top edges"]),
+        ("a 5 mm hole in each corner, not the back ones", ["not the back ones"]),
+        ("only a 5 mm hole in each corner", ["only"]),
+        ("a 5 mm hole in each corner of the lid", ["lid"]),
+        ("5 mm threaded holes in each corner", ["threaded"]),
+        ("a 5 mm hole in each corner and one in the middle", ["and", "middle"]),
+        ("a 5 mm hole in each corner halfway through", ["halfway through"]),
+        ("a 5 mm hole in each corner, twice as deep as the other", ["twice", "as deep as the other"]),
+    ],
+)
+def test_words_that_were_not_used_stop_it(text, left):
+    order = check(text, form(size="5 mm", depth="through", edge="not said", place="each_corner"))
+    assert "words" in keys(order) and not order.ready
+    for words in left:
+        assert any(set(words.split()) <= set(found.split()) for found in left_over(order)) or words in " ".join(left_over(order)), left_over(order)
+
+
+def test_a_place_and_a_side_need_their_words():
+    assert check("a 5 mm hole", form(size="5 mm", place="each_corner", side="top")).place is None
+    assert check("a 5 mm hole", form(size="5 mm", place="each_corner", side="top")).side == ""
+    for text in ["a 5 mm hole in the corner", "a 5 mm hole in the top left corner", "a 5 mm hole in the top corner"]:
+        order = check(text, form(size="5 mm", place="each_corner", side="top"))
+        assert order.place is None and order.side == "" and {"words", "place"} <= set(keys(order)), text
+    order = check("a 5 mm hole in the middle of the left side", form(size="5 mm", place="middle", side="left"))
+    assert (order.place, order.side) == (Place.MIDDLE, "left") and keys(order) == ["depth"]
+    assert check("5 mm hole right in the middle", form(size="5 mm", place="middle", side="right")).side == ""
+
+
+def test_not_through_is_no_through():
+    order = check("holes in each corner, 5 mm, not through", form(size="5 mm", depth="through", place="each_corner"))
+    assert order.depth is None and {"words", "depth"} <= set(keys(order))
+    order = check("holes in each corner, 5 mm, not through, 8 mm deep", form(size="5 mm", depth="8 mm", place="each_corner"))
+    assert order.depth == 8 and keys(order) == ["edge"]
+    assert check("a 5 mm hole in the middle", form(size="5 mm", depth="through", place="middle")).depth is None
+
+
+def test_a_count_that_does_not_go_with_the_place_is_asked():
+    order = check("two 5 mm holes in the middle, through", form(size="5 mm", depth="through", place="middle"))
+    assert keys(order) == ["count"] and order.with_one_hole().ready
+    assert keys(check("5 mm holes in the middle, through", form(size="5 mm", depth="through", place="middle"))) == ["count"]
+    assert check("three 5 mm holes in the corners", form(size="5 mm", place="each_corner")).count == 3  # compared with the corners later
+
+
+# ---- Ordinary sentences --------------------------------------------------------------------------------------------------------------------
+
+
+def test_the_owner_s_example():
+    order = check("add a 5 mm hole in each corner", form(size="5 mm", place="each_corner"))
+    assert keys(order) == ["depth", "edge"] and not order.ready
+    order = order.with_size("depth", THROUGH).with_size("edge", 8)
+    assert order.ready and (order.size, order.depth, order.edge, order.place) == (5, THROUGH, 8, Place.EACH_CORNER)
+    said = {order.sentence[m.start : m.end]: m.meaning for m in order.marks}
+    assert said == {"5 mm": "width of the hole", "each": "in each corner", "corner": "in each corner"}
+
+
+@pytest.mark.parametrize(
+    "text, filled, unit, want",
+    [
+        ("ad 5mm hoels in teh cornres, 8 from teh edges, all the way thru", form(size="5mm", edge="8", depth="through", place="each_corner"), "mm", (5, THROUGH, 8, "")),
+        ("i need holes in all corners 4.5mm thru, 10 mm in from the sides", form(size="4.5mm", edge="10 mm", depth="through", place="each_corner"), "mm", (4.5, THROUGH, 10, "")),
+        ("hole in the center of the front, 8 wide and 12 deep", form(size="8", depth="12", place="middle", side="front"), "mm", (8, 12, None, "front")),
+        ("drill a 1/4\" hole here, 1/2 in deep", form(size='1/4"', depth="1/2 in", place="here"), "mm", (INCH / 4, INCH / 2, None, "")),
+        ("put 4 holes for M3 screws in the corners, 6mm from the edges, right through", form(size="M3", edge="6mm", depth="through", place="each_corner"), "mm", (3.4, THROUGH, 6, "")),
+        ("1/4 holes in the corners 1/2 from the edges through", form(size="1/4", edge="1/2", depth="through", place="each_corner"), "in", (INCH / 4, THROUGH, INCH / 2, "")),
+    ],
+)  # fmt: skip
+def test_a_complete_sentence_needs_no_question(text, filled, unit, want):
+    order = check(text, filled, unit)
+    assert order.questions() == [] and order.ready
+    assert (order.size, order.depth, order.edge, order.side) == (pytest.approx(want[0]), *want[1:])
+
+
+@pytest.mark.parametrize("action", [a for a in ACTIONS if a != "hole"] + ["", "format the disk", "hole "])
+def test_what_it_cannot_do_it_says(action):
+    order = check("round the edges 2 mm", form(action))
+    assert order.refused and not order.ready and order.questions() == [] and order.marks == ()
+
+
+def test_a_row_and_a_place_from_one_edge_are_refused_with_the_way_by_hand():
+    assert "Pattern" in check("3 holes in a row, 20 mm apart", form(place="row")).refused
+    assert "sketch" in check("a hole 1 inch from the left edge", form(edge="1 inch", place="from_one_edge")).refused
+    # and when the form calls it "each corner", the words are left over
+    for text in ["3 5 mm holes in a row", "a 5 mm hole 1 inch from the left edge"]:
+        order = check(text, form(size="5 mm", edge="1 inch", depth="through", place="each_corner"))
+        assert {"words", "place"} <= set(keys(order)), text
+
+
+def test_answers():
+    order = check("a hole of 5 mm and 9 mm in the middle", form(place="middle"))
+    five, nine = order.spare
+    assert "width of the hole" in next(q for q in order.questions() if q.key == "number").choices
+    order = order.with_role(five, "size").with_role(nine, None).without_unused().with_size("depth", 3)
+    assert order.ready and (order.size, order.depth) == (5, 3)
+    for bad in (0, -1, float("nan"), float("inf"), "5"):
+        with pytest.raises(ValueError):
+            order.with_size("size", bad)
+    with pytest.raises(ValueError):
+        order.with_size("edge", THROUGH)
+    with pytest.raises(ValueError):
+        order.with_size("place", 5)
+
+
+# ---- Whatever the AI answers ---------------------------------------------------------------------------------------------------------------
+
+SENTENCES = {
+    "add a 5 mm hole in each corner, 8 mm from the edges, 12 mm deep": (5, 12, 8, "each_corner", ""),
+    "8 mm holes in the corners, 5 mm from the edges": (8, None, 5, "each_corner", ""),
+    "15 mm hole in the middle of the top, 5 mm deep": (15, 5, None, "middle", "top"),
+    "a hole in the middle of the left side, all the way through": (None, THROUGH, None, "middle", "left"),
+    "M3 hole here, 20 deep": (3.4, 20, None, "here", ""),
+    "a hole for an M4 screw in every corner except one": (4.5, None, None, "each_corner", ""),
+}
+
+
+@pytest.mark.parametrize("text", SENTENCES)
+def test_no_answer_of_the_ai_can_make_a_wrong_hole(text):
+    """Every mix of sizes, places and sides, right or wrong: an order without questions is always the one that was typed."""
+    size, depth, edge, place, side = SENTENCES[text]
+    sizes = ["not said", "5 mm", "8 mm", "15 mm", "12 mm", "4 mm", "M3", "M4", "20", "through"]
+    ready = 0
+    for s, d, e, p in itertools.product(sizes, sizes, sizes, ["not_said", *Place]):
+        for where in ("not_said", *SIDES):
+            order = check(text, form(size=s, depth=d, edge=e, place=p, side=where))
+            for got, right in ((order.size, size), (order.depth, depth), (order.edge, edge)):
+                assert got is None or got == right, (s, d, e, p, where, order)
+            assert order.place in (None, place) and order.side in ("", side)
+            if order.ready:
+                ready += 1
+                assert (order.size, order.depth, order.place, order.side) == (size, depth, place, side)
+    assert ready or None in (size, depth) or "except" in text
+
+
+def test_nonsense_never_breaks_it():
+    rng = random.Random(3)
+    bits = ["5", "mm", "1/4", '"', "M3", "m", "hole", "holes", "in", "each", "corner", "½", "and", "half", "an", "inch", "x", "#", "-", ",", "not", "through", "ø", "5,5", "teh", "", "🙂", "\n"]
+    for _ in range(4000):
+        text = rng.choice([" ", ""]).join(rng.choices(bits, k=rng.randrange(0, 9)))
+        order = check(text, {k: rng.choice([*bits, None, [], 5, "each_corner", "hole"]) for k in form()}, rng.choice(["mm", "in", ""]))
+        order.questions()
+        tokens = split(text, "mm", KNOWN)
+        assert all(0 <= t.start < t.end <= len(text) for t in tokens) and all(a.end <= b.start for a, b in itertools.pairwise(tokens))
+    for bad in (None, {}, {"action": None}, {"action": ["hole"]}):
+        assert check("a hole", bad).refused  # type: ignore[arg-type]
+
+
+def test_typing_mistakes():
+    def read(text):
+        return [t.name for t in split(text, "mm", KNOWN, LITTLE) if isinstance(t, Word)]
+
+    assert read("teh hoels thru form edgse conrer middel deap Center") == "the holes through from edges corner middle deep middle".split()
+    for word in ["slot", "wide", "side", "lid", "expect", "bottle", "shaft", "and", "nut", "wall", "same", "thin", "plane"]:  # real words stay, and are asked about
+        assert read(word) == [word]
+    order = check("a 5 mm hole in the middle of the wall, through", form(size="5 mm", depth="through", place="middle"))
+    assert left_over(order) == ["wall"]  # it was read as "will", and nobody was told
+
+
+def test_the_kernel_does_not_know_the_helper_and_the_helper_no_window():
+    root = Path(__file__).resolve().parent.parent
+    for folder, banned in {"cad_core": {"assistant"}, "print_export": {"assistant"}, "assistant": {"ui_desktop", "PySide6", "vtk", "vtkmodules"}}.items():
+        for file in (root / folder).rglob("*.py"):
+            for node in ast.walk(ast.parse(file.read_text(encoding="utf-8"))):
+                names = [a.name for a in node.names] if isinstance(node, ast.Import) else [node.module or ""] if isinstance(node, ast.ImportFrom) else []
+                assert not {n.split(".")[0] for n in names} & banned, file

@@ -28,7 +28,7 @@ cad3dprint = "ui_desktop.app:main"
 cad3dprint-export-sample = "scripts.generate_test_part:main"
 
 [tool.setuptools.packages.find]
-include = ["cad_core*", "print_export*", "ui_desktop*", "sketch_ingest*", "scripts*"]
+include = ["cad_core*", "print_export*", "ui_desktop*", "sketch_ingest*", "assistant*", "scripts*"]
 
 [tool.setuptools.package-data]
 cad_core = ["fonts/*"]
