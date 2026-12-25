@@ -177,7 +177,8 @@ def _check(sentence: str, unit: str) -> EdgeOrder:
     if cut:  # that is how it is made
         used[cut[0]] = "at 45 degrees"
         left.remove(cut[0])
-    if len(left) == 1 and _may_be_the_size(tokens, names, left[0]):
+    angle = kind == CHAMFER and len(left) == 1 and tokens[left[0]].text == "45"  # with nothing behind it: rather degrees than mm
+    if len(left) == 1 and not angle and _may_be_the_size(tokens, names, left[0]):
         number: Number = tokens[left[0]]  # type: ignore[assignment]
         used[left[0]] = ROLE[kind]
         if number.choices:
@@ -264,6 +265,14 @@ def _next(names: list[str], i: int) -> str:
     return names[i + 1] if i + 1 < len(names) else ""
 
 
+def _is_a_side(names: list[str], i: int) -> bool:
+    """ "the right", "back edges", "left and right edges". Not "right now" or "put it back"."""
+    if names[i] not in ("right", "back"):
+        return True
+    joined = _next(names, i) in ("and", ",") and bool(side_of(_next(names, i + 1)))
+    return _next(names, i) in _EDGE | _FACE or joined or i > 0 and names[i - 1] in ("the", "on", "around")
+
+
 def _around(names: list[str], sides: list[int], used: dict[int, str], inner: bool | None) -> tuple[Which | None, tuple[str, ...], bool, bool | None]:
     """ "the top edges", "the top and bottom edges" and "the top left edge", where the two meet."""
     names_of = tuple(dict.fromkeys(side_of(names[i]) for i in sides))
@@ -272,7 +281,7 @@ def _around(names: list[str], sides: list[int], used: dict[int, str], inner: boo
         between = [n for n in names[a + 1 : b] if n not in _FILLER | _EDGE | _FACE]
         joined &= between == ["and"]
     meet = len(sides) == 2 and sides[1] == sides[0] + 1 and names[sides[1] + 1 : sides[1] + 2] == ["edge"] and len(names_of) == 2
-    if len(sides) > 1 and not joined and not meet:
+    if len(sides) > 1 and not joined and not meet or not all(meet or _is_a_side(names, i) for i in sides):
         return None, (), False, None
     for a, b in zip(sides, sides[1:]):
         used |= {i: "" for i in range(a, b) if names[i] == "and"}

@@ -107,6 +107,19 @@ def test_a_number_that_may_be_something_else_is_no_size(text):
     assert order.size is None and "size" in keys(order) and "number" in keys(order)
 
 
+def test_45_alone_is_more_likely_an_angle():
+    order = said("chamfer all edges 45")
+    assert order.size is None and {"number", "size"} <= set(keys(order))
+    assert said("chamfer all edges 45 mm").size == 45 and said("round all edges 45").size == 45
+
+
+@pytest.mark.parametrize("text", ["round all edges right now 2 mm", "put it back and round all edges 2 mm", "round all edges 2 mm right away"])
+def test_right_and_back_are_not_always_a_side(text):
+    order = said(text)
+    order = order.choose(order.questions()[0], 0)
+    assert order.sides == () and order.which is None
+
+
 def test_a_spare_number_can_be_the_size_or_be_left_out():
     order = said("round all edges 2 mm, 3 mm")
     first = next(q for q in order.questions() if q.key == "number")
