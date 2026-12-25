@@ -1,7 +1,7 @@
 # AI helper: type what should change, and see it before it happens
 
-**State (2026-12-24): the owner has said yes to the first version (holes only), with the line always at the top. Step 1 is built (`assistant/`, `tests/test_helper_order.py`); nothing shows in the
-program yet. Step 2 is begun and **not through its gate** (see "Step 2 so far"); it also needs the owner's own ten sentences. A fresh subagent has challenged the plan; its points are worked in.**
+**State (2026-12-24): the first version (holes only) is built, steps 1 to 6, on the branch `ui-polish`. Now it is the owner's turn: click test N in `docs/CLICK_TESTS.md`.** Still open: the owner's
+ten sentences on both models (waiting for the corrected reading). Nothing new is built until the owner has answered.
 
 ## What the owner gets
 A line to type in, for example "add a 5 mm hole in each corner". Then:
@@ -102,6 +102,15 @@ Made-up sentences (`tests/helper_sentences.py`), asked with `scripts/try_helper.
 - Known, and left: "5 mm hole through both walls" asks about "both walls"; "deep hole, 30 mm" asks about "deep"; a tiny hole "..., 1 mm" at the end is sometimes asked about.
 - A sentence takes 0.2 to 0.4 s. Not tried: without a graphics card, and the 2B model (not downloaded).
 - **The owner's ten sentences** are in a private note that only the local 8B model has read. They are tested exactly as typed once the owner has corrected the reading, and nothing is tuned to them.
+
+## How it was built (steps 3 to 6, 2026-12-24)
+- `cad_core/modeling/face_outline.py` finds the corners, the middle and the side; `assistant/places.py` turns an order into points or a question; `assistant/engine.py` runs the model;
+  `ui_desktop/helper_card.py` is the line and the card; `ui_desktop/helper_mode.py` joins them and opens the Hole panel.
+- **When no side is typed or clicked, it is the top**, if only one flat face looks up; the card and the panel say so.
+- **Enter:** when the panel opens, the focus stays in the line, where Enter does nothing now. In the panel and the view an Enter counts only after one second, and never while the key is held down.
+- The model stops after 5 idle minutes. When a drawing is read, the helper's model is stopped first (`LlamaServerManager(gives_way=True)`); while one is being read, the helper says so.
+- The line is always there, but for one case: a sketch is open in a window lower than 600 pixels, where there is no room for both and the line can do nothing.
+- Tried in the real program with the real 8B model, real keys and mouse clicks: 4.3 s for the first sentence, about 1.3 s for the next ones (another program was using all processor cores).
 
 ## Steps, one commit each, with tests
 1. The form and its checks (rules 1 and 2, the table of sizes), without model and window.

@@ -1,7 +1,7 @@
 # Open click tests (start here)
 
-Last updated 2026-12-24. Parts D, F and G were good. Open, in this order: M (the printer list), L (the new layout), K (moving the view, clicking, tips), J (the new look), H (Lay
-Flat), I (Move / Rotate), then the older A, B, C and E. The test copy has all of it except M: it has to be moved first, which needs your OK. Start it with:
+Last updated 2026-12-24. Parts D, F and G were good. Open, in this order: **N (the AI helper)**, M (the printer list), L (the new layout), K (moving the view, clicking, tips), J (the new
+look), H (Lay Flat), I (Move / Rotate), then the older A, B, C and E. The test copy has all of it except N: it has to be moved first, which needs your OK. Start it with:
 
     cd ~/Projects/CAD3DPrint/.claude/worktrees/test && ../../../.venv/bin/python -m ui_desktop.app
 
@@ -114,3 +114,11 @@ Report what is wrong by its letter and step, for example "B3: ...". Older hand t
 4. Choose **Custom size**, set the bed to Round and type a size. **View > Show on the Printer Bed** shows a round bed. Click **Add to My Printers...** and give it a name; then try
    **Rename...** and **Delete...**.
 5. Choose your own printer, tick **My default printer**, choose another one, close the program and open it again: yours is chosen. Which words did you not understand?
+
+## N. AI helper: holes from a sentence (new, about 5 minutes)
+1. Make a plate (Sketch, a rectangle, Extrude). Type in the line at the top: **add a 5 mm hole in each corner**, and press Enter. The first time it asks whether to switch the AI on: read it,
+   then click **Switch It On**. A card shows what it understood and asks how deep and how far from the edges. Do the four corners light up?
+2. Answer on the card and press Enter **twice, quickly**. The Hole panel opens with four holes on the part, and nothing may be made yet. Then click OK. Ctrl+Z takes all four back in one step.
+3. Type **drill a 3 mm hole here, 4 mm deep**, press Enter and click a place on the part. Is the hole where you clicked?
+4. Type **3 holes in a row**, then **round the edges**. It must say plainly that it can't do that yet, and which tool does it.
+5. Now type three wishes for holes your own way, typing mistakes included. Tell me the sentence each time it made something else than you meant, or asked something silly.

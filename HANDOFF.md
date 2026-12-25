@@ -7,7 +7,7 @@ state, the code map, known issues and the roadmap.
 
 ## 0. Cold-start checklist
 1. Read `GEMINI.md` (hard rules) and this file.
-2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`10965 passed`** expected (~7.7k of them are the generated click matrix).
+2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`11067 passed`** expected (~7.7k of them are the generated click matrix).
    The generated sets (`test_sketch_click_matrix`, `test_sketch_random_actions`) carry the `slow` marker:
    `-m "not slow"` gives a quick check while iterating (814 tests, 7688 deselected), but the full `pytest -v` is what must pass before a commit.
    In one process the full run takes about 45 minutes, because every window a test leaves open slows the next ones. One process per
@@ -34,7 +34,7 @@ state, the code map, known issues and the roadmap.
    after `674f6b5`, but `print-tools` contains all of it. `print-tools` and `ui-polish` were pushed as backups on 2026-12-24 with the
    owner's OK. **Rule for pushes (owner, 2026-12-24): sizes that are already public on GitHub do not need the owner's OK again. Only photos, private files or new
    sizes from their sketches do.** Check every unpushed commit for those first. Pushing itself still needs the owner's word; normal push only, never `main`. See what is still
-   local with `git log --oneline ui-polish --not --remotes=origin`. **First comes what the owner reports from `docs/CLICK_TESTS.md`** (parts H to M are open), fixed before
+   local with `git log --oneline ui-polish --not --remotes=origin`. **First comes what the owner reports from `docs/CLICK_TESTS.md`** (parts H to N are open), fixed before
    anything new. **Text and threads are built and reviewed too** (`docs/PRINT_TOOLS_PLAN.md` parts 2 and 3).
    **Lay Flat and Move / Rotate are built and reviewed** (2026-12-24, parts 4 and 5 of that plan; click tests H and I are open). The owner's click tests of parts D, F and G
    were good. **UI polish: the basics are built** on `ui-polish` (orbit, zoom, gliding, view cube; nothing cut off; light and colors; one style, plain words), criticized by a fresh
@@ -52,7 +52,9 @@ state, the code map, known issues and the roadmap.
    a real graphics card, the owner's screen, a part with very many triangles in this layout. For tests with a real mouse: in Xvfb here the mouse stays inside 1280 x 1024
    pixels, however big the screen was asked for; move the window so that the target is in there.
    **The printer list is built and reviewed (2026-12-24):** 52 printers by name, any size, round beds, own printers, a default, nozzle and limits, and by how much a part is too big. Rules, sources and
-   what the review changed: `docs/PRINT_TOOLS_PLAN.md` part 6. Click test M is open. **AI helper (`docs/AI_HELPER_PLAN.md`): the owner said yes to holes only, line always at the top.** Step 1 (`assistant/words.py`, `order.py`) is built; step 2 (`question.py`, `tests/helper_sentences.py`) got 85% / 83% on unseen sentences, the gate is 90%. Next: fix the needless questions listed in the plan, then try the owner's own ten sentences (never write them for the owner), then step 3. Nothing is
+   what the review changed: `docs/PRINT_TOOLS_PLAN.md` part 6. Click test M is open. **AI helper (`docs/AI_HELPER_PLAN.md`): the first version (holes only) is built**, steps 1 to 6: a line at the top, a card, the filled-in Hole panel. No wrong hole in 190 made-up sentences on
+   both models. Click test N is open; nothing new before the owner's answer. The owner's ten sentences are in a private photo (`10Holes*`, git-ignored; only the local model reads it) and are tested as typed
+   once the owner has corrected the reading; never tune to them. Rows and holes from one edge come after the click test. Nothing is
    **merged into `main`**; merging needs the owner's OK. The main project folder
    is still on the older `holes-and-edges`. The worktree has no venv of its own: run `../../../.venv/bin/python` from there.
    - **Test copy:** the owner runs the app only from `.claude/worktrees/test` (detached; start:
@@ -70,8 +72,8 @@ state, the code map, known issues and the roadmap.
      - **5: built and reviewed** on the branch `named-sizes`, pushed as a backup (`docs/NAMED_SIZES_PLAN.md`). The click test is open;
        the state of each step is at the top of the plan.
      - **The owner's first click test** is worked in (`c781a68`, §1). The retest is open.
-     - **Test copy:** moved to the newest `ui-polish` on 2026-12-24 with the owner's OK. It has everything of click tests A to L, not M (the printer list). Ask the owner before moving it again.
-   - **Waiting for the owner:** ten sentences in the owner's own words for the AI helper, whether rows and holes from one edge come before the click test, the OK to move the test copy, and the click tests in `docs/CLICK_TESTS.md` (M the printer list, L the new layout, K moving the view, clicking and tips, J the new look, H Lay Flat, I Move / Rotate; then the older A bracket and rim, B Sizes panel, C names and formulas, E what the review changed), and the rest of the hand test in
+     - **Test copy:** at `f7d8bb5` (moved on 2026-12-24 with the owner's OK): everything of click tests A to M, not N (the AI helper). Ask the owner before moving it again.
+   - **Waiting for the owner:** which words of the ten sentences were misread, the OK to move the test copy, and the click tests in `docs/CLICK_TESTS.md` (N the AI helper, M the printer list, L the new layout, K moving the view, clicking and tips, J the new look, H Lay Flat, I Move / Rotate; then the older A bracket and rim, B Sizes panel, C names and formulas, E what the review changed), and the rest of the hand test in
      `docs/OVERNIGHT.md` (parts A to E). Fix what is reported there first.
    - What the local model read on the owner's sketches is in `Sketch Pics/solid_reading_results.md` in the main project folder (git-ignored, text only).
      No real sizes go into the public repo.
