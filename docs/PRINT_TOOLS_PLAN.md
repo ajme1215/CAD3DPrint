@@ -141,3 +141,41 @@ Feature History: double-click to edit it, tick it off, delete it, undo it.
   hole; a thread on a body that was moved and then joined; a damaged file now says so.
 - Left: (a) when a kept body was joined to another one (`keep_tool`, only possible by hand in the file), a Move of one loses the links of the other; (b) each step of the live
   preview takes about a second on a part with a 100 mm M30 thread.
+
+
+## 6. Printers by name (built 2026-12-24, branch `ui-polish`)
+**What the owner gets:** at the top of the Printing panel a list **Printer:** with 52 models of Bambu Lab, Prusa, Creality, Elegoo and Anycubic, "Custom size" and the
+owner's own printers. Choosing one fills in its size, and a part that was checked is checked again. **Size, Nozzle and Limits...** opens the rest.
+
+**Rules**
+1. The size of a printer from the list cannot be changed; **Add to My Printers...** makes a copy with a name, whose size can. "Custom size" keeps what was typed there.
+2. Everything is remembered for each printer on this computer (`QSettings`, one entry per printer), never in the project. The program never looks anything up online; only a click
+   on the name of the maker opens its page in the browser.
+3. The program starts with the default printer, or without one with the printer used last. Limits typed before there was a list are the custom size now.
+4. A nozzle fills in the thinnest wall (two lines: 2 x the nozzle) and the smallest hole (0.5 mm + 2.5 x the nozzle). With 0.4 mm that is 0.8 and 1.5 mm, as before. The
+   rule for holes is a rule of thumb, not measured. Both can be changed; one that was typed stays when the nozzle changes. **Use Suggested Limits** takes both back.
+5. A round bed: the smallest circle around the part, seen from above, must fit on it.
+6. Too big: first every whole degree is tried, then closely between them, and the part is laid on up to 40 of its flat sides. What is said is the turn that misses by the
+   least, rounded up to 0.1 mm, and also another side when the part misses by less there.
+7. The mouse wheel scrolls the panel and never changes the printer or a box that is not in use.
+
+**Where the sizes come from:** each printer in `print_export/printers.py` has the page or manual of its maker that was read on 2026-12-24 (`source`). What needed care:
+- Prusa MINI+: the help page (FAQ) of Prusa says 180 x 210 x 220, its product page 180 x 180 x 180. The product page is right.
+- Printers with two nozzles (Bambu Lab X2D, H2D, H2C): the room for one nozzle; the note in the panel gives the size for both.
+- Bambu Lab P1P, P1S, X1 Carbon: the slicer keeps 18 x 28 mm in the front left corner free. The line under the printer says so; the check does not count it.
+- Elegoo and Anycubic: their shops refuse automated reading, so their wikis and manuals were read.
+
+**Left out, because no page or manual of the maker could be read that gives the size in mm:** Anycubic Kobra 2 Max (its page only says 88 litres). Not looked for: older or rarer
+models, resin printers. "Custom size" takes any of them.
+
+**Code:** `print_export/printers.py` (list, suggestions), `too_big` in `print_export/print_checks.py`, `ui_desktop/printer_store.py` (what is saved), `ui_desktop/printer_box.py`
+(the panel). Tests: `tests/test_printers.py`, `tests/test_ui_printers.py`.
+**Not tried:** Windows, and the sizes on real printers.
+
+### What the review of the printer list changed (fresh subagent, 2026-12-24)
+- A part drawn at a slant was called too big "also on another side", right above "On another side it fits the printer". Now it is also laid on its flat sides.
+- The angle to turn was rounded, so it could say "about 0 degrees", or an angle at which the part was still over the edge by up to 0.3 mm. Now the angle it says is enough.
+- Two open windows wiped out what the other one had changed on the same printer. Another nozzle wiped out a limit that was typed. A size still being typed was not used by the check.
+- A damaged entry could stop the program from starting.
+- **Left as it is:** below 260 px the panel would be cut off by 14 px; the program does not let it get narrower than 324. About 74,000 random parts were compared with a slow, thorough search: no
+  wrong answer beyond 0.03 mm of the limit.

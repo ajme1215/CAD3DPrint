@@ -1,7 +1,7 @@
 # Open click tests (start here)
 
-Last updated 2026-12-24. Parts D, F and G were good. Open, in this order: L (the new layout), K (moving the view, clicking, tips), J (the new look), H (Lay Flat), I (Move / Rotate), then the
-older A, B, C and E. There is no test for a printer list: the program has none, only the boxes under "Your printer" in the Printing tab. The test copy has all of it. Start it with:
+Last updated 2026-12-24. Parts D, F and G were good. Open, in this order: M (the printer list), L (the new layout), K (moving the view, clicking, tips), J (the new look), H (Lay
+Flat), I (Move / Rotate), then the older A, B, C and E. The test copy has all of it except M: it has to be moved first, which needs your OK. Start it with:
 
     cd ~/Projects/CAD3DPrint/.claude/worktrees/test && ../../../.venv/bin/python -m ui_desktop.app
 
@@ -35,11 +35,11 @@ Report what is wrong by its letter and step, for example "B3: ...". Older hand t
 2. Click a row. Its place turns yellow, also when you look from the other side.
 3. Change a size in the **Sizes** tab. The rows and the red places go away, and the Printing tab asks you to check again.
 4. New part: a box of 40 x 30 x 20. Shell it with 0.6 mm and the top open. Check: one row, "only about 0.6 mm thick", with red dots on the walls.
-5. Under "Your printer" set Thinnest wall to 0.5. The row goes away and the panel says "Nothing found by these 4 checks". Click **Use Common Limits**: it is back.
+5. Click **Size, Nozzle and Limits...** and set Thinnest wall to 0.5. The row goes away and the panel says "Nothing found by these 4 checks". Click **Use Suggested Limits** (it was called "Use Common Limits"): it is back.
 6. New part: a plate of 300 x 300. Check: "Too big". Click the row: a yellow frame shows the room in the printer.
 7. Put a hole of 1 mm in any part. Check: "A round hole only 1 mm wide".
 8. Switch the units to inches and back. The rows change their numbers and stay.
-9. Type the real size of your printer. Close the program and open it again: it is still there.
+9. Choose your printer (part M). Close the program and open it again: it is still there.
 10. Check a part you know well. Is something missing, or listed although it prints fine? That is the most useful thing to report.
 
 ## E. Changed by the review
@@ -104,3 +104,13 @@ Report what is wrong by its letter and step, for example "B3: ...". Older hand t
 3. Click a face: the Inspector opens below the history. Click beside the part: it closes. The part must not jump. Then double-click a few steps in the history: each one opens.
 4. Click **On a Face**, choose the top of the part, draw a circle on it, finish, and click **Cut** (new): the shape is taken away, and the step is called "Cut 1".
 5. **View > Tools on Top** shows layout A with the same tools. Work with it a little, then click it again to come back to B. Which one do you want to keep?
+
+## M. Printer list (new, about 5 minutes)
+1. **Tools > Check for Printing**, then choose your printer in the list **Printer:** at the top. Is it there, and is the size right? Tell me each model you miss.
+2. New part: a plate of 300 x 250 x 40 mm. Check it for the **Bambu Lab A1**: "44 mm too wide", and it fits on another side. Choose the **A1 mini**: it is too big in
+   every way, and the row says by how much. A bar of 300 x 10 x 10 mm fits the A1 when it is turned.
+3. Click **Size, Nozzle and Limits...** and set the nozzle to 0.6: the thinnest wall and the smallest hole change. Type another wall and change the nozzle again: your wall stays.
+   **Use Suggested Limits** takes it back.
+4. Choose **Custom size**, set the bed to Round and type a size. **View > Show on the Printer Bed** shows a round bed. Click **Add to My Printers...** and give it a name; then try
+   **Rename...** and **Delete...**.
+5. Choose your own printer, tick **My default printer**, choose another one, close the program and open it again: yours is chosen. Which words did you not understand?
