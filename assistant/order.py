@@ -317,7 +317,8 @@ class Order:
             return self
         order = replace(self, rim_angle=head.csk_angle_deg) if self.rim == COUNTERSINK else self
         wide, deep = self._usual_head()
-        if offered or (self.rim_exact and self.rim_width is None and self.rim_depth is None and wide is not None):  # (a #12 has no usual recess)
+        sizes_left = any(n.is_size for n in self.spare)  # one of them may be a size of the head
+        if offered or (self.rim_exact and not sizes_left and self.rim_width is None and self.rim_depth is None and wide is not None):  # (a #12 has no usual recess)
             order = replace(order, rim_width=wide, rim_depth=self.rim_depth or deep)
         return order._with_head_note()
 
@@ -568,6 +569,8 @@ def check(sentence: str, form: Mapping[str, Any], unit: str = "mm") -> Order:
         marks=tuple(Mark(tokens[i].start, tokens[i].end, m) for i, m in sorted(used.items()) if m),
         notes=tuple(notes),
     )
+    if order.spacing == EVENLY and any(n.is_size for n in order.spare):  # "evenly spaced at 20 mm": the number may be the distance
+        order = replace(order, spacing=None)
     return order.with_head()
 
 
@@ -672,7 +675,8 @@ def _cue(tokens: list, i: int) -> str:
         return "other"
     one, two = name_at(tokens, i + 1), name_at(tokens, i + 2)
     before, further = name_at(tokens, i - 1), name_at(tokens, i - 2)
-    if one == "deep" and (two in RIM_NOUNS or two == "countersink") and name_at(tokens, i + 3) not in ("hole", "holes"):
+    own = before in ("a", "an", "the", "with", "and") or i > 0 and isinstance(tokens[i - 1], Number)  # else "a hole 9 mm deep, counterbored"
+    if own and one == "deep" and (two in RIM_NOUNS or two == "countersink") and name_at(tokens, i + 3) not in ("hole", "holes"):
         return "rim_depth"  # "a 6 mm deep recess"
     if one in ("deep", "depth") or (one == "in" and two == "depth") or (one == "down" and two != "from") or "depth" in (before, further if before in ("of", "is") else ""):
         return "depth"
@@ -688,7 +692,9 @@ def _cue(tokens: list, i: int) -> str:
         return "spacing"
     if one in RIM_WORDS and two not in ("hole", "holes"):
         return "rim_width"
-    if (before in RIM_NOUNS | {"countersink"} or before == "of" and further in RIM_NOUNS | {"countersink"}) and one not in ("hole", "holes"):
+    if one == "wide" and (two in RIM_NOUNS or two == "countersink") and name_at(tokens, i + 3) not in ("hole", "holes"):
+        return "rim_width"  # "a 9 mm wide countersink"
+    if not tokens[i].screw and (before in RIM_NOUNS | {"countersink"} or before == "of" and further in RIM_NOUNS | {"countersink"}) and one not in ("hole", "holes"):
         return "rim_width"  # "a counterbore of 9 mm", "with a counterbore 9 mm wide"
     if one in ("between", "radius", "thick", "high", "long") or before == "radius" or (further == "radius" and before in ("of", "is")):
         return "other"

@@ -24,6 +24,7 @@ from OCP.ShapeFix import ShapeFix_Face
 from OCP.TColgp import TColgp_Array1OfPnt
 from OCP.TopAbs import TopAbs_FACE, TopAbs_REVERSED
 from OCP.TopExp import TopExp_Explorer
+from OCP.TopTools import TopTools_ListOfShape
 from OCP.TopoDS import TopoDS, TopoDS_Edge, TopoDS_Face, TopoDS_Shape, TopoDS_Wire
 from OCP.gp import gp_Ax2, gp_Circ, gp_Dir, gp_Elips, gp_Pln, gp_Pnt, gp_Vec
 
@@ -75,14 +76,26 @@ def _point_in_polygon(pt: tuple[float, float], poly: list[tuple[float, float]]) 
     return inside
 
 
-def _just_inside(outline: Sequence[tuple[float, float]]) -> tuple[float, float]:
-    """A point a hair inside the outline, beside the middle of its first line."""
-    if _polygon_signed_area(list(outline)) < 0.0:
-        outline = outline[::-1]
-    (x0, y0), (x1, y1) = outline[0], next(p for p in outline[1:] if _dist2d(p, outline[0]) > 1e-9)
-    size = _dist2d((x0, y0), (x1, y1))
-    off = min(1e-4, 1e-3 * size) / size
-    return (x0 + x1) / 2 - off * (y1 - y0), (y0 + y1) / 2 + off * (x1 - x0)
+def _lies_in(inner: Sequence[tuple[float, float]], outer: Sequence[tuple[float, float]]) -> bool:
+    """Whether the outline ``inner`` lies in ``outer``. They may touch, and a curve comes as straight pieces, so it goes by most of the
+    places a hair inside each line of ``inner``."""
+    for axis in (0, 1):  # far apart: said quickly
+        a, b = [p[axis] for p in inner], [p[axis] for p in outer]
+        if max(a) < min(b) or min(a) > max(b):
+            return False
+    if _polygon_signed_area(list(inner)) < 0.0:
+        inner = inner[::-1]
+    yes = no = 0
+    for (x0, y0), (x1, y1) in zip(inner, [*inner[1:], inner[0]]):
+        size = math.hypot(x1 - x0, y1 - y0)
+        if size < 1e-9:
+            continue
+        off = min(1e-4, 1e-3 * size) / size
+        if _point_in_polygon(((x0 + x1) / 2 - off * (y1 - y0), (y0 + y1) / 2 + off * (x1 - x0)), list(outer)):
+            yes += 1
+        else:
+            no += 1
+    return yes > no
 
 
 def _sample_arc_2d(
@@ -255,44 +268,37 @@ def _chain_loops(segments: list[_2DEdgeSegment], tol: float = 1e-3) -> list[tupl
         else:
             remaining.append(seg)
 
-    while remaining:
-        seed = remaining.pop(0)
-        chain: list[tuple[_2DEdgeSegment, bool]] = [(seed, False)]  # (seg, reversed)
-        start_pt = seed.start_2d
-        curr_pt = seed.end_2d
-        curr_id = seed.end_id
-
-        progressed = True
-        while _dist2d(curr_pt, start_pt) > tol and progressed:
-            progressed = False
-            best_idx = -1
-            best_rev = False
-            # Where two outlines touch at a corner, the line that hangs on the same point goes on with this one
-            best_d = (True, tol)
-            for i, cand in enumerate(remaining):
-                d_fwd = (cand.start_id != curr_id, _dist2d(curr_pt, cand.start_2d))
-                d_rev = (cand.end_id != curr_id, _dist2d(curr_pt, cand.end_2d))
-                if d_fwd[1] <= tol and d_fwd <= best_d:
-                    best_d = d_fwd
-                    best_idx = i
-                    best_rev = False
-                if d_rev[1] <= tol and d_rev <= best_d:
-                    best_d = d_rev
-                    best_idx = i
-                    best_rev = True
-            if best_idx >= 0:
-                chosen = remaining.pop(best_idx)
-                chain.append((chosen, best_rev))
-                curr_pt = chosen.start_2d if best_rev else chosen.end_2d
-                curr_id = chosen.start_id if best_rev else chosen.end_id
-                progressed = True
-
-        if _dist2d(curr_pt, start_pt) > tol:
+    chain: list[tuple[_2DEdgeSegment, bool]] = []
+    closed: list[list[tuple[_2DEdgeSegment, bool]]] = []
+    while remaining or chain:
+        if not chain:
+            chain = [(remaining.pop(0), False)]
+        seg, rev = chain[-1]
+        curr_pt, curr_id = (seg.start_2d, seg.start_id) if rev else (seg.end_2d, seg.end_id)
+        # back at a corner it has passed: what lies between is an outline of its own (two shapes may touch in that corner)
+        back = next((k for k in range(len(chain) - 1, -1, -1) if _dist2d(curr_pt, chain[k][0].end_2d if chain[k][1] else chain[k][0].start_2d) <= tol), None)
+        if back is not None:
+            closed.append(chain[back:])
+            del chain[back:]
+            continue
+        near = [
+            ((pid != curr_id, _dist2d(curr_pt, p)), -i, r)
+            for i, cand in enumerate(remaining)
+            for r, pid, p in ((False, cand.start_id, cand.start_2d), (True, cand.end_id, cand.end_2d))
+            if _dist2d(curr_pt, p) <= tol
+        ]
+        if not near:
+            start_pt = chain[0][0].start_2d
             raise ValueError(
                 f"Sketch profile is not closed (gap of {_dist2d(curr_pt, start_pt):.4f} mm "
                 f"between {curr_pt} and {start_pt})"
             )
+        _d, i, r = min(near)
+        chain.append((remaining.pop(-i), r))
 
+    for chain in closed:
+        if len(chain) == 2 and all(len(c.sample_2d) == 2 for c, _rev in chain):
+            continue  # one line drawn twice: the side that two shapes share
         wb = BRepBuilderAPI_MakeWire()
         poly: list[tuple[float, float]] = []
         for seg, rev in chain:
@@ -344,10 +350,17 @@ def _cut_out(plane: gp_Pln, outer: TopoDS_Wire, holes: list[TopoDS_Wire], name: 
     """The face inside ``outer`` without the ``holes``, for holes that touch the rim or each other: those are no holes of a face."""
     shape: TopoDS_Shape = BRepBuilderAPI_MakeFace(plane, outer, True).Face()
     want = _face_area(shape)
+    body, tools = TopTools_ListOfShape(), TopTools_ListOfShape()
+    body.Append(shape)
     for wire in holes:
         hole = BRepBuilderAPI_MakeFace(plane, wire, True).Face()
         want -= _face_area(hole)
-        shape = BRepAlgoAPI_Cut(shape, hole).Shape()
+        tools.Append(hole)
+    cut = BRepAlgoAPI_Cut()
+    cut.SetArguments(body)
+    cut.SetTools(tools)
+    cut.Build()
+    shape = cut.Shape()
     explorer, faces = TopExp_Explorer(shape, TopAbs_FACE), []
     while explorer.More():
         faces.append(TopoDS.Face_s(explorer.Current()))
@@ -371,6 +384,8 @@ def sketch_to_faces(sketch: Sketch, plane: SketchPlane) -> list[TopoDS_Face]:
     if not loops:
         raise ValueError(f"Sketch '{sketch.name}' produced no closed loops")
 
+    # the same outline drawn twice counts once
+    loops = list({frozenset((round(x, 4), round(y, 4)) for x, y in poly): (wire, poly) for wire, poly in reversed(loops)}.values())[::-1]
     gp_plane = gp_Pln(plane.to_gp_ax3())
     touching = _refuse_crossing_loops(loops, gp_plane)
 
@@ -381,12 +396,11 @@ def sketch_to_faces(sketch: Sketch, plane: SketchPlane) -> list[TopoDS_Face]:
     depths = [0] * n_loops
 
     for i in range(n_loops):
-        test_pt = _just_inside(loops[i][1])  # not a point of the outline: that can lie on another one
         containing: list[int] = []
         for j in range(n_loops):
             if i == j or areas[j] <= areas[i]:
                 continue
-            if _point_in_polygon(test_pt, loops[j][1]):
+            if _lies_in(loops[i][1], loops[j][1]):
                 containing.append(j)
         depths[i] = len(containing)
         if containing:

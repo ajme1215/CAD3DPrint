@@ -12,7 +12,7 @@ from dataclasses import dataclass
 
 from cad_core.sketch.editor import entity_polyline
 from cad_core.sketch.solver import Sketch
-from cad_core.sketch.wire_builder import _just_inside, _point_in_polygon, _polygon_signed_area
+from cad_core.sketch.wire_builder import _lies_in, _point_in_polygon, _polygon_signed_area
 
 Point2 = tuple[float, float]
 Corner = tuple[int, int]
@@ -171,7 +171,7 @@ def closed_areas(sketch: Sketch) -> list[Area]:
     loops = [(ids, points if _polygon_signed_area(list(points)) > 0.0 else points[::-1]) for ids, points in loops]
     sizes = [abs(_polygon_signed_area(list(points))) for _ids, points in loops]
     around = [
-        [j for j, (_other, points) in enumerate(loops) if j != i and sizes[j] > sizes[i] and _point_in_polygon(_just_inside(loops[i][1]), list(points))]
+        [j for j, (_other, points) in enumerate(loops) if j != i and sizes[j] > sizes[i] and _lies_in(loops[i][1], points)]
         for i in range(len(loops))
     ]
     out = []
