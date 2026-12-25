@@ -11,10 +11,11 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
 
-from cad_core.modeling.hole_standards import SIZES
+from cad_core.modeling.hole_standards import SIZES, US_SIZES
 from sketch_ingest.size_text import UNIT_MM, size_text
 
 NUMBER_WORDS = {w: i for i, w in enumerate("one two three four five six seven eight nine ten eleven twelve".split(), 1)}
+SCREWS = SIZES + US_SIZES
 SCREW_WORDS = frozenset({"screw", "screws", "bolt", "bolts"})
 _ALIASES = {"thru": "through", "frm": "from", "hol": "hole", "ad": "add", "u": "you", "pls": "please", "plz": "please", "plese": "please", "pleas": "please", "center": "middle", "centre": "middle",
             "centered": "middle", "centred": "middle", "centers": "middle", "centres": "middle", "dia": "diameter", "ø": "diameter", "⌀": "diameter",
@@ -27,6 +28,7 @@ _VULGAR = {"½": 1 / 2, "¼": 1 / 4, "¾": 3 / 4, "⅛": 1 / 8, "⅜": 3 / 8, "�
 _NUM = "|".join(NUMBER_WORDS)
 _TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9])m\s?(?P<screw>\d+(?:[.,]\d+)?)(?![\d/]|[.,]\d|[a-wyz])"
+    r"|#\s?(?P<us>\d{1,2})(?:-\d\d)?(?![\d/-]|[.,]\d)"
     rf"|(?<![A-Za-z0-9])(?:(?P<whole_w>{_NUM}|\d+)\s+and\s+)?(?:(?P<top_w>an?|one|three|five|seven|[1357])\s+)?(?P<part>{'|'.join(_PARTS)})[\s-]+"
     rf"(?:of\s+)?(?:an?\s+)?(?P<part_unit>{_UNIT})"
     rf"|(?<![A-Za-z0-9])(?P<word>{_NUM}|an?)[\s-]+(?P<word_unit>{_UNIT})"
@@ -120,6 +122,10 @@ def _is_minus(text: str, at: int) -> bool:
 
 def _number(text: str, m: re.Match[str], unit: str) -> tuple[Number, int]:
     start, end = m.span()
+    if m["us"] and not re.search(r"\b(?:holes?|corners?|sides?|steps?)\s*$", text[:start], re.IGNORECASE):  # "hole #2" is the second hole
+        return Number(start, end, text[start:end], screw="#" + m["us"]), end
+    if m["us"]:
+        return Number(start, end, text[start:end]), end
     if m["screw"]:
         return Number(start, end, text[start:end], screw="M" + m["screw"].replace(",", ".")), end
     if m["thousands"]:
@@ -178,13 +184,22 @@ def name_at(tokens: list[Token], i: int) -> str:
 
 
 def _with_screws(tokens: list[Token]) -> list[Token]:
-    """A 5 mm screw is an M5 screw: it needs more room than a 5 mm hole. Of a 1/4" bolt or a #8 screw the helper does not know the hole."""
+    """A 5 mm screw is an M5 screw: it needs more room than a 5 mm hole."""
     out = list(tokens)
     for i, t in enumerate(tokens):
         if isinstance(t, Number) and not t.screw and name_at(tokens, i + 1) in SCREW_WORDS:
-            screw = f"M{t.mm:g}" if t.mm is not None and t.unit == "mm" and not t.choices else ""
-            out[i] = replace(t, mm=None, choices=(), screw=screw if screw in SIZES else "")
+            screw = as_screw(t)
+            out[i] = replace(t, mm=None, choices=(), screw=screw if screw in SCREWS else "")
     return out
+
+
+def as_screw(number: Number) -> str:
+    """The screw that a size stands for: "5 mm" is M5, 1/4" is a 1/4" screw; "" for others."""
+    if any(count for count, _mm in number.choices):
+        return ""  # "4 1/4 screws"
+    if any(mm is not None and abs(mm - 6.35) < 1e-9 for mm in (number.mm, *(mm for _count, mm in number.choices))):
+        return '1/4"'
+    return f"M{number.mm:g}" if number.mm is not None and number.unit == "mm" and not number.choices else ""
 
 
 _NOT_BEFORE_HOLES = frozenset("in on at of from for with to deep down and or , by".split())
@@ -202,9 +217,16 @@ def _with_counts(tokens: list[Token], unit: str) -> list[Token]:
             if not many:
                 sizes = tuple(c for c in t.choices if c[0] is None)
                 out[i] = replace(t, choices=sizes if len(sizes) > 1 else ())
-        elif isinstance(t, Number) and many and re.fullmatch(r"\d{1,3}", t.text):
+        elif isinstance(t, Number) and (many or _times(tokens, i)) and re.fullmatch(r"\d{1,3}", t.text):
             out[i] = replace(t, mm=None, count=int(t.text))
     return out
+
+
+def _times(tokens: list[Token], i: int) -> bool:
+    """ "holes x4", "for M4 screws x4", "x4 holes". Not "M4 x 12", which is a screw 12 mm long."""
+    if name_at(tokens, i - 1) not in ("x", "×"):
+        return False
+    return name_at(tokens, i - 2) in {"hole", "holes"} | SCREW_WORDS or name_at(tokens, i + 1) == "holes"
 
 
 def _one_hole(tokens: list[Token], i: int) -> bool:

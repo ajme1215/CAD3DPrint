@@ -11,13 +11,11 @@ from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLineEdit, QPushButton, QScrollArea, QVBoxLayout, QWidget
 
-from assistant.order import Order, Question
+from assistant.order import TYPED, Order, Question
 from ui_desktop.theme import DIM, GOOD, LINE, WARN, main_button
 from ui_desktop.window_layout import WholeLabel
 
 EXAMPLE = "Type what you want, for example: add a 5 mm hole in each corner"
-#: Questions that are answered by typing a size
-TYPED = ("size", "depth", "edge")
 
 
 class HelperLine(QWidget):
@@ -183,7 +181,7 @@ class HelperCard(QWidget):
         self._text(q.text, WARN if q.key in ("words", "face", "click") else "")
         if q.key in TYPED:
             box = QLineEdit(typed, self.rows)
-            box.setPlaceholderText("for example 5 mm")
+            box.setPlaceholderText("for example 3" if q.key == "how_many" else "for example 5 mm")
             box.returnPressed.connect(self._read_boxes)
             self.rows_box.addWidget(box)
             self.boxes[q.key] = box

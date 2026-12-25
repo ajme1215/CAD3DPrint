@@ -14,11 +14,11 @@ from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import QMessageBox, QToolBar, QWidget
 
 from assistant.engine import WARNING_TEXT, WARNING_TITLE, HelperCancelled, HelperEngine, HelperNoModel, HelperNotReady, HelperSwitch
-from assistant.order import ROLES, THROUGH, Order, Place, Question
+from assistant.order import EVENLY, ROLES, THROUGH, Order, Place, Question
 from assistant.places import Click, Found, find
 from assistant.words import said_size
 from cad_core.modeling.feature_edit import SolidFeatureSession
-from cad_core.modeling.features import ExtrudeExtent
+from cad_core.modeling.features import ExtrudeExtent, HoleType
 from cad_core.units import Unit
 from sketch_ingest.local_ai import QtSettingsAdapter
 from ui_desktop.crash_guard import log_handled_exception
@@ -249,7 +249,7 @@ class HelperModeMixin:
     def _helper_where(order: Order, found: Found) -> str:
         if found.face is None:
             return ""
-        what = {Place.EACH_CORNER: f"{len(found.lit)} corners of", Place.MIDDLE: "the middle of", Place.HERE: "where you clicked on"}[order.place]
+        what = {Place.EACH_CORNER: f"{len(found.lit)} corners of", Place.MIDDLE: "the middle of", Place.HERE: "where you clicked on", Place.ROW: "a row on", Place.FROM_ONE_EDGE: "on"}[order.place]
         return f"{what} {found.side} (lit in the view)"
 
     def _light_up_helper(self, found: Found) -> None:
@@ -360,6 +360,7 @@ class HelperModeMixin:
                 session.add_center_world(point)
             if len(session.centers_uv()) != len(found.centers):
                 raise ValueError("Two holes fall together")
+            session.set_fields(hole_type=(order.rim or HoleType.SIMPLE.value))
             if order.screw:
                 session.apply_preset(order.screw, "normal")
             else:
@@ -368,6 +369,10 @@ class HelperModeMixin:
                 session.set_fields(extent=ExtrudeExtent.THROUGH_ALL.value)
             else:
                 session.set_fields(extent=ExtrudeExtent.BLIND.value, depth=order.depth)
+            if order.rim == HoleType.COUNTERBORE.value:
+                session.set_fields(cbore_diameter=order.rim_width, cbore_depth=order.rim_depth)
+            elif order.rim:
+                session.set_fields(csk_diameter=order.rim_width, csk_angle=order.rim_angle)
         except Exception:
             log_handled_exception("The AI helper could not open the Hole panel")
             self._helper_says("the holes could not be placed (see the log). Use Hole and click the places.")
@@ -388,10 +393,12 @@ class HelperModeMixin:
     def _helper_sizes(order: Order) -> list[str]:
         """Which words became which size, so that a wrong one is seen before OK."""
         out = []
-        for field, mm in (("size", order.size), ("depth", order.depth), ("edge", order.edge)):
-            meaning = "all the way through" if mm == THROUGH else ROLES[field]
+        sizes = [(ROLES[f], getattr(order, f)) for f in ("size", "depth", "spacing", "rim_width", "rim_depth")]
+        edges = [(f"distance from the {of} edge" if of else ROLES["edge"], mm) for of, mm in ((order.edge_of, order.edge), (order.edge2_of, order.edge2))]
+        for role, mm in sizes + edges:
+            meaning = "all the way through" if mm == THROUGH else role
             words = " ".join(order.sentence[m.start : m.end] for m in order.marks if m.meaning == meaning)
-            if words and mm is not None:
+            if words and mm is not None and mm != EVENLY:
                 out.append(f'"{words}": {meaning}' + ("" if mm == THROUGH else f", {said_size(float(mm), order.unit)}"))
         return out
 

@@ -49,7 +49,7 @@ def test_a_size_is_read_with_its_unit(text, unit, mm):
     assert number.mm == pytest.approx(mm) and not number.choices and (number.start, number.end) == (0, len(text))
 
 
-@pytest.mark.parametrize("text", ["0 mm", "1,000 mm", "90 degrees", "5 m", "5 feet", "-5 mm", "#8", "9" * 400])
+@pytest.mark.parametrize("text", ["0 mm", "1,000 mm", "90 degrees", "5 m", "5 feet", "-5 mm", "hole #8", "9" * 400])
 def test_a_number_that_is_no_size(text):
     assert not any(n.is_size for n in numbers(text))
 
@@ -74,7 +74,7 @@ def test_a_screw_needs_more_room_than_its_own_width():
     assert check("M3 hole", form(size="M3")).size == 3.4 and check("m2.5 hole", form(size="M2.5")).screw == "M2.5"
     order = check("a hole for an M10 bolt", form(size="M10"))
     assert "M2 to M8" in order.refused and not order.ready and order.questions() == []
-    for text, size in [('hole for a 1/4" bolt', '1/4"'), ("hole for a #8 screw", "8"), ("hole for a 7 mm screw", "7 mm")]:
+    for text, size in [('hole for a 5/16" bolt', '5/16"'), ("hole for a 7 mm screw", "7 mm")]:
         order = check(text, form(size=size))
         assert order.size is None and {"number", "size"} <= set(keys(order)), text
 
@@ -124,7 +124,7 @@ def test_two_ways_to_read_it_are_asked():
     "text, left",
     [
         ("a 5 mm hole in each corner except the front left", ["except the front left"]),
-        ("5 mm countersunk holes in each corner", ["countersunk"]),
+        ("5 mm tapped holes in each corner", ["tapped"]),
         ("a 5 mm hole in each corner and round the top edges", ["and round the top edges"]),
         ("a 5 mm hole in each corner, not the back ones", ["not the back ones"]),
         ("only a 5 mm hole in each corner", ["only"]),
@@ -198,7 +198,7 @@ def test_a_place_and_a_side_need_their_words():
 
 def test_not_through_is_no_through():
     order = check("holes in each corner, 5 mm, not through", form(size="5 mm", depth="through", place="each_corner"))
-    assert order.depth is None and {"words", "depth"} <= set(keys(order))
+    assert order.depth is None and order.blind and keys(order) == ["depth", "edge"]
     order = check("holes in each corner, 5 mm, not through, 8 mm deep", form(size="5 mm", depth="8 mm", place="each_corner"))
     assert order.depth == 8 and keys(order) == ["edge"]
     assert check("a 5 mm hole in the middle", form(size="5 mm", depth="through", place="middle")).depth is None
@@ -252,16 +252,18 @@ def test_what_it_cannot_do_it_says(action):
     assert order.refused and not order.ready and order.questions() == [] and order.marks == ()
 
 
-def test_a_row_and_a_place_from_one_edge_are_refused_with_the_way_by_hand():
-    assert "in a row" in check("3 holes in a row, 20 mm apart", form(place="row")).refused
-    assert "from one edge" in check("a hole 1 inch from the left edge", form(edge="1 inch", place="from_one_edge")).refused
-    assert "Pattern" in check("3 holes in a row, 20 mm apart", form(place="row")).refused
-    assert "Sketch on Face" in check("a hole 1 inch from the left edge", form(edge="1 inch", place="from_one_edge")).refused
-    # also when the form calls it "each corner"
-    for text in ["3 5 mm holes in a row", "a 5 mm hole 1 inch from the left edge", "hole 10 mm in from the front and 20 mm from the right side", "holes 20 mm apart", "a grid of 5 mm holes"]:
-        assert any(w in check(text, form(size="5 mm", edge="1 inch", depth="through", place="each_corner")).refused for w in ("in a row", "from one edge")), text
+def test_rows_and_named_edges_are_known_by_their_words():
+    """Also when the form calls it "each corner"."""
+    for text, place in [
+        ("3 5 mm holes in a row", Place.ROW), ("holes 20 mm apart", Place.ROW), ("a 5 mm hole 1 inch from the left edge", Place.FROM_ONE_EDGE),
+        ("hole 10 mm in from the front and 20 mm from the right side", Place.FROM_ONE_EDGE),
+    ]:  # fmt: skip
+        order = check(text, form(size="5 mm", edge="1 inch", depth="through", place="each_corner"))
+        assert order.place is place and not order.ready, text
+    assert "Linear Pattern" in check("a grid of 5 mm holes", form(size="5 mm", place="each_corner")).refused
     for text in ["a 5 mm hole in the middle of the front, 8 mm deep", "5 mm holes on the left side in each corner, 3 mm from the edges", "a 5 mm hole in line with the rest"]:
-        assert not check(text, form(size="5 mm")).refused, text
+        order = check(text, form(size="5 mm"))
+        assert not order.refused and order.place is None, text
 
 
 # -- found by the review of 2026-12-24: each of these made a wrong hole without a question. The forms are what the real models answered --
@@ -309,7 +311,7 @@ def test_what_is_not_clear_is_asked(sentence, answers, field, key):
     assert not field or getattr(order, field) is None
 
 
-def test_from_one_edge_is_refused():
+def test_corners_from_one_edge_are_refused():
     order = check("5 mm holes in the corners, 10 mm from one edge, through", form(size="5 mm", depth="through", edge="10 mm", place=C))
     assert "from one edge" in order.refused
 

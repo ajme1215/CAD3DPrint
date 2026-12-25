@@ -23,7 +23,8 @@ import ui_desktop.helper_mode as helper_mode
 from assistant.engine import HelperCancelled, HelperNoModel, HelperNotReady, HelperSwitch
 from assistant.order import check
 from cad_core import PartDocument
-from cad_core.modeling.features import ExtrudeExtent, HoleFeature
+from cad_core.modeling.features import ExtrudeExtent, HoleFeature, HoleType
+from cad_core.modeling.hole_standards import hole_preset
 from cad_core.units import Unit
 from sketch_ingest.local_ai import LocalAiSettingsManager, QtSettingsAdapter
 from tests.test_helper_order import form
@@ -42,7 +43,12 @@ FORMS = {
     "a 4 mm hole here 3 mm deep": form(size="4 mm", depth="3 mm", place="here"),
     "an M3 hole in the middle, through": form(size="M3", depth="through", place="middle"),
     "round the edges": form(action="round_edges"),
-    "3 holes in a row, 20 mm apart": form(place="row"),
+    "3 holes in a row": form(place="row"),
+    "a grid of 5 mm holes": form(size="5 mm", place="row"),
+    "a 4 mm hole 10 mm from the left edge, through": form(size="4 mm", depth="through", edge="10 mm", place="from_one_edge"),
+    "a counterbored hole for a #8 screw in the middle, through": form(size="#8", depth="through", place="middle"),
+    "a countersunk hole for a #8 screw in the middle, 8 mm deep": form(size="#8", depth="8 mm", place="middle"),
+    "a counterbored 4 mm hole in the middle, 8 mm deep": form(size="4 mm", depth="8 mm", place="middle"),
     'a 1/4" hole in the middle, through': form(size='1/4"', depth="through", place="middle"),
 }
 
@@ -203,6 +209,66 @@ def test_two_quick_enters_in_the_last_box_of_the_card(win):
     assert win.sketch_state == "feature" and not holes(win) and win.feature_session.feature.depth.mm == 4
 
 
+# -- rows, edges and room for the screw head --------------------------------------------------------------------------------------------
+
+
+def test_a_row_from_the_card_to_undo(win):
+    before = win.document.to_dict()
+    say(win, "3 holes in a row")
+    assert list(win.helper_card.boxes) == ["size", "depth", "spacing"] and "Which way does the row run?" in said(win)
+    win.helper_card.buttons["along"][0].click()
+    type_in(win, "size", "4", enter=False)
+    type_in(win, "depth", "3", enter=False)
+    win.helper_card.buttons["spacing"][0].click()  # evenly; what stands in the boxes is kept
+    assert win.sketch_state == "feature" and centers(win) == [(10, 10, 10), (20, 10, 10), (30, 10, 10)]
+    note = win._panel_note(win.feature_session)
+    assert "10 mm from middle to middle" in note and "through the middle of the side" in note
+    win.commit_solid_feature()
+    assert win.doc_history.undo_label == "Helper: 3 holes, 4 mm" and win._last_build.metrics.volume_mm3 == pytest.approx(8000 - 3 * np.pi * 4 * 3, rel=1e-6)
+    win.undo()
+    assert win.document.to_dict() == before
+
+
+def test_a_hole_from_an_edge(win):
+    say(win, "a 4 mm hole 10 mm from the left edge, through")
+    assert [b.text() for b in win.helper_card.buttons["other_edge"]] == ["In the middle", "From the front edge", "From the back edge"]
+    win.helper_card.buttons["other_edge"][2].click()
+    type_in(win, "edge2", "6")
+    assert centers(win) == [(10, 14, 10)] and '"10 mm from left edge": distance from the left edge, 10 mm' in win._panel_note(win.feature_session)
+
+
+def test_a_recess_for_a_us_screw(win):
+    say(win, "a counterbored hole for a #8 screw in the middle, through")
+    f, p = win.feature_session.feature, hole_preset("#8", "normal")
+    assert (f.hole_type, f.diameter.mm, f.cbore_diameter.mm, f.cbore_depth.mm) == (HoleType.COUNTERBORE, p.diameter_mm, p.cbore_diameter_mm, p.cbore_depth_mm)
+    assert win.feature_session.preset_state() == ("#8", "normal") and "socket head #8" in win._panel_note(win.feature_session)
+    assert win.feature_panel.cmb_size.currentText() == "#8" and win.feature_panel.hole_spins["cbore_depth"].isVisibleTo(win.feature_panel)
+    win.commit_solid_feature()
+    gone = np.pi / 4 * (p.cbore_diameter_mm**2 * p.cbore_depth_mm + p.diameter_mm**2 * (10 - p.cbore_depth_mm))
+    assert win._last_build.metrics.volume_mm3 == pytest.approx(8000 - gone, rel=1e-6)
+    again = PartDocument.from_dict(win.document.to_dict())
+    assert again.rebuild().metrics.volume_mm3 == pytest.approx(8000 - gone, rel=1e-6)
+
+
+def test_a_slanted_rim_for_a_us_screw_is_82_degrees(win):
+    say(win, "a countersunk hole for a #8 screw in the middle, 8 mm deep")
+    f, p = win.feature_session.feature, hole_preset("#8", "normal")
+    assert (f.hole_type, f.csk_diameter.mm, f.csk_angle.degrees, f.depth.mm) == (HoleType.COUNTERSINK, p.csk_diameter_mm, 82, 8)
+    assert f.extent == ExtrudeExtent.BLIND
+
+
+def test_a_recess_with_typed_sizes(win):
+    say(win, "a counterbored 4 mm hole in the middle, 8 mm deep")
+    assert list(win.helper_card.boxes) == ["rim_width", "rim_depth"]
+    type_in(win, "rim_width", "3", enter=False)
+    type_in(win, "rim_depth", "2")
+    assert "wider than the hole" in said(win) and win.sketch_state == "idle"
+    type_in(win, "rim_width", "7")
+    f = win.feature_session.feature
+    assert (f.hole_type, f.diameter.mm, f.cbore_diameter.mm, f.cbore_depth.mm, f.depth.mm, f.size) == (HoleType.COUNTERBORE, 4, 7, 2, 8, "")
+    assert win.feature_panel.btn_ok.isEnabled()
+
+
 # -- the card ---------------------------------------------------------------------------------------------------------------------------
 
 
@@ -270,7 +336,7 @@ def test_it_never_takes_over_a_sketch_that_lies_around(win):
     assert len(centers(win)) == 4 and win.feature_session.feature.sketch_id != "sk_9"
 
 
-@pytest.mark.parametrize("sentence, words", [("round the edges", "Use Fillet"), ("3 holes in a row, 20 mm apart", "can't make holes in a row yet")])
+@pytest.mark.parametrize("sentence, words", [("round the edges", "Use Fillet"), ("a grid of 5 mm holes", "only make one row")])
 def test_what_it_cannot_do_it_says(win, sentence, words):
     say(win, sentence)
     assert words in said(win) and words in win._status_label.text() and not win.helper_card.btn_go.isVisible()

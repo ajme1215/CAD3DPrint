@@ -66,6 +66,24 @@ class FaceOutline:
     middle: UV
     evenly: bool
     sides: tuple[tuple[UV, UV], ...] = ()  # the straight edges, without the bevels that stand for a corner
+    points: tuple[UV, ...] = ()  # along the outer edge
+
+    def edges_facing(self, way: UV) -> list[float]:
+        """How far out, along the unit vector ``way``, the straight edges lie that look that way. Two on one line count once."""
+        out: list[float] = []
+        for a, b in self.sides:
+            dx, dy = b[0] - a[0], b[1] - a[1]
+            length = math.hypot(dx, dy)
+            if (dy * way[0] - dx * way[1]) / length > _SAME_WAY:
+                at = a[0] * way[0] + a[1] * way[1]
+                if all(abs(at - o) > 1e-4 for o in out):
+                    out.append(at)
+        return out
+
+    def reach(self, way: UV) -> tuple[float, float]:
+        """From where to where the outline goes along ``way``."""
+        along = [x * way[0] + y * way[1] for x, y in self.points]
+        return min(along), max(along)
 
     def nearest_side(self, at: UV) -> float:
         """Distance from ``at`` to the nearest of the ``sides``."""
@@ -202,7 +220,7 @@ def face_outline(shape: TopoDS_Shape, face_index: int) -> FaceOutline:
     c = props.CentreOfMass()
     middle = plane.to_local(np.array([(c.X(), c.Y(), c.Z())]))[0]
     sides = tuple((tuple(p.start.tolist()), tuple(p.end.tolist())) for i, p in enumerate(pieces) if p.straight and i not in rounded)
-    return FaceOutline(plane, tuple(corners), odd, (float(middle[0]), float(middle[1])), _is_even(pieces, middle), sides)  # type: ignore[arg-type]
+    return FaceOutline(plane, tuple(corners), odd, (float(middle[0]), float(middle[1])), _is_even(pieces, middle), sides, tuple((float(x), float(y)) for p in pieces for x, y in p.points))  # type: ignore[arg-type]
 
 
 def _is_even(pieces: list[_Piece], middle: np.ndarray) -> bool:
