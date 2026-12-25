@@ -103,6 +103,23 @@ Made-up sentences (`tests/helper_sentences.py`), asked with `scripts/try_helper.
 - A sentence takes 0.2 to 0.4 s. Not tried: without a graphics card, and the 2B model (not downloaded).
 - **The owner's ten sentences** are in a private note that only the local 8B model has read. They are tested exactly as typed once the owner has corrected the reading, and nothing is tuned to them.
 
+## Step 7: the fresh review (2026-12-25)
+**The "0 wrong" above only held for the sentences in those sets.** A fresh subagent found ordinary sentences that made a wrong hole without a question, with both real models: "a hole 3 in diameter"
+(read as 3 inches), "in one of the corners" (all four), "on the right in the middle" (the top), "in the middle of the 40 mm wide plate" (a 40 mm hole). In all of them the model was right or had
+left the size out; the ordinary code after it made the mistake. All are fixed and are tests now (`test_what_is_not_clear_is_asked`), and the Hole panel says which words became which size.
+
+| after the fixes | A (75) | B (75) | C (40) | D (40), new traps, **asked once, unseen** | all 230 now |
+|---|---|---|---|---|---|
+| Qwen3-VL 8B | 74 right, 1 asked | 70 right, 5 asked | 33 right, 7 asked | **32 right, 8 asked, 0 wrong** (33 after one fix) | 210 (91%), 0 wrong |
+| Qwen3-VL 4B | 73 right, 2 asked | 67 right, 8 asked | 33 right, 7 asked | **32 right, 8 asked, 0 wrong** (33 after one fix) | 206 (90%), 0 wrong |
+
+Set D was written by the same author as the checks, so a sentence nobody thought of can still go wrong. The preview and the words in the panel are what catches it.
+- Also fixed: a side clicked earlier counted after it was no longer lit; "There is no material there" could not be answered by clicking; an answer in the wrong box was taken; a hidden part got
+  holes; the model stayed on the graphics card when the program was killed; looking up the graphics card held the window up; a stop in the moment before the model's process existed was lost.
+- **Not changed, with the reason:** "4 holes of 3 mm in each corner" stays four holes, one in each (16 would be very unusual, and the preview shows four). Stopping a model that hangs can hold the window
+  for up to 2 seconds (a normal one takes under 0.1).
+- **Open:** on Windows the model still stays when the program crashes; nothing of this was tried on Windows or with the 2B model.
+
 ## How it was built (steps 3 to 6, 2026-12-24)
 - `cad_core/modeling/face_outline.py` finds the corners, the middle and the side; `assistant/places.py` turns an order into points or a question; `assistant/engine.py` runs the model;
   `ui_desktop/helper_card.py` is the line and the card; `ui_desktop/helper_mode.py` joins them and opens the Hole panel.

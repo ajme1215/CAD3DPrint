@@ -7,7 +7,7 @@ state, the code map, known issues and the roadmap.
 
 ## 0. Cold-start checklist
 1. Read `GEMINI.md` (hard rules) and this file.
-2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`11067 passed`** expected (~7.7k of them are the generated click matrix).
+2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`11130 passed`** expected (~7.7k of them are the generated click matrix).
    The generated sets (`test_sketch_click_matrix`, `test_sketch_random_actions`) carry the `slow` marker:
    `-m "not slow"` gives a quick check while iterating (814 tests, 7688 deselected), but the full `pytest -v` is what must pass before a commit.
    In one process the full run takes about 45 minutes, because every window a test leaves open slows the next ones. One process per
@@ -52,8 +52,7 @@ state, the code map, known issues and the roadmap.
    a real graphics card, the owner's screen, a part with very many triangles in this layout. For tests with a real mouse: in Xvfb here the mouse stays inside 1280 x 1024
    pixels, however big the screen was asked for; move the window so that the target is in there.
    **The printer list is built and reviewed (2026-12-24):** 52 printers by name, any size, round beds, own printers, a default, nozzle and limits, and by how much a part is too big. Rules, sources and
-   what the review changed: `docs/PRINT_TOOLS_PLAN.md` part 6. Click test M is open. **AI helper (`docs/AI_HELPER_PLAN.md`): the first version (holes only) is built**, steps 1 to 6: a line at the top, a card, the filled-in Hole panel. No wrong hole in 190 made-up sentences on
-   both models. Click test N is open; nothing new before the owner's answer. The owner's ten sentences are in a private photo (`10Holes*`, git-ignored; only the local model reads it) and are tested as typed
+   what the review changed: `docs/PRINT_TOOLS_PLAN.md` part 6. Click test M is open. **AI helper (`docs/AI_HELPER_PLAN.md`): the first version (holes only) is built**, steps 1 to 6: a line at the top, a card, the filled-in Hole panel. A fresh review found sentences that still made a wrong hole; fixed, now 0 wrong in 230 made-up sentences on both models (plan, step 7). Click test N is open; nothing new before the owner's answer. The owner's ten sentences are in a private photo (`10Holes*`, git-ignored; only the local model reads it) and are tested as typed
    once the owner has corrected the reading; never tune to them. Rows and holes from one edge come after the click test. Nothing is
    **merged into `main`**; merging needs the owner's OK. The main project folder
    is still on the older `holes-and-edges`. The worktree has no venv of its own: run `../../../.venv/bin/python` from there.
