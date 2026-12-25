@@ -98,6 +98,36 @@ def test_making_it_that_much_smaller_is_enough():
     """What is said is rounded up."""
     (found,) = _found((220.03, 220.03, 10))
     assert "0.1 mm too wide" in _text(found)
+    (found,) = _found((300, 250, 40), 12.0)
+    x, y, _z = (math.ceil(v * 10) / 10 for v in found.over_mm)
+    turned = np.asarray(_turned(_turned(_mesh(_box(300, 250, 40)), 12.0), found.turn_deg).vertices)
+    size = np.ptp(turned, axis=0)
+    room = Limits(bed_x_mm=size[0] - x, bed_y_mm=size[1] - y)
+    assert room.bed_x_mm <= 220 and room.bed_y_mm <= 220
+
+
+def _tilted(mesh: PrintMesh, degrees: float) -> PrintMesh:
+    a = math.radians(degrees)
+    x, y, z = np.asarray(mesh.vertices, dtype=float).T
+    return PrintMesh(np.stack([x * math.cos(a) + z * math.sin(a), y, z * math.cos(a) - x * math.sin(a)], axis=1), mesh.triangles)
+
+
+@pytest.mark.parametrize("tilt", [45, 20, -33.3])
+def test_a_part_drawn_at_a_slant_fits_on_its_flat_side(tilt):
+    """Only the X, Y and Z directions were tried: "does not fit" stood right above "On another side it fits the printer"."""
+    (found,) = too_big(_tilted(_mesh(_box(200, 200, 5)), tilt), Limits(bed_z_mm=60))
+    assert found.kind == "lay_down" and "Laid on another side it fits" in _text(found)
+
+
+@pytest.mark.parametrize("drawn", [0.03, 0.04, -0.04, 0.2, 3.33, 41.7])
+@pytest.mark.parametrize("size, bed", [((220, 200, 10), (220, 210)), ((209.9, 359.9, 10), (210, 360)), ((359.5, 209.9, 10), (210, 360))])
+def test_the_angle_that_is_said_is_enough(size, bed, drawn):
+    """It was rounded: "turned about 0 degrees", or the part turned that much was still over the edge."""
+    (found,) = _found(size, drawn, bed_x_mm=bed[0], bed_y_mm=bed[1])
+    said = float(_text(found).split("about ")[1].split()[0])
+    assert found.is_note and said == abs(found.turn_deg) > 0
+    now = np.ptp(_turned(_turned(_mesh(_box(*size)), drawn), found.turn_deg).vertices, axis=0)
+    assert now[0] <= bed[0] + 0.011 and now[1] <= bed[1] + 0.011
 
 
 def test_another_side_that_misses_by_less_is_named():

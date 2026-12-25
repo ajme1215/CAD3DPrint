@@ -130,7 +130,8 @@ from ui_desktop.sketch_mode import HudWidget, InlineValueEditor, SketchOverlay, 
 from ui_desktop.sketch_ui import CommandLine, HoverTip, QuickTipsPanel, SketchRibbon, command_icon
 from ui_desktop.pick_mode import PickModeMixin, area_words, flat_triangles
 from ui_desktop.pick_rules import FlatArea
-from ui_desktop.print_check_panel import PrintCheckPanel, load_limits
+from ui_desktop.print_check_panel import PrintCheckPanel
+from ui_desktop.printer_store import PrinterStore
 from ui_desktop.sizes_panel import SizesPanel, panel_rows
 from ui_desktop.solid_panel import SolidFeaturePanel
 from ui_desktop.stand_mode import StandModeMixin
@@ -276,7 +277,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         self.sizes_dock = QDockWidget("Sizes", self)
         self.sizes_dock.setObjectName("dock_sizes")
         self.sizes_dock.setWidget(self.sizes_panel)
-        self.print_panel = PrintCheckPanel(load_limits(QSettings()), self)
+        self.print_panel = PrintCheckPanel(PrinterStore(QSettings()), self)
         self.print_dock = QDockWidget("Printing", self)
         self.print_dock.setObjectName("dock_printing")
         self.print_dock.setWidget(self.print_panel)

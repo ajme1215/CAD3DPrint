@@ -219,7 +219,7 @@ def test_a_unit_switch_keeps_the_result_and_writes_it_anew(window):
     window._cmb_units.setCurrentIndex(window._cmb_units.findData(Unit.INCH.value))
     (text,) = panel.rows()
     assert '0.024"' in text and "mm" not in text and _marked(window) == marks
-    assert panel.limits() == Limits() and '"' in panel.box_wall.text()
+    assert panel.limits() == Limits() and '"' in panel.printer.box_wall.text()
 
 
 def test_a_hidden_body_hides_its_marks(window):
@@ -235,16 +235,16 @@ def test_a_hidden_body_hides_its_marks(window):
 
 def test_a_changed_limit_checks_again_and_is_remembered(window):
     panel = _checked(window, _rib(0.6))
-    panel.box_wall.setValue(0.4)
+    panel.printer.box_wall.setValue(0.4)
     assert panel.rows() == [] and "Nothing found" in panel.lbl_result.text() and _marked(window) == 0
-    panel.box_bed[0].setValue(180.0)
+    panel.printer.box_bed[0].setValue(180.0)
     from ui_desktop.main_window import CadMainWindow
 
     again = CadMainWindow(init_vtk=False)
     assert again.print_panel.limits() == Limits(bed_x_mm=180.0, wall_mm=0.4)
     again.close()
-    panel.btn_common.click()
-    assert panel.limits() == Limits() and len(panel.rows()) == 1
+    panel.printer.btn_suggested.click()  # the limits only: the size of the printer was typed by the user
+    assert panel.limits() == Limits(bed_x_mm=180.0) and len(panel.rows()) == 1
 
 
 def test_a_failure_is_forgotten_when_the_part_changes(window):
@@ -258,19 +258,19 @@ def test_a_failure_is_forgotten_when_the_part_changes(window):
 def test_a_size_typed_in_the_wrong_unit_gives_no_giant_wall_limit(window):
     """0.8 typed on a part in inches is 20 mm: the check of all points that near to each other took 5 GB."""
     window.settings.setValue("print_checks/wall_mm", 100.0)
-    from ui_desktop.print_check_panel import load_limits
+    from ui_desktop.printer_store import PrinterStore
 
-    assert load_limits(window.settings).wall_mm == Limits().wall_mm
+    assert PrinterStore(window.settings).setup().wall_mm == Limits().wall_mm
     _open(window, _rib(0.6))
     window._cmb_units.setCurrentIndex(window._cmb_units.findData(Unit.INCH.value))
-    box = window.print_panel.box_wall
+    box = window.print_panel.printer.box_wall
     box.lineEdit().setText("0.8")
     box.interpretText()
     assert box.value() <= 5.0
 
 
 def test_the_arrows_of_the_small_limits_take_small_steps(window):
-    box = window.print_panel.box_wall
+    box = window.print_panel.printer.box_wall
     box.stepUp()
     assert box.value() == pytest.approx(0.9)
     window._cmb_units.setCurrentIndex(window._cmb_units.findData(Unit.INCH.value))
@@ -280,7 +280,7 @@ def test_the_arrows_of_the_small_limits_take_small_steps(window):
 
 def test_a_limit_changed_before_a_check_does_not_start_one(window):
     _open(window, _rib(0.6))
-    window.print_panel.box_wall.setValue(0.9)
+    window.print_panel.printer.box_wall.setValue(0.9)
     assert _is_forgotten(window)
 
 

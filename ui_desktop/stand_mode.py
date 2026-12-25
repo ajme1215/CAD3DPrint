@@ -17,9 +17,8 @@ from cad_core.modeling.lay_flat import choose, stand_on, standing
 from cad_core.modeling.placement import Placement
 from cad_core.tessellation import DisplayMesh
 from print_export.better_side import BetterSide, better_side, support_places
-from print_export.print_checks import CannotCheck, Problem, check_part
+from print_export.print_checks import CannotCheck, Problem, bed_middle, check_part
 from ui_desktop.crash_guard import log_handled_exception
-from ui_desktop.print_check_panel import save_limits
 from ui_desktop.sketch_ui import command_icon
 from ui_desktop.viewport import SelectionInfo
 
@@ -189,10 +188,9 @@ class StandModeMixin:
         if not self.on_bed or shown is None or not len(shown.vertices):
             self.viewport.set_bed(None)
             return
-        low, high = shown.vertices.min(axis=0), shown.vertices.max(axis=0)
         limits = self.print_panel.limits()
-        middle = 0.5 * (low + high)
-        self.viewport.set_bed((float(middle[0]), float(middle[1]), float(low[2])), (limits.bed_x_mm, limits.bed_y_mm))
+        x, y = bed_middle(shown.vertices, limits)
+        self.viewport.set_bed((x, y, float(shown.vertices[:, 2].min())), (limits.bed_x_mm, limits.bed_y_mm), limits.bed_round)
 
     # -- the print check --------------------------------------------------------------------------------------------
 
@@ -201,6 +199,7 @@ class StandModeMixin:
         stays as it is."""
         if self._document_locked():
             return
+        self.print_panel.printer.finish_typing()
         self._open_panel(self.print_dock)
         panel, build, design, mesh = self.print_panel, self._last_build, self._design_mesh, self._last_print_mesh
         self._forget_print_check()
@@ -272,7 +271,6 @@ class StandModeMixin:
             self.viewport.set_lit_marks(_NO_AREAS, _NO_POINTS)
 
     def _on_print_limits_changed(self) -> None:
-        save_limits(self.settings, self.print_panel.limits())
         if self.on_bed:
             self._show_bed(self.viewport.display_mesh)
         if self.print_panel.has_result:

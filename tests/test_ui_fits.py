@@ -87,7 +87,12 @@ def _open(win, state: str) -> None:
     elif state in ("extrude", "hole", "fillet"):
         win.edit_solid_feature("ext_1" if state == "extrude" else "hole_1") if state != "fillet" else win.start_solid_feature("fillet")
     elif state.startswith("dock:"):
-        dock = {"sizes": win.sizes_dock, "printing": win.print_dock, "inspector": win.inspector_dock}[state[5:]]
+        dock = {"sizes": win.sizes_dock, "printing": win.print_dock, "printer": win.print_dock, "inspector": win.inspector_dock}[state[5:]]
+        if state == "dock:printer":  # with everything about a printer of the user's own open
+            win.print_panel.printer.choose("bambu_h2d")
+            win.print_panel.printer.store.add("My printer with a rather long name")
+            win.print_panel.printer.choose(win.print_panel.printer.store.chosen)
+            win.print_panel.printer.btn_details.setChecked(True)
         dock.show()
         dock.raise_()
         win.viewport.entity_selected.emit(_an_edge(win)) if state.endswith("inspector") else None
@@ -102,6 +107,9 @@ def _an_edge(win):
 
 
 def _close(win) -> None:
+    win.print_panel.printer.btn_details.setChecked(False)
+    if win.print_panel.printer.store.is_mine:
+        win.print_panel.printer.store.delete()
     for dock in (win.sizes_dock, win.print_dock):
         dock.hide()
     if win.sketch_state == "editing":
@@ -113,7 +121,7 @@ def _close(win) -> None:
         win.cancel_tool()
 
 
-STATES = ["dock:inspector", "dock:sizes", "dock:printing", "sketch", "extrude", "hole", "fillet", "measure", "mirror", "linear_pattern",
+STATES = ["dock:inspector", "dock:sizes", "dock:printing", "dock:printer", "sketch", "extrude", "hole", "fillet", "measure", "mirror", "linear_pattern",
           "circular_pattern", "shell", "plane", "text", "thread", "move"]
 
 

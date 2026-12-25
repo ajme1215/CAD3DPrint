@@ -980,7 +980,7 @@ class CadViewportWidget(QWidget):
 
     def _make_bed(self) -> None:
         """A plate with lines on it, seen through from below; it takes the place of the grid."""
-        self.bed: tuple[tuple[float, float, float], tuple[float, float]] | None = None
+        self.bed: tuple[tuple[float, float, float], tuple[float, float], bool] | None = None
         self._bed_poly, self._bed_line_poly = vtkPolyData(), vtkPolyData()
         self._bed_actors = []
         for poly, color, opacity in ((self._bed_poly, BED_COLOR, 0.35), (self._bed_line_poly, BED_LINE_COLOR, 0.8)):
@@ -996,21 +996,25 @@ class CadViewportWidget(QWidget):
             self.renderer.AddActor(actor)
             self._bed_actors.append(actor)
 
-    def set_bed(self, middle: tuple[float, float, float] | None, size: tuple[float, float] = (0.0, 0.0)) -> None:
-        """Draw a bed of ``size`` mm (X, Y) whose top has its ``middle`` there, or none."""
-        self.bed = None if middle is None else (middle, size)
+    def set_bed(self, middle: tuple[float, float, float] | None, size: tuple[float, float] = (0.0, 0.0), is_round: bool = False) -> None:
+        """Draw a bed of ``size`` mm (X, Y; both the width when it is round) whose top has its ``middle`` there, or none."""
+        self.bed = None if middle is None else (middle, size, is_round)
         if middle is not None:
             half, z = 0.5 * np.array(size), middle[2] - BED_BELOW_MM
-            corners = np.array([[middle[0] + a * half[0], middle[1] + b * half[1], z] for a, b in ((-1, -1), (1, -1), (1, 1), (-1, 1))])
-            fill_triangles_polydata(self._bed_poly, corners[[[0, 1, 2], [0, 2, 3]]])
+            turn = np.linspace(0.0, 2.0 * np.pi, 97)[:-1]
+            edge = np.stack([np.cos(turn), np.sin(turn)], axis=1) if is_round else np.array([(-1, -1), (1, -1), (1, 1), (-1, 1)])
+            corners = np.column_stack([np.array(middle[:2]) + edge * half, np.full(len(edge), z)])
+            fan = np.arange(1, len(corners) - 1)
+            fill_triangles_polydata(self._bed_poly, corners[np.stack([np.zeros_like(fan), fan, fan + 1], axis=1)])
             step = self._grid_step()
-            lines = [corners[[0, 1, 2, 3, 0]]]
+            lines = [np.vstack([corners, corners[:1]])]
             for axis in (0, 1):
                 n = int(half[axis] / step)
                 for i in range(-n, n + 1):
                     line = np.array([middle, middle], dtype=np.float64)
                     line[:, axis] += i * step
-                    line[:, 1 - axis] += (-half[1 - axis], half[1 - axis])
+                    long = half[1 - axis] * (math.sqrt(max(1.0 - (i * step / half[axis]) ** 2, 0.0)) if is_round else 1.0)
+                    line[:, 1 - axis] += (-long, long)
                     line[:, 2] = z
                     lines.append(line)
             fill_polyline_polydata(self._bed_line_poly, lines)

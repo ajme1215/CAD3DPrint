@@ -44,6 +44,7 @@ _ROUGH_DEG = 10.0
 _LEVEL = 0.1  # an edge that rises less than this share of its length starts in one layer
 _ON_PLATE_MM = 0.05
 _BED_SLACK_MM = 0.01
+_SIDES = 40  # so many flat sides of a part that is too big are tried at most
 _OVER_STEP_MM = 0.1  # by how much a part is too big is said in these steps
 #: Two sides of a wall are about parallel; more than this and it is a wedge, whose edge is meant to be sharp
 _WALL_ANGLE_DEG = 15.0
@@ -208,13 +209,13 @@ def _over_when_turned(flat: np.ndarray, limits: Limits, degrees: np.ndarray) -> 
     return np.array([wide - limits.bed_x_mm, deep - limits.bed_y_mm])
 
 
-def _best_turn(points: np.ndarray, up: int, limits: Limits) -> tuple[float, tuple[float, float, float]]:
-    """How to turn the part on the plate, standing with axis ``up`` upwards, and what still reaches over the room of the printer
+def _best_turn(points: np.ndarray, limits: Limits) -> tuple[float, tuple[float, float, float]]:
+    """How to turn the part on the plate, standing as it is (up is Z), and what still reaches over the room of the printer
     then: across X, across Y (a round bed: only the first) and up, each 0 when it fits. Degrees are counter-clockwise seen from
-    above, less than 0: clockwise."""
-    tall = max(float(np.ptp(points[:, up])) - limits.bed_z_mm, 0.0)
+    above, less than 0: clockwise. When it fits, it does so at the very angle given."""
+    tall = max(float(np.ptp(points[:, 2])) - limits.bed_z_mm, 0.0)
     tall = tall if tall > _BED_SLACK_MM else 0.0
-    flat = _outline(points[:, [i for i in range(3) if i != up]])
+    flat = _outline(points[:, :2])
     if limits.bed_round:
         over = 2.0 * _circle_around(flat)[1] - limits.bed_x_mm
         return 0.0, (over if over > _BED_SLACK_MM else 0.0, 0.0, tall)
@@ -234,12 +235,50 @@ def _best_turn(points: np.ndarray, up: int, limits: Limits) -> tuple[float, tupl
     close = np.unique(np.concatenate([[0.0], (rough[low][:, None] + np.linspace(-0.1, 0.1, 101)).ravel() % 180.0]))
     over = _over_when_turned(flat, limits, close)
     miss = over.max(axis=0)
+    ways = np.array([_shorter_way(float(a)) for a in close])
+    if miss.min() <= _BED_SLACK_MM:
+        for digits in (1, 2, 3):  # an angle that is as short to say as it can be, and still enough
+            said = np.unique(np.round(ways[miss <= _BED_SLACK_MM], digits))
+            said = said[(said != 0) & (_over_when_turned(flat, limits, said).max(axis=0) <= _BED_SLACK_MM)]
+            if len(said):
+                return float(min(said, key=abs)), (0.0, 0.0, tall)
     # of turns that are as good, no turn or the shortest one
-    good = np.nonzero(miss <= max(float(miss.min()) + _BED_SLACK_MM, _BED_SLACK_MM if miss.min() <= _BED_SLACK_MM else -math.inf))[0]
-    ways = np.array([_shorter_way(float(a)) for a in close[good]])
+    good = np.nonzero(miss <= float(miss.min()) + _BED_SLACK_MM)[0]
+    ways = ways[good]
     k = good[int(np.lexsort((over.sum(axis=0)[good].round(2), np.abs(ways)))[0])]
     x, y = (float(v) if v > _BED_SLACK_MM else 0.0 for v in over[:, k])
-    return _shorter_way(float(close[k])), (x, y, tall)
+    return round(_shorter_way(float(close[k])), 1), (x, y, tall)
+
+
+def _other_sides(points: np.ndarray) -> list[np.ndarray]:
+    """The part standing on its other sides: on its left or front, and on each flat side of what a sheet pulled tight around it
+    looks like, the largest ones. Upside down it needs the same room as now."""
+    sides = [points[:, [1, 2, 0]], points[:, [2, 0, 1]]]
+    try:
+        hull = ConvexHull(points)
+    except QhullError:
+        return sides
+    points = points[hull.vertices]
+    corners = hull.points[hull.simplices]
+    areas = 0.5 * np.linalg.norm(np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0]), axis=1)
+    normals = hull.equations[:, :3]
+    normals = np.round(normals * np.where(normals[np.arange(len(normals)), np.abs(normals).argmax(axis=1)] < 0, -1.0, 1.0)[:, None], 9) + 0.0
+    ways, of = np.unique(normals.round(6), axis=0, return_inverse=True)
+    size = np.bincount(of.ravel(), weights=areas, minlength=len(ways))
+    for i in np.argsort(-size, kind="stable")[:_SIDES]:
+        up = normals[np.nonzero(of.ravel() == i)[0][0]]
+        up = up / np.linalg.norm(up)
+        if np.abs(up).max() > 1.0 - 1e-9:
+            continue  # it stands so already, or that is one of the first two
+        x = np.cross(up, np.eye(3)[int(np.argmin(np.abs(up)))])
+        x /= np.linalg.norm(x)
+        sides.append(points @ np.stack([x, np.cross(up, x), up], axis=1))
+    return sides
+
+
+def is_too_big(mesh: PrintMesh, limits: Limits) -> bool:
+    """As it stands, however it is turned on the plate."""
+    return any(_best_turn(np.asarray(mesh.vertices, dtype=float), limits)[1])
 
 
 def bed_middle(points: np.ndarray, limits: Limits) -> tuple[float, float]:
@@ -270,10 +309,10 @@ def _printer_box(points: np.ndarray, limits: Limits) -> tuple[np.ndarray, ...]:
 
 def too_big(mesh: PrintMesh, limits: Limits) -> list[Problem]:
     points = np.asarray(mesh.vertices, dtype=float)
-    turn, over = _best_turn(points, 2, limits)
+    turn, over = _best_turn(points, limits)
     if not turn and not any(over):
         return []
-    others = [_best_turn(points, up, limits)[1] for up in (0, 1)] if any(over) else []
+    others = [_best_turn(side, limits)[1] for side in _other_sides(points)] if any(over) else []
     lies = any(not any(o) for o in others)
     other = min(others, key=max, default=over)
     return [Problem(
@@ -283,7 +322,7 @@ def too_big(mesh: PrintMesh, limits: Limits) -> list[Problem]:
         bed_round=limits.bed_round,
         over_mm=over,
         other_mm=other if not lies and max(other) < max(over) - _OVER_STEP_MM else (0.0, 0.0, 0.0),
-        turn_deg=round(turn, 1),
+        turn_deg=turn,
         lines=_printer_box(points, limits),
     )]
 

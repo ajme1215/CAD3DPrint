@@ -13,7 +13,7 @@ from cad_core.modeling.errors import FeatureError
 from cad_core.modeling.lay_flat import STICKS_OUT_MM, stand_on
 from cad_core.modeling.operations import get_indexed_faces, inspect_face
 from cad_core.tessellation import DisplayMesh, PrintMesh
-from print_export.print_checks import Limits, Problem, steep_overhangs, too_big
+from print_export.print_checks import Limits, Problem, is_too_big, steep_overhangs
 
 #: Only the largest sides are tried: each one is a whole check of the overhangs
 _SIDES = 12
@@ -110,7 +110,7 @@ def better_side(shape: TopoDS_Shape, display: DisplayMesh, mesh: PrintMesh, limi
         except FeatureError:
             continue
         found = steep_overhangs(put, limits)
-        rank = (_too_big(too_big(put, limits)), _support_area(found))
+        rank = (is_too_big(put, limits), _support_area(found))
         if rank < best_rank:
             best, best_rank = BetterSide(face, support_places(found), was_too_big and not rank[0]), rank
             if rank == (False, 0.0):

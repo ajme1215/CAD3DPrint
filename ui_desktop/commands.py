@@ -68,7 +68,7 @@ COMMANDS: dict[str, Command] = {c.id: c for c in (
     Command("lay_flat", "Lay Flat", "Click the face the part stands on when it is printed.", "print side, orientation, put down, stand on, bottom, place on bed", PART, "L", "lay_flat"),
     Command("as_drawn", "Stand as Drawn", "Print the part standing the way it is drawn.", "reset lay flat, undo orientation", PART, "Shift+L", "as_drawn"),
     Command("on_bed", "Show on the Printer Bed", "See the part as it stands on your printer.", "build plate, printer, platform", PART, "B", "bed"),
-    Command("print_check", "Check for Printing", "Find thin walls, steep overhangs and other print problems.", "overhang, support, thin wall, problems, printable, too big", PART, "Ctrl+P", "print_check"),
+    Command("print_check", "Check for Printing", "Find thin walls, steep overhangs and other print problems.", "overhang, support, thin wall, problems, printable, too big, my printer, nozzle, Bambu Lab, Prusa, Creality, Elegoo, Anycubic", PART, "Ctrl+P", "print_check"),
     Command("check_export", "Check the Export File", "Make sure the file for the slicer has no gaps.", "watertight, mesh, validate, stl errors", PART, "Ctrl+Shift+P", "mesh_check"),
     Command("export_3mf", "Export 3MF", "Save the part for your slicer, in mm.", "slicer, bambu, print file, send to printer", PART, "Ctrl+E", "export"),
     Command("export_stl", "Export STL", "Save the part as an STL file for any slicer.", "slicer, print file, mesh", PART, "Ctrl+Shift+E", "export"),

@@ -141,7 +141,7 @@ def test_the_check_is_of_the_part_as_it_stands(win):
 def test_marks_stay_on_the_part_in_both_views(win):
     win.load_document(_ledge(8).doc)
     lay(win, x=0)  # the short leg sticks out sideways now
-    win.print_panel.box_wall.setValue(4.5)  # the 4 mm arm is thin then: marks wherever it stands
+    win.print_panel.printer.box_wall.setValue(4.5)  # the 4 mm arm is thin then: marks wherever it stands
     win.check_for_printing()
     assert win.on_bed and win._print_problems
     for on in (True, False):
@@ -164,7 +164,7 @@ def test_the_better_side_button_lays_it_there_and_checks_again(win):
 
 def test_a_part_that_only_fits_lying_down(win):
     win.load_document(_box(20, 20, 100).doc)
-    win.print_panel.box_bed[2].setValue(50)
+    win.print_panel.printer.box_bed[2].setValue(50)
     win.check_for_printing()
     assert "fits the printer" in win.print_panel.lbl_better.text()
     win.print_panel.btn_better.click()
@@ -210,7 +210,7 @@ def test_an_empty_part_and_other_units(win):
     lay(win, x=0)
     win._cmb_units.setCurrentIndex(win._cmb_units.findData(Unit.INCH.value))
     assert win.viewport.bed is not None
-    win.print_panel.box_bed[0].setValue(300)
+    win.print_panel.printer.box_bed[0].setValue(300)
     assert win.viewport.bed[1][0] == pytest.approx(300)
     win.load_document(PartDocument())
     assert not win.start_lay_flat() and win.viewport.bed is None
@@ -223,7 +223,7 @@ def test_a_changed_limit_does_not_change_the_view(win):
     assert win.lay_flat_on(face_at(win._last_build.shape, x=0))
     win.check_for_printing()
     win.show_on_bed(False)
-    win.print_panel.box_bed[2].setValue(180)
+    win.print_panel.printer.box_bed[2].setValue(180)
     assert not win.on_bed and win.print_panel.has_result
     win.check_for_printing()
     assert win.on_bed
