@@ -79,6 +79,8 @@ def _side(order: Order, shape: TopoDS_Shape, click: Click | None, shown: Placeme
         if order.side and click.face not in looking:
             return Found(question=Question("click" if order.place is Place.HERE else "face", f"You typed {order.side}, but another side is selected. Click the side you mean."))
         name = next((n for n, w in WAYS.items() if click.face in faces_looking(shape, shown.inverse().direction(w))), "")
+        if order.place is Place.HERE:
+            return Found(click.face, f"the {name} side" if name else "that side")  # ("where you clicked" is said beside it)
         return Found(click.face, f"the {name} side, which you clicked" if name else "the side you clicked")
     if len(looking) == 1:
         side = order.side or "top"
@@ -100,9 +102,9 @@ def _in_corners(order: Order, shape: TopoDS_Shape, where: Found, outline: FaceOu
         curved = f" ({outline.odd} more at a curved edge cannot be used)" if outline.odd else ""
         if order.count is not None and order.count != n:
             words = f"You typed {order.count} holes, but this side has {n} corners{curved}. A hole in each of them?"
-            return replace(where, question=Question("corners", words, (f"Yes, {n} holes",)))
+            return replace(where, question=Question("corners", words, (f"Yes, {n} holes",), found=n))
         if n != 4 or outline.odd:
-            return replace(where, question=Question("corners", f"This side has {n} corners{curved}, they are lit. A hole in each of them?", (f"Yes, {n} holes",)))
+            return replace(where, question=Question("corners", f"This side has {n} corners{curved}, they are lit. A hole in each of them?", (f"Yes, {n} holes",), found=n))
     if order.edge is None:
         return where
     spots = [c.inside(order.edge) for c in corners]

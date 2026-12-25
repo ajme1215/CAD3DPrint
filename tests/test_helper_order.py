@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from assistant.order import ACTIONS, KNOWN, LITTLE, SIDES, THROUGH, Order, Place, check
+from assistant.order import ACTIONS, KNOWN, LITTLE, SIDES, THROUGH, Order, Place, Question, check
 from assistant.words import Number, Word, split
 
 INCH = 25.4
@@ -254,12 +254,51 @@ def test_what_it_cannot_do_it_says(action):
 
 def test_a_row_and_a_place_from_one_edge_are_refused_with_the_way_by_hand():
     assert "Pattern" in check("3 holes in a row, 20 mm apart", form(place="row")).refused
-    assert "sketch" in check("a hole 1 inch from the left edge", form(edge="1 inch", place="from_one_edge")).refused
+    assert "Sketch on Face" in check("a hole 1 inch from the left edge", form(edge="1 inch", place="from_one_edge")).refused
     # also when the form calls it "each corner"
     for text in ["3 5 mm holes in a row", "a 5 mm hole 1 inch from the left edge", "hole 10 mm in from the front and 20 mm from the right side", "holes 20 mm apart", "a grid of 5 mm holes"]:
-        assert "not built in here yet" in check(text, form(size="5 mm", edge="1 inch", depth="through", place="each_corner")).refused, text
+        assert "yet" in check(text, form(size="5 mm", edge="1 inch", depth="through", place="each_corner")).refused, text
     for text in ["a 5 mm hole in the middle of the front, 8 mm deep", "5 mm holes on the left side in each corner, 3 mm from the edges", "a 5 mm hole in line with the rest"]:
         assert not check(text, form(size="5 mm")).refused, text
+
+
+def test_the_choices_on_the_card():
+    order = check("a 1/4 hole and 9 mm except here", form(size="1/4"))
+    while order.questions():
+        q = order.questions()[0]
+        before = order.questions()
+        order = order.choose(q, 0) if q.choices else order.typed(q.key, "5")
+        assert order.questions() != before, q
+    assert (order.size, order.depth, order.place) == (pytest.approx(INCH / 4), 9, Place.EACH_CORNER)
+    assert keys(check("holes here 5 mm deep 3 mm wide", form(size="3 mm", depth="5 mm", place="here"))) == ["count"]
+    with pytest.raises(ValueError):
+        Order().choose(Question("size", "?"), 0)
+
+
+def test_a_distance_from_the_edges_is_not_dropped_in_silence():
+    order = check("a 5 mm hole 8 mm from the edges, through", form(size="5 mm", depth="through", edge="8 mm"))
+    assert keys(order) == ["place"] and order.edge == 8
+    middle = order.choose(order.questions()[0], 1)
+    assert middle.edge is None and "8 mm from the edges is not used" in middle.notes[-1] and "distance from the edges" not in [m.meaning for m in middle.marks]
+    assert order.with_place(Place.EACH_CORNER).edge == 8
+
+
+@pytest.mark.parametrize("field, text, unit, want", [
+    ("size", "5", "mm", 5), ("size", " 5 mm ", "in", 5), ("size", "5", "in", 5 * INCH), ("size", '1/4"', "mm", INCH / 4), ("edge", "half an inch", "mm", INCH / 2),
+    ("size", "M4", "mm", 4.5), ("depth", "all the way through", "mm", THROUGH), ("depth", "thru", "mm", THROUGH), ("depth", "8 mm deep", "mm", 8), ("edge", "8 from the edges", "mm", 8),
+])  # fmt: skip
+def test_typed_answers(field, text, unit, want):
+    order = Order(unit=unit).typed(field, text)
+    assert getattr(order, field) == (want if isinstance(want, str) else pytest.approx(want))
+
+
+@pytest.mark.parametrize("field, text", [
+    ("size", ""), ("size", "wide"), ("size", "5 6"), ("size", "-5"), ("size", "0"), ("size", "1/4"), ("size", "M12"), ("edge", "M3"), ("depth", "not through"),
+    ("size", "5 or 6 mm"), ("size", "twice 5 mm"), ("size", "5 degrees"), ("edge", "through"),
+])  # fmt: skip
+def test_answers_that_are_no_size(field, text):
+    with pytest.raises(ValueError, match="[a-z]"):
+        Order().typed(field, text)
 
 
 def test_answers():

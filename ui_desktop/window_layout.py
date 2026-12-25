@@ -335,6 +335,7 @@ class WindowLayoutMixin:
     def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802 (Qt API)
         super().resizeEvent(event)
         if hasattr(self, "top_row"):
+            self._fit_helper_line()
             self.arrange_tools()
 
     # -- panels that open when they are needed ------------------------------------------------------------------------

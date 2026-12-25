@@ -32,17 +32,17 @@ SIDES = ("top", "bottom", "left", "right", "front", "back")
 #: What the form can ask for -> how it is done by hand ("" for the one thing the helper does)
 ACTIONS = {
     "hole": "",
-    "round_edges": "Rounding edges is not built in here yet. Use Fillet.",
-    "bevel_edges": "Beveling edges is not built in here yet. Use Chamfer.",
-    "hollow": "Hollowing out is not built in here yet. Use Shell.",
-    "change_size": "Changing a size is not built in here yet. Use Sizes.",
-    "delete_step": "Deleting is not built in here yet. Use Feature History.",
-    "undo": "Use Undo (Ctrl+Z).",
-    "something_else": "This line can only make holes so far.",
+    "round_edges": "I can't round edges yet. Use Fillet for that.",
+    "bevel_edges": "I can't bevel edges yet. Use Chamfer for that.",
+    "hollow": "I can't hollow a part out yet. Use Shell for that.",
+    "change_size": "I can't change a size yet. Use Sizes for that.",
+    "delete_step": "I can't delete a step yet. Do it in the Feature History.",
+    "undo": "I can't take a step back. Use Undo (Ctrl+Z) for that.",
+    "something_else": "I can only make holes so far.",
 }
 _NOT_YET = {
-    Place.ROW: "Holes in a row are not built in here yet. Make one hole, then use Pattern.",
-    Place.FROM_ONE_EDGE: "A hole measured from one edge is not built in here yet. Draw a sketch on the face with a point at that place, then use Hole.",
+    Place.ROW: "I can't make holes in a row yet. Make one hole, then use Linear Pattern.",
+    Place.FROM_ONE_EDGE: "I can't measure a hole from one edge yet. Use Sketch on Face, put a circle at that place, then use Hole.",
 }
 
 # ---- The words the program knows. Everything else in a sentence is reported as not understood ----------------------------------------
@@ -82,6 +82,8 @@ KNOWN = _FILLER | _FACE_WORDS | _STOPPERS | frozenset().union(*_WORDS.values(), 
 KNOWN -= {"dead"}  # only as it is: "deap" is a slip of "deep"
 
 _FIELDS = ("size", "depth", "edge")
+ALL_THROUGH, LEAVE_OUT = "All the way through", "leave it out"
+PLACE_WORDS = {Place.EACH_CORNER: "In each corner", Place.MIDDLE: "In the middle", Place.HERE: "Where I click"}
 
 
 @dataclass(frozen=True, slots=True)
@@ -95,11 +97,14 @@ class Mark:
 
 @dataclass(frozen=True, slots=True)
 class Question:
-    """``key``: a field of the order, "number" (what is it for, or which of two readings) or "words" (leave them out?)."""
+    """``key``: a field of the order, "number" (what is it for, or which of two readings) or "words" (leave them out?). ``number``: the one
+    that is asked about; ``found``: how many corners there are."""
 
     key: str
     text: str
     choices: tuple[str, ...] = ()
+    number: Number | None = None
+    found: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -135,23 +140,23 @@ class Order:
         out: list[Question] = []
         if self.unused:
             left = ", ".join(f'"{self.sentence[a:b]}"' for a, b in self.unused)
-            out.append(Question("words", f"I did not understand {left}. Go on without it?"))
+            out.append(Question("words", f"I did not understand {left}. Go on without it?", ("Go on without it",)))
         for _field, number in self.unclear:
-            out.append(Question("number", f'What does "{number.text}" mean?', tuple(self._reading(c) for c in number.choices)))
+            out.append(Question("number", f'What does "{number.text}" mean?', tuple(self._reading(c) for c in number.choices), number))
         for number in self.spare:
             roles = [name for f, name in _ROLES.items() if getattr(self, f) is None and not self._is_unclear(f)] if number.mm is not None else []
-            out.append(Question("number", f'What is "{number.text}" for?', (*roles, "leave it out")))
+            out.append(Question("number", f'What is "{number.text}" for?', (*roles, LEAVE_OUT), number))
         if self.size is None and not self._is_unclear("size"):
             out.append(Question("size", "How wide is the hole?"))
         if self.depth is None and not self._is_unclear("depth"):
-            out.append(Question("depth", "How deep?", ("All the way through",)))
+            out.append(Question("depth", "How deep?", (ALL_THROUGH,)))
         if self.place is None:
-            out.append(Question("place", "Where?", ("In each corner", "In the middle", "Where I click")))
+            out.append(Question("place", "Where?", tuple(PLACE_WORDS.values())))
         elif self.place is Place.EACH_CORNER:
             if self.edge is None and not self._is_unclear("edge"):
                 out.append(Question("edge", "How far from the edges to the middle of the hole?"))
         elif self.many or (self.count or 1) > 1:
-            out.append(Question("count", "Here I can only make one hole. Make one?"))
+            out.append(Question("count", "Here I can only make one hole. Make one?", ("Yes, one hole",)))
         return out
 
     def _is_unclear(self, field: str) -> bool:
@@ -175,7 +180,51 @@ class Order:
         return replace(self, **{field: mm}, **({"screw": ""} if field == "size" else {}))
 
     def with_place(self, place: Place) -> Order:
-        return replace(self, place=place)
+        order = replace(self, place=place, corners=0, middle_ok=False)
+        if place is not Place.EACH_CORNER and self.edge is not None:  # not dropped in silence
+            left = tuple(m for m in self.marks if m.meaning != _ROLES["edge"])
+            order = replace(order, edge=None, marks=left, notes=(*self.notes, f"{said_size(self.edge, self.unit)} from the edges is not used: that is only for corners."))
+        return order
+
+    def choose(self, question: Question, choice: int) -> Order:
+        """The order after one of the ``choices`` of a question was clicked."""
+        key, number = question.key, question.number
+        if key == "words":
+            return self.without_unused()
+        if key == "number" and number is not None:
+            if any(n == number for _f, n in self.unclear):
+                return self.with_reading(number, choice)
+            word = question.choices[choice]
+            return self.with_role(number, next((f for f, name in _ROLES.items() if name == word), None))
+        if key == "depth":
+            return self.with_size("depth", THROUGH)
+        if key == "place":
+            return self.with_place(list(PLACE_WORDS)[choice])
+        if key == "count":
+            return self.with_one_hole()
+        if key == "corners":
+            return self.with_corners(question.found)
+        if key == "middle":
+            return self.with_middle_ok() if choice == 0 else self.with_place(Place.HERE)
+        raise ValueError(f"Nothing to choose for {key!r}")
+
+    def typed(self, field: str, text: str) -> Order:
+        """The answer that was typed for a size. ``ValueError`` says in plain words what is wrong with it."""
+        tokens = split(text, self.unit, KNOWN, LITTLE)
+        numbers = [t for t in tokens if isinstance(t, Number)]
+        if field == "depth" and not numbers and _is_through(tokens):
+            return self.with_size("depth", THROUGH)
+        if len(numbers) != 1 or not numbers[0].is_size or any(isinstance(t, Word) and t.name not in _ANSWER_WORDS for t in tokens):
+            raise ValueError("Type one size, for example 5 mm or 1/4\".")
+        number = numbers[0]
+        if number.screw:
+            if field != "size" or number.screw not in SIZES:
+                raise ValueError(f"I know the holes for screws from {SIZES[0]} to {SIZES[-1]}." if field == "size" else "Type a size, for example 5 mm.")
+            order = self.with_size("size", hole_preset(number.screw, "normal").diameter_mm)
+            return replace(order, screw=number.screw)
+        if number.choices or number.mm is None:
+            raise ValueError("That can be read in two ways. Add mm or \" to it.")
+        return self.with_size(field, number.mm)
 
     def with_corners(self, found: int) -> Order:
         """All the corners that were found, however many were typed."""
@@ -205,6 +254,7 @@ class Order:
         return order if field is None else order.with_size(field, number.mm)  # type: ignore[arg-type]
 
 
+_ANSWER_WORDS = frozenset("a an the deep depth wide across diameter from edge edges in is it about hole holes , size".split()) | SCREW_WORDS
 _ROLES = {"size": "width of the hole", "depth": "depth", "edge": "distance from the edges"}
 
 

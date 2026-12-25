@@ -1,0 +1,401 @@
+"""The AI helper in the window: a sentence in the line at the top becomes holes in the normal Hole panel.
+
+``CadMainWindow`` inherits ``HelperModeMixin``. The AI only fills in an order form (``assistant/``). Here the form is shown on a card, what is
+missing is asked, and the Hole panel opens filled in. The helper never presses OK, and the Enter that sends something never reaches the panel.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+
+import numpy as np
+from PySide6.QtCore import Qt, QThread, QTimer, Signal
+from PySide6.QtWidgets import QMessageBox, QToolBar, QWidget
+
+from assistant.engine import WARNING_TEXT, WARNING_TITLE, HelperCancelled, HelperEngine, HelperNotReady, HelperSwitch
+from assistant.order import THROUGH, Order, Place, Question
+from assistant.places import Click, Found, find
+from assistant.words import said_size
+from cad_core.modeling.feature_edit import SolidFeatureSession
+from cad_core.modeling.features import ExtrudeExtent
+from cad_core.units import Unit
+from sketch_ingest.local_ai import QtSettingsAdapter
+from ui_desktop.crash_guard import log_handled_exception
+from ui_desktop.helper_card import HelperCard, HelperLine
+from ui_desktop.local_ai_settings_dialog import LocalAiSettingsDialog
+from ui_desktop.viewport import SelectionInfo
+from ui_desktop.window_layout import FloatingPanel
+from ui_desktop.worker_utils import release_worker
+
+#: So long after the helper opened the Hole panel an Enter does nothing there: it was meant for the line
+ENTER_WAIT_S = 1.0
+_NO_AREAS, _NO_POINTS = np.zeros((0, 3, 3)), np.zeros((0, 3))
+
+
+class _Asking(QThread):
+    answered = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, ask: Callable[[str, str], Order], sentence: str, unit: str, parent: QWidget) -> None:
+        super().__init__(parent)
+        self._ask, self._sentence, self._unit = ask, sentence, unit
+
+    def run(self) -> None:
+        try:
+            self.answered.emit(self._ask(self._sentence, self._unit))
+        except (HelperCancelled, HelperNotReady, ValueError) as exc:
+            self.failed.emit(str(exc) or "Cancelled.")
+        except Exception:
+            log_handled_exception("The AI helper failed")
+            self.failed.emit("The helper could not read that: an error came up. It is written in the log.")
+
+
+class HelperModeMixin:
+    """Part of ``CadMainWindow`` (see the module docstring)."""
+
+    def _init_helper(self) -> None:
+        store = QtSettingsAdapter(self.settings)
+        self.helper_switch = HelperSwitch(store)
+        self.helper_engine = HelperEngine(store)
+        #: Asks to switch the AI on, and to open the download window; tests replace them
+        self.helper_confirm: Callable[[str, str], bool] = self._ask_helper_question
+        self.helper_line = HelperLine(self)
+        self.helper_bar = QToolBar("AI Helper", self)
+        self.helper_bar.setObjectName("helper_bar")
+        self.helper_bar.setMovable(False)
+        self.helper_bar.setStyleSheet("QToolBar { padding: 0px; }")
+        self.helper_bar.layout().setContentsMargins(0, 0, 0, 0)  # low: a small window needs the room
+        self.helper_bar.toggleViewAction().setVisible(False)
+        self.helper_bar.addWidget(self.helper_line)
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, self.helper_bar)
+        self.helper_card = HelperCard(self)
+        self.helper_dock = FloatingPanel(self.helper_card, self, self.viewport)
+        self.helper_line.sent.connect(self.ask_helper)
+        self.helper_line.cancelled.connect(self.cancel_helper)
+        self.helper_card.chosen.connect(self._on_helper_choice)
+        self.helper_card.typed.connect(self._on_helper_typed)
+        self.helper_card.closed.connect(self.cancel_helper)
+        self._helper_worker: _Asking | None = None
+        self._helper_order: Order | None = None
+        self._helper_found = Found()
+        self._helper_click: Click | None = None  # the side that is selected in the view
+        self._helper_saved_pick: str | None = None
+        self._helper_session: SolidFeatureSession | None = None
+        self._helper_note = ""
+        self._helper_opened_at = 0.0
+        self._helper_idle = QTimer(self)
+        self._helper_idle.setInterval(20_000)
+        self._helper_idle.timeout.connect(self.helper_engine.stop_if_idle)
+        self._helper_idle.start()
+
+    #: In a lower window (pixels) an open sketch needs the room of the line
+    LOW_WINDOW = 600
+
+    def _fit_helper_line(self) -> None:
+        """The line is always there, but for one case: a sketch is open, where it can do nothing, in a very low window."""
+        self.helper_bar.setVisible(self.sketch_state != "editing" or self.height() >= self.LOW_WINDOW)
+
+    # -- the sentence -------------------------------------------------------------------------------------------------------------------
+
+    def _helper_says(self, text: str) -> None:
+        self._status_label.setText(f"Helper: {text}")
+
+    def ask_helper(self, sentence: str) -> bool:
+        """Enter in the line. True when the AI was asked."""
+        if self._helper_worker is not None:
+            return False
+        if self.sketch_state != "idle":
+            if self.sketch_state == "feature" and self.feature_session is self._helper_session:
+                self._helper_says("look at the preview, then press OK or Cancel in the Hole panel.")
+            else:
+                self._helper_says("finish or cancel what is open first.")
+            return False
+        if not sentence.strip():
+            self._helper_says("type what you want, for example: add a 5 mm hole in each corner.")
+            return False
+        self._close_helper_card()
+        if self._last_build is None or self._last_build.shape is None:
+            self._helper_says("there is no part to put holes in yet. Draw a sketch and use Extrude first.")
+            return False
+        if not self.helper_switch.on:
+            if not self.helper_confirm(WARNING_TITLE, WARNING_TEXT):
+                self._helper_says("it is still switched off. Nothing was sent to the AI.")
+                return False
+            self.helper_switch.turn_on()
+        if not self.helper_engine.downloaded:
+            if self.helper_confirm("Get the AI model?", "The AI model is not on this computer yet. It is a download of 1.6 to 5.8 GB. Open the window for it?"):
+                LocalAiSettingsDialog(self).exec()
+            self._helper_says("press Enter again when the AI model is on this computer.")
+            return False
+        self._helper_says("thinking..." if self.helper_engine.running else "starting the AI, a few seconds...")
+        self.helper_line.set_busy(True)
+        worker = _Asking(self.helper_engine.ask, sentence, self._helper_unit(), self)
+        build = self._last_build
+        worker.answered.connect(lambda order: self._on_helper_answer(worker, order, build))
+        worker.failed.connect(lambda text: self._on_helper_failed(worker, text))
+        self._helper_worker = worker
+        worker.start()
+        return True
+
+    def _helper_unit(self) -> str:
+        return "in" if self.document.units.display_unit == Unit.INCH else "mm"
+
+    def _ask_helper_question(self, title: str, text: str) -> bool:
+        box = QMessageBox(self)
+        box.setWindowTitle(title)
+        box.setText(text)
+        yes = box.addButton("Switch It On" if title == WARNING_TITLE else "Open", QMessageBox.ButtonRole.AcceptRole)
+        no = box.addButton("Not Now", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(no)  # the Enter that sent the sentence must not switch it on
+        box.exec()
+        return box.clickedButton() is yes
+
+    def _helper_done(self, worker: _Asking) -> bool:
+        """The thread is through; False when its answer is no longer wanted."""
+        if worker is not self._helper_worker:
+            return False
+        self._helper_worker = None
+        release_worker(worker)
+        worker.deleteLater()
+        self.helper_line.set_busy(False)
+        return True
+
+    def _on_helper_failed(self, worker: _Asking, text: str) -> None:
+        if self._helper_done(worker):
+            self._helper_says(text)
+
+    def _on_helper_answer(self, worker: _Asking, order: Order, build: object) -> None:
+        if not self._helper_done(worker):
+            return
+        if build is not self._last_build or self.sketch_state != "idle" or order.unit != self._helper_unit():
+            self._helper_says("the part has changed meanwhile, so the answer was dropped. Press Enter to ask again.")
+            return
+        self.show_helper_order(order)
+
+    def cancel_helper(self) -> None:
+        """Esc in the line, Cancel in the line or on the card."""
+        if self._helper_worker is not None:
+            worker, self._helper_worker = self._helper_worker, None
+            self.helper_engine.stop()
+            release_worker(worker)
+            self.helper_line.set_busy(False)
+            self._helper_says("cancelled.")
+        elif self._helper_order is not None:
+            self._close_helper_card()
+            self._helper_says("cancelled; the part is unchanged.")
+        else:
+            self.viewport.setFocus()
+
+    # -- the card -----------------------------------------------------------------------------------------------------------------------
+
+    def show_helper_order(self, order: Order) -> None:
+        """Show what was understood. When nothing is missing the Hole panel opens at once."""
+        first = self._helper_order is None
+        self._helper_order = order
+        self.act_sketch_escape.setEnabled(True)  # Esc closes the card, wherever the focus is
+        if order.refused:
+            self.helper_card.show_refusal(order.sentence, order.refused)
+            self._helper_says(order.refused)
+        elif not self._refresh_helper_card():
+            return
+        if first:
+            self.helper_dock.show()
+            self.helper_dock.raise_()
+        self.helper_dock.place()
+        self.helper_card.focus_first()
+
+    def _find_helper_places(self, order: Order) -> Found:
+        shown = self._placement if self.on_bed else type(self._placement)()
+        thin = self.print_panel.limits().wall_mm
+        return find(order, self._last_build.shape, self._helper_click, lambda mm: said_size(mm, order.unit), shown=shown, thinnest_mm=thin)
+
+    def _refresh_helper_card(self, wrong: dict[str, tuple[str, str]] | None = None) -> bool:
+        """False when the card has done its work: the panel is open, or an error came up."""
+        order = self._helper_order
+        assert order is not None
+        try:
+            found = self._helper_found = self._find_helper_places(order)
+        except Exception:
+            log_handled_exception("The AI helper could not find the place")
+            self._close_helper_card()
+            self._helper_says("I could not find that place on the part (see the log). Use Hole and click it.")
+            return False
+        questions = order.questions()
+        if found.question is not None:
+            questions.append(found.question)
+        if not questions and found.centers:
+            self._open_helper_holes(order, found)
+            return False
+        self.helper_card.show_order(order, questions, where=self._helper_where(order, found), notes=[*order.notes, *found.notes], wrong=wrong)
+        self._light_up_helper(found)
+        self._wait_for_side(any(q.key in ("face", "click") for q in questions) or order.place is Place.HERE)
+        self._helper_says(questions[0].text if questions else "")
+        self._refresh_prompt()
+        return True
+
+    def _helper_prompt(self) -> str:
+        """What the line under the view says while the card is open."""
+        order = self._helper_order
+        if order is None or order.refused:
+            return ""
+        question = next((q for q in [self._helper_found.question] if q is not None and q.key in ("face", "click")), None)
+        return f"Helper: {question.text}" if question is not None else "Helper: answer the questions on the card, or click another side of the part."
+
+    @staticmethod
+    def _helper_where(order: Order, found: Found) -> str:
+        if found.face is None:
+            return ""
+        what = {Place.EACH_CORNER: f"{len(found.lit)} corners of", Place.MIDDLE: "the middle of", Place.HERE: "where you clicked on"}[order.place]
+        return f"{what} {found.side} (lit in the view)"
+
+    def _light_up_helper(self, found: Found) -> None:
+        move = self._placement if self.on_bed else type(self._placement)()
+        areas, mesh = _NO_AREAS, self._design_mesh
+        if found.face is not None and mesh is not None:
+            areas = move.points(mesh.vertices[mesh.triangles[mesh.face_ids == found.face]])
+        points = move.points(np.array(found.lit)) if found.lit else _NO_POINTS
+        self.viewport.set_lit_marks(areas, points)
+
+    def _wait_for_side(self, wait: bool) -> None:
+        """While a side or a point has to be clicked, only faces can be picked."""
+        if wait and self._helper_saved_pick is None:
+            self._helper_saved_pick = self.viewport._selection_mode
+            self.viewport.set_selection_mode("face")
+        elif not wait and self._helper_saved_pick is not None:
+            self.viewport.set_selection_mode(self._helper_saved_pick)
+            self._helper_saved_pick = None
+
+    def _close_helper_card(self) -> None:
+        if self._helper_order is None:
+            return
+        self._helper_order, self._helper_found = None, Found()
+        self._wait_for_side(False)
+        self.helper_dock.hide()
+        self.act_sketch_escape.setEnabled(self.sketch_state != "idle")
+        self._draw_print_marks()  # in place of what was lit
+        self._refresh_prompt()
+        self.helper_line.edit.setFocus()
+
+    def _on_helper_choice(self, question: Question, choice: int) -> None:
+        if self._helper_order is None:
+            return
+        order, wrong = self._with_typed(self._helper_order, {f: b.text() for f, b in self.helper_card.boxes.items() if f != question.key})
+        try:
+            self._helper_order = order.choose(question, choice)
+        except (ValueError, IndexError, StopIteration):
+            log_handled_exception("The AI helper could not use an answer")
+        self._after_helper_answer(wrong)
+
+    def _on_helper_typed(self, texts: dict[str, str]) -> None:
+        if self._helper_order is None:
+            return
+        self._helper_order, wrong = self._with_typed(self._helper_order, texts, all_of_them=True)
+        self._after_helper_answer(wrong)
+
+    @staticmethod
+    def _with_typed(order: Order, texts: dict[str, str], *, all_of_them: bool = False) -> tuple[Order, dict[str, tuple[str, str]]]:
+        """The boxes of the card, read. An empty box is only a fault when Enter was pressed and nothing at all was typed."""
+        wrong = {}
+        for field, text in texts.items():
+            if not text.strip() and not (all_of_them and not any(t.strip() for t in texts.values())):
+                continue
+            try:
+                order = order.typed(field, text)
+            except ValueError as exc:
+                wrong[field] = (text, str(exc))
+        return order, wrong
+
+    def _after_helper_answer(self, wrong: dict[str, tuple[str, str]]) -> None:
+        if self._refresh_helper_card(wrong):
+            self.helper_dock.place()
+            self.helper_card.focus_first()
+
+    # -- the part and the view ----------------------------------------------------------------------------------------------------------
+
+    def _helper_selected(self, sel: SelectionInfo) -> None:
+        """Something was clicked on the part while no tool is open."""
+        if sel.kind == "face":
+            point = sel.world_mm
+            if point is not None and self.on_bed:
+                point = self._placement.inverse().point(point)
+            self._helper_click = Click(sel.entity_id, point)
+        else:
+            self._helper_click = None
+        if self._helper_order is not None and not self._helper_order.refused and self._last_build is not None:
+            order, wrong = self._with_typed(self._helper_order, {f: b.text() for f, b in self.helper_card.boxes.items()})
+            self._helper_order = order
+            self._after_helper_answer(wrong)
+
+    def _helper_part_changed(self) -> None:
+        """The part was built again, or its unit was changed: what was found no longer holds."""
+        self._helper_click = None
+        if self._helper_order is not None:
+            self._close_helper_card()
+            self._helper_says("the part has changed. Press Enter in the line to ask again.")
+
+    # -- the holes ----------------------------------------------------------------------------------------------------------------------
+
+    def _open_helper_holes(self, order: Order, found: Found) -> bool:
+        """The normal Hole panel, filled in, with its preview. OK is left to the user."""
+        assert order.size is not None and order.depth is not None and found.face is not None
+        self._close_helper_card()
+        try:
+            session = SolidFeatureSession(self.document, "hole")  # (never on circles of a sketch that is lying around)
+            shape = session.pick_shape()
+            if shape is None or not shape.IsSame(self._last_build.shape):
+                raise ValueError("The Hole tool works on another body than the one that is shown")
+            session.set_placement_face(found.face)
+            for point in found.centers:
+                session.add_center_world(point)
+            if len(session.centers_uv()) != len(found.centers):
+                raise ValueError("Two holes fall together")
+            if order.screw:
+                session.apply_preset(order.screw, "normal")
+            else:
+                session.set_fields(size="", fit="", diameter=order.size)  # (it starts as an M3 hole, which nobody asked for)
+            if order.depth == THROUGH:
+                session.set_fields(extent=ExtrudeExtent.THROUGH_ALL.value)
+            else:
+                session.set_fields(extent=ExtrudeExtent.BLIND.value, depth=order.depth)
+        except Exception:
+            log_handled_exception("The AI helper could not open the Hole panel")
+            self._helper_says("the holes could not be placed (see the log). Use Hole and click the places.")
+            return False
+        self._helper_session = session
+        self._helper_note = "\n".join([f'From "{order.sentence}": {self._helper_where(order, found).removesuffix(" (lit in the view)")}.', *order.notes, *found.notes])
+        self._helper_opened_at = time.monotonic()
+        if not self._enter_feature_mode(session, f"{session.feature.name} (from the helper)"):
+            return False
+        self._helper_opened_at = time.monotonic()  # (the preview takes a moment)
+        self.helper_line.edit.setFocus()  # an Enter that comes now does nothing
+        n = len(found.centers)
+        self._helper_says(f"{n} hole{'s' if n != 1 else ''} to look at. Press OK in the panel if they are right.")
+        return True
+
+    def _helper_enter_is_early(self, auto_repeat: bool) -> bool:
+        """An Enter that was meant for the line or the card: a key held down, or pressed twice."""
+        if self.feature_session is None or self.feature_session is not self._helper_session:
+            return False
+        return auto_repeat or time.monotonic() - self._helper_opened_at < ENTER_WAIT_S
+
+    def _helper_label(self, session: SolidFeatureSession, label: str) -> str:
+        """The name of the undo step: what was made, also when sizes were changed in the panel."""
+        if session is not self._helper_session:
+            return label
+        n = session.hole_count()
+        self.helper_line.edit.clear()
+        return f"Helper: {n} hole{'s' if n != 1 else ''}, {said_size(session.feature.diameter.mm, self._helper_unit())}"
+
+    # -- the end ------------------------------------------------------------------------------------------------------------------------
+
+    def helper_switch_changed(self) -> None:
+        if not self.helper_switch.on:
+            self.cancel_helper() if self._helper_worker is not None else self._close_helper_card()
+            self.helper_engine.stop()
+
+    def _stop_helper(self) -> None:
+        self._helper_idle.stop()
+        worker, self._helper_worker = self._helper_worker, None
+        self.helper_engine.stop()
+        release_worker(worker)

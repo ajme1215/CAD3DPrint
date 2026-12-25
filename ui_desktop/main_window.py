@@ -120,6 +120,7 @@ from sketch_ingest.size_text import typed_size_mm
 from ui_desktop.crash_guard import log_handled_exception
 from ui_desktop.drawing_studio_dialog import BaseDrawingStudioDialog
 from ui_desktop.feature_tree import FeatureTreeWidget
+from ui_desktop.helper_mode import HelperModeMixin
 from ui_desktop.inspector import PropertyInspectorWidget
 from ui_desktop.local_ai_settings_dialog import LocalAiSettingsDialog
 from ui_desktop import mouse
@@ -194,7 +195,7 @@ class DocumentSnapshot:
 PLANE_WORDS = {"XY": "Top (XY)", "XZ": "Front (XZ)", "YZ": "Side (YZ)"}
 
 
-class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMixin, TipsMixin, QMainWindow):
+class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMixin, TipsMixin, HelperModeMixin, QMainWindow):
     """Standalone parametric CAD main window."""
 
     def __init__(self, *, init_vtk: bool = True) -> None:
@@ -408,6 +409,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         self.viewport.arrow_dragged.connect(self.arrow_drag_display)
         self.viewport.arrow_released.connect(self.arrow_release_display)
 
+        self._init_helper()  # the line at the top (ui_desktop/helper_mode.py)
         self._init_panels()
         self._build_menus_and_toolbar()
         self._line_up()
@@ -1006,6 +1008,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         result = self.document.rebuild()
         self._selected_edge = None  # edge indices belong to the previous model
         self._last_build = result
+        self._helper_part_changed()
         self.feature_tree.refresh(self.document, result, hidden_bodies=self.hidden_bodies, hidden_sketches=self.hidden_sketches)
 
         # Keep selected feature synced in inspector
@@ -1142,6 +1145,9 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
                 self.viewport.clear_selection()
             return
         self._selected_edge = sel.entity_id if sel.kind == "edge" else None
+        self._helper_selected(sel)
+        if self.sketch_state != "idle":
+            return  # that click was the last thing the helper needed: its panel is open
         if sel.kind == "sketch":
             self._sketch_picked(sel.entity_id)
             return
@@ -1177,6 +1183,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         if raw_val is not None:
             unit = Unit(raw_val)
             self.document.units.display_unit = unit
+            self._helper_part_changed()
             self.viewport.set_unit(unit)
             self.inspector.set_document_units(self.document.units)
             self.feature_tree.refresh(
@@ -1552,6 +1559,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         self._leave_bed()
         self.sketch_session = session
         self.sketch_state = "editing"
+        self._fit_helper_line()  # (before the panel opens, or a low window grows)
         self._sketch_title = title
         self.sketch_selection.clear()
         self.sketch_tools = SketchToolState(grid_step_mm=self._grid_snap_step(), grid_snap=self.act_grid_snap.isChecked())
@@ -1666,6 +1674,8 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         if self.sketch_state == "lay_flat":
             return "Lay Flat: click the flat face the part stands on when it is printed."
         if self.sketch_state != "editing":
+            if helper := self._helper_prompt():
+                return helper
             if self._stand_problem:
                 return self._stand_problem_text()
             if self.on_bed:
@@ -1691,6 +1701,9 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
     def _update_sketch_ui(self) -> None:
         editing = self.sketch_state == "editing"
         idle = self.sketch_state == "idle"
+        if not idle:
+            self._close_helper_card()
+        self._fit_helper_line()
         if not idle and self.sketch_state != "lay_flat":
             self._forget_print_check()
         for obj in self._sketch_locked:
@@ -1717,7 +1730,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         self.act_finish_sketch.setEnabled(editing)
         self.panel_actions["Sketch"].setEnabled(editing)
         self.act_cancel_sketch.setEnabled(self.sketch_state in ("pick_face", "editing"))
-        self.act_sketch_escape.setEnabled(not idle)
+        self.act_sketch_escape.setEnabled(not idle or self._helper_order is not None)
         self.act_sketch_delete.setEnabled(editing)
         if not editing:
             self.constraint_pick = None
@@ -1778,6 +1791,9 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         self.viewport.render()
 
     def sketch_escape(self) -> None:
+        if self.sketch_state == "idle" and self._helper_order is not None:
+            self.cancel_helper()
+            return
         if self.sketch_state == "feature":
             self.feature_escape()
             return
@@ -2044,6 +2060,8 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
             and obj.window() is self
             and self._enter_means_ok(QApplication.focusWidget())
         ):
+            if self._helper_enter_is_early(event.isAutoRepeat()):
+                return True
             # Feature panel: Enter = OK in the panel or the view (the typed value is read first)
             if self.sketch_state == "tool":
                 self.commit_tool()
@@ -2114,6 +2132,8 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
             self.settings_dialog = SettingsDialog(self.settings, self)
             self.settings_dialog.changed.connect(self.apply_mouse_settings)
             self.settings_dialog.changed.connect(self._refresh_prompt)
+            self.settings_dialog.helper_changed.connect(self.helper_switch_changed)
+            self.settings_dialog.ai_settings_requested.connect(self._open_local_ai_settings_dialog)
         self.settings_dialog.show()
         self.settings_dialog.raise_()
         return self.settings_dialog
@@ -3192,6 +3212,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
             msg = exc.args[0] if exc.args else exc
             self._status_label.setText(f"Not applied: {msg}")
             return None  # the panel stays open
+        label = self._helper_label(session, label)
         self._exit_feature_mode()
         self.rebuild_document()
         self._commit_document(label)
@@ -3220,6 +3241,8 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         """What the owner should know about the feature a panel is opened for."""
         notes = ["Suppressed: previewed as active, kept suppressed on OK."] if session.feature.suppressed else []
         formulas = [] if session.is_new else [f"{label} = {formula}" for _ref, label, formula in followed(self.document, session.feature.id)]
+        if session is self._helper_session:
+            notes.append(self._helper_note)
         if formulas:
             notes.append(f"{'; '.join(formulas)}. A number typed here ends the formula.")
         return "\n".join(notes)
@@ -3679,6 +3702,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
             event.ignore()
             return
         self._save_layout()
+        self._stop_helper()
         if self.sketch_state == "feature":
             self.cancel_solid_feature()  # (also stops the panel's pending preview)
         self.cancel_tool()

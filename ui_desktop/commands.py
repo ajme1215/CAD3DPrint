@@ -85,7 +85,7 @@ COMMANDS: dict[str, Command] = {c.id: c for c in (
     # Everywhere
     Command("undo", "Undo", "Take the last change back.", "back, revert, mistake", BOTH, "Ctrl+Z", "undo"),
     Command("redo", "Redo", "Do again what you took back.", "forward, again", BOTH, "Ctrl+Y", "redo"),
-    Command("settings", "Settings", "Choose how the mouse moves the view.", "mouse, preferences, options, blender, fusion, bambu, wheel", BOTH, "Ctrl+,", "settings"),
+    Command("settings", "Settings", "Choose how the mouse moves the view, and switch the AI helper on or off.", "mouse, ai helper, assistant, type a sentence, preferences, options, blender, fusion, bambu, wheel", BOTH, "Ctrl+,", "settings"),
     Command("ai_settings", "Drawing Ingest and Local AI Settings", "Turn the AI that reads drawings on or off.", "ai, model, preferences, options", BOTH, "Ctrl+Shift+,", "studio"),
     Command("view_iso", "View from the Corner", "See the part from a corner, with three sides at once.", "iso, isometric, 3d view, home", BOTH, "Alt+1", "body"),
     Command("view_front", "View from the Front", "Look straight at the front.", "front view", BOTH, "Alt+2", "view"),

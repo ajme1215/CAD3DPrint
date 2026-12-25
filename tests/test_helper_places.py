@@ -101,6 +101,12 @@ def test_a_click_that_does_not_agree_with_the_words_is_asked():
     assert found.side == "the front side, which you clicked" and {p[1] for p in found.centers} == {0}
 
 
+def test_a_clicked_place_is_not_said_twice():
+    shape = prism(PLATE)
+    (top,) = faces_looking(shape, (0, 0, 1))
+    assert look(here(size=2), shape, Click(top, (9, 9, 10))).side == "the top side"
+
+
 def test_the_middle():
     assert at(look(middle(), prism(PLATE))) == [(30, 20, 10)]
     assert at(look(middle(), rod(3, 4, 0, 20, 5))) == [(3, 4, 5)]
