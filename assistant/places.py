@@ -74,11 +74,12 @@ def _side(order: Order, shape: TopoDS_Shape, click: Click | None, shown: Placeme
     if click is not None and not _is_flat(shape, click.face):
         return Found(question=Question("click" if order.place is Place.HERE else "face", "That side is not flat. Click a flat side."))
     way = shown.inverse().direction(WAYS[order.side or "top"])
-    looking = faces_looking(shape, way)
+    looking = faces_looking(shape, way) if click is None or order.side else []  # (slow for a part with very many faces)
     if click is not None:
         if order.side and click.face not in looking:
             return Found(question=Question("click" if order.place is Place.HERE else "face", f"You typed {order.side}, but another side is selected. Click the side you mean."))
-        name = next((n for n, w in WAYS.items() if click.face in faces_looking(shape, shown.inverse().direction(w))), "")
+        normal = shown.direction(inspect_face(shape, click.face).normal or (0.0, 0.0, 0.0))
+        name = next((n for n, w in WAYS.items() if sum(a * b for a, b in zip(normal, w, strict=True)) > 1.0 - 1e-6), "")
         if order.place is Place.HERE:
             return Found(click.face, f"the {name} side" if name else "that side")  # ("where you clicked" is said beside it)
         return Found(click.face, f"the {name} side, which you clicked" if name else "the side you clicked")
@@ -152,4 +153,7 @@ def _placed(order: Order, shape: TopoDS_Shape, where: Found, outline: FaceOutlin
         bottom = min((p[0][1] for p in pieces if p), default=math.inf)
         if float(order.depth) >= bottom - WALL_TOL_MM:
             notes.append(f"{text(float(order.depth))} deep goes all the way through: the part is {text(bottom)} thick there.")
+        walls = max(sum(start < float(order.depth) - WALL_TOL_MM for start, _end in p) for p in pieces)
+        if walls > 1:
+            notes.append(f"{text(float(order.depth))} deep cuts into {walls} walls.")
     return replace(where, centers=points, notes=tuple(notes))

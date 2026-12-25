@@ -41,7 +41,9 @@ _TOKEN_RE = re.compile(
 )
 _UNIT_AFTER_RE = re.compile(rf"\s*[-.]?\s*(?:(?P<u>{_UNIT})|(?P<other>{_OTHER_UNIT}))", re.IGNORECASE)
 # "holes of 5 in the corners": no inches
-_IN_A_PLACE_RE = re.compile(r"\s+(?:the|each|every|all|an?|my|both|middle|cent(?:er|re)|corners?|one|this|that)\b", re.IGNORECASE)
+_IN_A_PLACE_RE = re.compile(r"\s+(?:the|each|every|my|both|middle|cent(?:er|re)|corners?|this|that)\b", re.IGNORECASE)
+# "5 in deep", "1 in through", "2 in.": inches for sure. In a part in mm every other "5 in ..." can be 5 mm "in ..." or a slip, so it is asked about
+_SURE_INCHES_RE = re.compile(r"\s*(?:$|[,.;:!?)]|(?:deep|wide|across|thick|holes?|screws?|bolts?|drill|bit|away|through|thru)\b)", re.IGNORECASE)
 _PLAIN_SIGNS = frozenset(",.;:!?-–—()")
 
 
@@ -147,6 +149,10 @@ def _number(text: str, m: re.Match[str], unit: str) -> tuple[Number, int]:
     after = _UNIT_AFTER_RE.match(text, end)
     if after is not None and after["u"] and after["u"].lower() == "in" and _IN_A_PLACE_RE.match(text, after.end()):
         after = None
+    in_or_inches = (
+        after is not None and after["u"] is not None and after["u"].lower() == "in" and unit == "mm" and share is None
+        and text[after.start("u") - 1].isspace() and not _SURE_INCHES_RE.match(text, after.end())
+    )
     value = whole + (share or 0.0)
     unusable = not math.isfinite(value) or value <= 0 or text[max(start - 1, 0) : start] in ("#", "/") or (start > 0 and text[start - 1] in "-–−" and _is_minus(text, start - 1))
     if after is not None:
@@ -156,7 +162,9 @@ def _number(text: str, m: re.Match[str], unit: str) -> tuple[Number, int]:
     if unusable:
         return Number(start, end, text[start:end]), end
     number = Number(start, end, text[start:end], mm=value * UNIT_MM[own or unit], unit=own)
-    if m["whole"] and "-" not in m["gap"]:  # "4 1/4 inch holes"
+    if in_or_inches:
+        number = replace(number, choices=((None, value), (None, value * UNIT_MM["in"])))
+    elif m["whole"] and "-" not in m["gap"]:  # "4 1/4 inch holes"
         number = replace(number, choices=((None, number.mm), (int(whole), share * UNIT_MM[own or unit])))  # type: ignore[arg-type, operator]
     elif share is not None and not own and unit == "mm":  # nobody writes 1/4 for a quarter of a millimeter
         number = replace(number, choices=((None, value * UNIT_MM["in"]), (None, value)))

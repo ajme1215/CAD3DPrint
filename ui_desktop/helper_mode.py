@@ -13,8 +13,8 @@ import numpy as np
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import QMessageBox, QToolBar, QWidget
 
-from assistant.engine import WARNING_TEXT, WARNING_TITLE, HelperCancelled, HelperEngine, HelperNotReady, HelperSwitch
-from assistant.order import THROUGH, Order, Place, Question
+from assistant.engine import WARNING_TEXT, WARNING_TITLE, HelperCancelled, HelperEngine, HelperNoModel, HelperNotReady, HelperSwitch
+from assistant.order import ROLES, THROUGH, Order, Place, Question
 from assistant.places import Click, Found, find
 from assistant.words import said_size
 from cad_core.modeling.feature_edit import SolidFeatureSession
@@ -35,7 +35,7 @@ _NO_AREAS, _NO_POINTS = np.zeros((0, 3, 3)), np.zeros((0, 3))
 
 class _Asking(QThread):
     answered = Signal(object)
-    failed = Signal(str)
+    failed = Signal(str, bool)  # why, and whether the model has to be downloaded first
 
     def __init__(self, ask: Callable[[str, str], Order], sentence: str, unit: str, parent: QWidget) -> None:
         super().__init__(parent)
@@ -45,10 +45,10 @@ class _Asking(QThread):
         try:
             self.answered.emit(self._ask(self._sentence, self._unit))
         except (HelperCancelled, HelperNotReady, ValueError) as exc:
-            self.failed.emit(str(exc) or "Cancelled.")
+            self.failed.emit(str(exc) or "Cancelled.", isinstance(exc, HelperNoModel))
         except Exception:
             log_handled_exception("The AI helper failed")
-            self.failed.emit("The helper could not read that: an error came up. It is written in the log.")
+            self.failed.emit("The helper could not read that: an error came up. It is written in the log.", False)
 
 
 class HelperModeMixin:
@@ -82,7 +82,7 @@ class HelperModeMixin:
         self._helper_click: Click | None = None  # the side that is selected in the view
         self._helper_saved_pick: str | None = None
         self._helper_session: SolidFeatureSession | None = None
-        self._helper_note = ""
+        self._helper_note = self._helper_sentence = ""
         self._helper_opened_at = 0.0
         self._helper_idle = QTimer(self)
         self._helper_idle.setInterval(20_000)
@@ -118,22 +118,20 @@ class HelperModeMixin:
         if self._last_build is None or self._last_build.shape is None:
             self._helper_says("there is no part to put holes in yet. Draw a sketch and use Extrude first.")
             return False
+        if not self.viewport.model_visible:
+            self._helper_says("the part is hidden. Show it first (the tick beside Main in the Feature History), so that you see where the holes go.")
+            return False
         if not self.helper_switch.on:
             if not self.helper_confirm(WARNING_TITLE, WARNING_TEXT):
                 self._helper_says("it is still switched off. Nothing was sent to the AI.")
                 return False
             self.helper_switch.turn_on()
-        if not self.helper_engine.downloaded:
-            if self.helper_confirm("Get the AI model?", "The AI model is not on this computer yet. It is a download of 1.6 to 5.8 GB. Open the window for it?"):
-                LocalAiSettingsDialog(self).exec()
-            self._helper_says("press Enter again when the AI model is on this computer.")
-            return False
         self._helper_says("thinking..." if self.helper_engine.running else "starting the AI, a few seconds...")
         self.helper_line.set_busy(True)
         worker = _Asking(self.helper_engine.ask, sentence, self._helper_unit(), self)
         build = self._last_build
         worker.answered.connect(lambda order: self._on_helper_answer(worker, order, build))
-        worker.failed.connect(lambda text: self._on_helper_failed(worker, text))
+        worker.failed.connect(lambda text, no_model: self._on_helper_failed(worker, text, no_model))
         self._helper_worker = worker
         worker.start()
         return True
@@ -161,9 +159,14 @@ class HelperModeMixin:
         self.helper_line.set_busy(False)
         return True
 
-    def _on_helper_failed(self, worker: _Asking, text: str) -> None:
-        if self._helper_done(worker):
-            self._helper_says(text)
+    def _on_helper_failed(self, worker: _Asking, text: str, no_model: bool) -> None:
+        if not self._helper_done(worker):
+            return
+        self._helper_says(text)
+        if no_model:
+            if self.helper_confirm("Get the AI model?", "The AI model is not on this computer yet. It is a download of 1.6 to 5.8 GB. Open the window for it?"):
+                LocalAiSettingsDialog(self).exec()
+            self._helper_says("press Enter again when the AI model is on this computer.")
 
     def _on_helper_answer(self, worker: _Asking, order: Order, build: object) -> None:
         if not self._helper_done(worker):
@@ -324,8 +327,15 @@ class HelperModeMixin:
             self._helper_click = None
         if self._helper_order is not None and not self._helper_order.refused and self._last_build is not None:
             order, wrong = self._with_typed(self._helper_order, {f: b.text() for f, b in self.helper_card.boxes.items()})
+            asked = self._helper_found.question
+            if asked is not None and asked.key == "click" and self._helper_click is not None and order.place is Place.MIDDLE:
+                order = order.with_place(Place.HERE)  # there is no material in the middle: it was asked to click another place
             self._helper_order = order
             self._after_helper_answer(wrong)
+
+    def _helper_unselected(self) -> None:
+        """Nothing is lit any more: a side that was clicked before does not count."""
+        self._helper_click = None
 
     def _helper_part_changed(self) -> None:
         """The part was built again, or its unit was changed: what was found no longer holds."""
@@ -362,8 +372,9 @@ class HelperModeMixin:
             log_handled_exception("The AI helper could not open the Hole panel")
             self._helper_says("the holes could not be placed (see the log). Use Hole and click the places.")
             return False
-        self._helper_session = session
-        self._helper_note = "\n".join([f'From "{order.sentence}": {self._helper_where(order, found).removesuffix(" (lit in the view)")}.', *order.notes, *found.notes])
+        self._helper_session, self._helper_sentence = session, order.sentence
+        where = self._helper_where(order, found).removesuffix(" (lit in the view)")
+        self._helper_note = "\n".join([f'From "{order.sentence}": {where}.', *self._helper_sizes(order), *order.notes, *found.notes])
         self._helper_opened_at = time.monotonic()
         if not self._enter_feature_mode(session, f"{session.feature.name} (from the helper)"):
             return False
@@ -372,6 +383,17 @@ class HelperModeMixin:
         n = len(found.centers)
         self._helper_says(f"{n} hole{'s' if n != 1 else ''} to look at. Press OK in the panel if they are right.")
         return True
+
+    @staticmethod
+    def _helper_sizes(order: Order) -> list[str]:
+        """Which words became which size, so that a wrong one is seen before OK."""
+        out = []
+        for field, mm in (("size", order.size), ("depth", order.depth), ("edge", order.edge)):
+            meaning = "all the way through" if mm == THROUGH else ROLES[field]
+            words = " ".join(order.sentence[m.start : m.end] for m in order.marks if m.meaning == meaning)
+            if words and mm is not None:
+                out.append(f'"{words}": {meaning}' + ("" if mm == THROUGH else f", {said_size(float(mm), order.unit)}"))
+        return out
 
     def _helper_enter_is_early(self, auto_repeat: bool) -> bool:
         """An Enter that was meant for the line or the card: a key held down, or pressed twice."""
@@ -384,7 +406,8 @@ class HelperModeMixin:
         if session is not self._helper_session:
             return label
         n = session.hole_count()
-        self.helper_line.edit.clear()
+        if " ".join(self.helper_line.edit.text().split()) == self._helper_sentence:
+            self.helper_line.edit.clear()  # (not what was typed meanwhile)
         return f"Helper: {n} hole{'s' if n != 1 else ''}, {said_size(session.feature.diameter.mm, self._helper_unit())}"
 
     # -- the end ------------------------------------------------------------------------------------------------------------------------

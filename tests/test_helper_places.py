@@ -159,3 +159,9 @@ def test_top_is_the_top_of_what_is_seen():
     assert {p[0] for p in found.centers} == {0} and len(found.centers) == 4
     (left,) = faces_looking(shape, (-1, 0, 0))
     assert look(corners(size=2, edge=3), shape, Click(left, (0, 1, 1)), shown=turned).side == "the top side, which you clicked"
+
+
+def test_a_blind_hole_that_reaches_a_second_wall_says_so():
+    tunnel = cut(box(0, 0, 0, 20, 20, 20), box(3, -1, 3, 14, 22, 14))
+    found = look(middle(size=4, depth=18.0), tunnel)
+    assert found.centers and any("2 walls" in n for n in found.notes)

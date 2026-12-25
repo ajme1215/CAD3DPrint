@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
 import textwrap
 import threading
 import time
@@ -12,15 +15,13 @@ import pytest
 import assistant.engine as engine_module
 from assistant.engine import IDLE_S, HelperCancelled, HelperEngine, HelperNotReady, HelperSwitch
 from assistant.order import Place
-from sketch_ingest.local_ai import JsonFileSettingsStore, LlamaServerConfig, LlamaServerManager, LocalAiSettingsManager
-from sketch_ingest.local_ai.runtime import _LIVE_MANAGERS
+from sketch_ingest.local_ai import JsonFileSettingsStore, LlamaServerConfig, LlamaServerManager, LocalAiRuntimeError, LocalAiSettingsManager
+from sketch_ingest.local_ai.runtime import _LIVE_MANAGERS, another_model_runs
 
 ANSWER = '{"action": "hole", "size": "5 mm", "depth": "not said", "edge_distance": "not said", "place": "each_corner", "side": "not_said"}'
 
 
 def fake_server(path: Path, *, start_s: float = 0.0, answer_s: float = 0.0, answer: str = ANSWER) -> Path:
-    import sys
-
     path.write_text(textwrap.dedent(f"""\
         #!{sys.executable}
         import http.server, json, sys, time
@@ -178,6 +179,62 @@ def test_without_the_model_it_says_so(tmp_path, monkeypatch):
     LocalAiSettingsManager(JsonFileSettingsStore(tmp_path / "s.json")).set_selected_tier("a model of last year", "x")
     monkeypatch.undo()
     assert not HelperEngine(JsonFileSettingsStore(tmp_path / "s.json")).downloaded
+
+
+def test_stopped_before_there_is_a_process(make, tmp_path):
+    """A stop, or a drawing that starts, in the moment before the model's process exists."""
+    config = LlamaServerConfig(fake_server(tmp_path / "s", start_s=30), tmp_path / "model.gguf", tmp_path / "mmproj.gguf")
+    make()
+    for server, cancelled in ((LlamaServerManager(config, gives_way=True), lambda: True), (LlamaServerManager(config, gives_way=True), lambda: False)):
+        server.gave_way = not cancelled()
+        begun = time.monotonic()
+        with pytest.raises(LocalAiRuntimeError, match="stopped"):
+            server.start(cancelled)
+        assert time.monotonic() - begun < 3 and not server.is_running() and server not in list(_LIVE_MANAGERS)
+
+
+def test_a_failed_start_is_not_kept_as_running(tmp_path):
+    server = LlamaServerManager(LlamaServerConfig(tmp_path / "none", tmp_path / "none", tmp_path / "none"))
+    with pytest.raises(LocalAiRuntimeError):
+        server.start()
+    assert not server.is_running() and not another_model_runs()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="not built for Windows yet")
+def test_the_model_ends_when_the_program_is_killed(make, tmp_path):
+    make()
+    script = tmp_path / "crash.py"
+    script.write_text(textwrap.dedent(f"""\
+        import os, signal, sys
+        from pathlib import Path
+        sys.path.insert(0, {str(Path(__file__).parent.parent)!r})
+        from sketch_ingest.local_ai import LlamaServerConfig, LlamaServerManager
+        server = LlamaServerManager(LlamaServerConfig(*(Path({str(tmp_path)!r}) / n for n in ("server0", "model.gguf", "mmproj.gguf"))))
+        server.start()
+        print(server._proc.pid, flush=True)
+        os.kill(os.getpid(), signal.SIGKILL)
+        """), encoding="utf-8")
+    pid = int(subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=60).stdout)
+
+    def gone():
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        status = Path(f"/proc/{pid}/stat")
+        return status.exists() and status.read_text().rsplit(")", 1)[1].split()[0] == "Z"
+
+    wait_until(gone)
+
+
+def test_the_computer_is_looked_at_once_and_not_for_the_window(make, monkeypatch):
+    engine, looks = make(), []
+    real = engine_module.detect_hardware_profile
+    monkeypatch.setattr(engine_module, "detect_hardware_profile", lambda: looks.append(1) or real())
+    assert not engine.running and not engine.stop_if_idle() and not looks
+    engine.ask("add a 5 mm hole in each corner")
+    engine.ask("add a 5 mm hole in each corner")
+    assert looks == [1]
 
 
 def test_an_empty_sentence_never_starts_the_model(make):

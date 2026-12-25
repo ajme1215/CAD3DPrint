@@ -253,13 +253,115 @@ def test_what_it_cannot_do_it_says(action):
 
 
 def test_a_row_and_a_place_from_one_edge_are_refused_with_the_way_by_hand():
+    assert "in a row" in check("3 holes in a row, 20 mm apart", form(place="row")).refused
+    assert "from one edge" in check("a hole 1 inch from the left edge", form(edge="1 inch", place="from_one_edge")).refused
     assert "Pattern" in check("3 holes in a row, 20 mm apart", form(place="row")).refused
     assert "Sketch on Face" in check("a hole 1 inch from the left edge", form(edge="1 inch", place="from_one_edge")).refused
     # also when the form calls it "each corner"
     for text in ["3 5 mm holes in a row", "a 5 mm hole 1 inch from the left edge", "hole 10 mm in from the front and 20 mm from the right side", "holes 20 mm apart", "a grid of 5 mm holes"]:
-        assert "yet" in check(text, form(size="5 mm", edge="1 inch", depth="through", place="each_corner")).refused, text
+        assert any(w in check(text, form(size="5 mm", edge="1 inch", depth="through", place="each_corner")).refused for w in ("in a row", "from one edge")), text
     for text in ["a 5 mm hole in the middle of the front, 8 mm deep", "5 mm holes on the left side in each corner, 3 mm from the edges", "a 5 mm hole in line with the rest"]:
         assert not check(text, form(size="5 mm")).refused, text
+
+
+# -- found by the review of 2026-12-24: each of these made a wrong hole without a question. The forms are what the real models answered --
+
+M, C, H = "middle", "each_corner", "here"
+
+
+@pytest.mark.parametrize("sentence, answers, field, key", [
+    ("a hole 3 in diameter in the middle, through", dict(size="3", place=M), "size", "number"),
+    ("a hole 6 in diameter in the middle, through", dict(size="6 in", place=M), "size", "number"),
+    ("a 4 mm hole in the middle, 5 in depth", dict(size="4 mm", depth="5", place=M), "depth", "number"),
+    ("a hole of 5 in teh middle, through", dict(size="5", place=M), "size", "number"),
+    ("a hole 5 in here, through", dict(size="5", place=H), "size", "number"),
+    ("holes of 5 in four corners, 10 from the edges, through", dict(size="5", edge="10", place=C), "size", "number"),
+    ("holes of 5 in evry corner, 10 from the edges, through", dict(size="5", edge="10", place=C), "size", "number"),
+    ("a hole of 5 in front in the middle, through", dict(size="5", place=M, side="front"), "size", "number"),
+    ("3 mm holes in the corners 5 in from the edges, through", dict(size="3 mm", edge="5", place=C), "edge", "number"),
+    ("a 5 mm hole in one of the corners, 5 mm from the edges, through", dict(size="5 mm", edge="5 mm", place=C), "place", "place"),
+    ("5 mm holes in some of the corners, 5 mm from the edges, through", dict(size="5 mm", edge="5 mm", place=C), "place", "place"),
+    ("5 mm holes in some corners, 5 mm from the edges, through", dict(size="5 mm", edge="5 mm", place=C), "place", "place"),
+    ("5 mm holes in two of the corners, 5 mm from the edges, through", dict(size="5 mm", edge="5 mm", place=C), "place", "place"),
+    ("5 mm holes in most corners, 5 mm from the edges, through", dict(size="5 mm", edge="5 mm", place=C), "place", "place"),
+    ("a 5 mm hole in any corner, 5 mm from the edges, through", dict(size="5 mm", edge="5 mm", place=C), "place", "place"),
+    ("5 mm holes in the right corners through, 5 mm from the edges", dict(size="5 mm", edge="5 mm", place=C), "", "words"),
+    ("5 mm holes in the right corners through, 5 mm from the edges", dict(size="5 mm", edge="5 mm", place=C, side="right"), "", "words"),
+    ("a 5 mm hole in the middle on the right, through", dict(size="5 mm", place=M), "", "words"),
+    ("add a hole in the middle of the 40 mm wide plate, through", dict(place=M), "size", "number"),
+    ("a hole in the middle of the 20 mm plate, 5 mm deep", dict(size="20 mm", depth="5 mm", place=M), "size", "number"),
+    ("the plate is 10 mm deep, drill a 5 mm hole in the middle", dict(size="5 mm", place=M), "depth", "number"),
+    ("the plate is 10 mm deep, drill a 5 mm hole in the middle", dict(size="5 mm", depth="10 mm", place=M), "depth", "number"),
+    ("5 mm holes in the corners, 3 mm deep, 5 mm from the edges on both sides", dict(size="5 mm", depth="3 mm", edge="5 mm", place=C), "", "words"),
+    ("5 mm holes in each corner, 10 mm from the edges to the edge of the hole, through", dict(size="5 mm", edge="10 mm", place=C), "", "words"),
+    ("a 5 mm hole in the middle of the big hole, through", dict(size="5 mm", place=M), "", "words"),
+    ("a hole for a screw of 3 mm in the middle, through", dict(size="3 mm", place=M), "", "screw"),
+    ("a screw hole in the middle, 3 mm, through", dict(size="3 mm", place=M), "", "screw"),
+    ("make the hole in the middle 5 mm wide, through", dict(size="5 mm", place=M), "", "confirm"),
+    ("a hole in the middle, 5 mm, 10 mm", dict(size="5 mm", depth="10 mm", place=M), "", "confirm"),
+    ("a hole in the middle, 5 mm, 10 mm", dict(size="10 mm", depth="5 mm", place=M), "", "confirm"),
+    ("holes in the corners, 5 mm, 10 mm, through", dict(size="10 mm", edge="5 mm", place=C), "", "confirm"),
+    ("5 mm holes in each corner, 8 mm", dict(size="5 mm", edge="8 mm", place=C), "", "confirm"),
+])  # fmt: skip
+def test_what_is_not_clear_is_asked(sentence, answers, field, key):
+    order = check(sentence, form(**{"depth": "through" if "through" in sentence else "not said", **answers}))
+    assert key in keys(order)
+    assert not field or getattr(order, field) is None
+
+
+def test_from_one_edge_is_refused():
+    order = check("5 mm holes in the corners, 10 mm from one edge, through", form(size="5 mm", depth="through", edge="10 mm", place=C))
+    assert "from one edge" in order.refused
+
+
+@pytest.mark.parametrize("sentence, unit, answers, want", [
+    ("a 1 in hole in the middle, through", "mm", dict(size="1 in", place=M), dict(size=INCH, depth=THROUGH, side="")),
+    ("a hole 1 in wide in the middle, 2 in deep", "mm", dict(size="1 in", depth="2 in", place=M), dict(size=INCH, depth=2 * INCH)),
+    ("a hole 1in diameter in the middle, through", "mm", dict(size="1in", place=M), dict(size=INCH)),
+    ("a hole 3 in diameter in the middle, through", "in", dict(size="3", place=M), dict(size=3 * INCH)),
+    ("holes of 5 in the corners, 10 from the edges, through", "mm", dict(size="5", edge="10", place=C), dict(size=5, edge=10)),
+    ("a 5 mm hole on the right in the middle, 3 mm deep", "mm", dict(size="5 mm", depth="3 mm", place=M, side="right"), dict(depth=3, side="right")),
+    ("a 5 mm hole right in the middle, right through", "mm", dict(size="5 mm", place=M), dict(depth=THROUGH, side="")),
+    ("put a 5 mm hole here right through the whole part", "mm", dict(size="5 mm", place=H), dict(depth=THROUGH, side="")),
+    ("a 3 mm hole for a screw in the middle, through", "mm", dict(size="3 mm", place=M), dict(size=3)),
+    ("5 mm holes in all four of the corners, 8 mm, through", "mm", dict(size="5 mm", edge="8 mm", place=C), dict(edge=8)),
+    ("5 mm hole in the middle of the plate, 8 mm deep", "mm", dict(size="5 mm", depth="8 mm", place=M), dict(size=5, depth=8)),
+])  # fmt: skip
+def test_what_is_clear_is_not_asked(sentence, unit, answers, want):
+    order = check(sentence, form(**{"depth": "through" if "through" in sentence else "not said", **answers}), unit)
+    assert order.ready, order.questions()
+    for field, value in want.items():
+        assert getattr(order, field) == (value if isinstance(value, str) else pytest.approx(value)), field
+
+
+def test_a_number_that_gets_its_use_on_the_card():
+    order = check("a 5 mm hole in the middle, 8 mm from the edges, through", form(size="5 mm", depth="through", place=M)).without_unused()
+    (question,) = order.questions()
+    assert question.choices == ("leave it out",)  # the distance from the edges is only for corners: it is not offered, and not dropped later
+    with pytest.raises(ValueError):
+        order.with_role(question.number, "edge")
+    order = check("a 5 mm hole in the middle, 1/4", form(size="5 mm", place=M))
+    order = order.choose(order.questions()[0], 0)
+    (question,) = order.questions()
+    assert question.choices == ('1/4"', "0.25 mm") and order.choose(question, 0).depth == pytest.approx(INCH / 4)
+    order = check("a hole in the middle 5, through", form(depth="through", place=M), "in")
+    order = order.choose(order.questions()[0], 0)
+    assert order.size == 5 * INCH and "5 inches" in order.notes[-1]
+
+
+def test_the_screw_or_the_hole():
+    order = check("a screw hole in the middle, 3 mm, through", form(size="3 mm", depth="through", place=M))
+    screw, hole = (order.choose(order.questions()[0], k) for k in (0, 1))
+    assert (screw.size, screw.screw, screw.ready) == (3.4, "M3", True) and (hole.size, hole.screw, hole.ready) == (3, "", True)
+
+
+@pytest.mark.parametrize("field, text, words", [
+    ("size", "5 mm deep", "width of the hole.*depth"), ("depth", "8 mm wide", "depth.*width"), ("size", "5 mm from the edge", "width"), ("edge", "5 deep", "distance"),
+    ("size", "3 in diameter", "two ways"), ("depth", "5 in depth", "two ways"), ("size", "screw 3 mm", "M3"),
+])  # fmt: skip
+def test_an_answer_in_the_wrong_box(field, text, words):
+    with pytest.raises(ValueError, match=words):
+        Order().typed(field, text)
 
 
 def test_the_choices_on_the_card():

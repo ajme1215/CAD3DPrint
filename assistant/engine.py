@@ -13,6 +13,7 @@ from collections.abc import Callable
 from assistant.order import Order
 from assistant.question import Client, ask, tidy
 from sketch_ingest.local_ai import (
+    HardwareProfile,
     LlamaServerConfig,
     LlamaServerManager,
     LocalAiRuntimeError,
@@ -50,6 +51,10 @@ class HelperCancelled(Exception):
 
 class HelperNotReady(Exception):
     """The model is not downloaded, or cannot run now. The text says why, in plain words."""
+
+
+class HelperNoModel(HelperNotReady):
+    """The model has to be downloaded first."""
 
 
 class HelperSwitch:
@@ -95,12 +100,15 @@ class HelperEngine:
         self._round = 0  # goes up with every stop: an answer from before does not count
         self._asking = False
         self._last_used = 0.0
+        self._hardware: HardwareProfile | None = None
 
     # -- what is there ------------------------------------------------------------------------------------------------------------------
 
     def _config(self) -> LlamaServerConfig | None:
         """The model that is chosen in the AI settings, or else the one that suits this computer; None if it is not downloaded."""
-        prefs, hw = self._settings.load(), detect_hardware_profile()
+        if self._hardware is None:
+            self._hardware = detect_hardware_profile()  # asks other programs, which can take seconds: once, and not in the window's thread
+        prefs, hw = self._settings.load(), self._hardware
         tier, engine, _why = recommend_model_tier(hw)
         tier_id, engine_id = prefs.selected_tier_id or tier.id, prefs.selected_engine_id or engine.id
         try:
@@ -147,7 +155,7 @@ class HelperEngine:
     def _client(self, now: int) -> Client:
         config = self._config()
         if config is None:
-            raise HelperNotReady("The AI model is not on this computer yet.")
+            raise HelperNoModel("The AI model is not on this computer yet.")
         if another_model_runs(self._server):
             raise HelperNotReady("A drawing is being read. Try again when it is done.")
         with self._lock:
@@ -160,7 +168,7 @@ class HelperEngine:
         if old is not None:
             old.stop()
         try:
-            url = server.start()
+            url = server.start(lambda: self._round != now)
         finally:
             if self._round != now:
                 server.stop()  # it was cancelled before there was a process to stop
@@ -181,7 +189,7 @@ class HelperEngine:
             self._round += 1
             server, self._server = self._server, None
         if server is not None:
-            server.stop(timeout_s=2.0)
+            server.stop(timeout_s=1.0)
 
     def stop_if_idle(self) -> bool:
         """Called now and then: the model ends when nothing was asked for ``IDLE_S``."""

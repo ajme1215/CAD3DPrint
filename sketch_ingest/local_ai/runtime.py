@@ -14,6 +14,7 @@ import urllib.error
 import urllib.request
 import weakref
 from collections.abc import Sequence
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
@@ -108,6 +109,7 @@ class LlamaServerManager:
         self._port: int = 0
         self._base_url: str = ""
         self._opener = _make_direct_opener()
+        self._watcher: subprocess.Popen[bytes] | None = None
 
     @property
     def port(self) -> int:
@@ -154,11 +156,33 @@ class LlamaServerManager:
         except OSError:
             return ""
 
-    def start(self) -> str:
-        """Start llama-server on loopback, wait until ``/health`` reports OK, and return base URL."""
+    def _watch(self) -> None:
+        """Should this program crash or be killed, its end of the pipe closes, and a tiny shell process ends the model. (Not on Windows.)"""
+        if os.name == "nt" or self._proc is None:
+            return
+        try:
+            self._watcher = subprocess.Popen(
+                ["/bin/sh", "-c", f"cat >/dev/null; kill -9 {self._proc.pid}"],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+            )
+        except OSError:
+            self._watcher = None  # the model works without it
+
+    def _end_watch(self) -> None:
+        watcher, self._watcher = self._watcher, None
+        if watcher is not None:
+            watcher.kill()  # before its pipe is closed: the number of the process may belong to another one by now
+            watcher.wait()
+            if watcher.stdin is not None:
+                watcher.stdin.close()
+
+    def start(self, cancelled: Callable[[], bool] = lambda: False) -> str:
+        """Start llama-server on loopback, wait until ``/health`` reports OK, and return base URL. ``cancelled``: asked when the process is
+        there, for a stop that came before there was anything to stop."""
         if self.is_running() and self._base_url:
             return self._base_url
 
+        _LIVE_MANAGERS.add(self)  # from now on another one can see it, and stop it if it gives way
         for other in list(_LIVE_MANAGERS):
             if other is not self and other.gives_way:
                 other.gave_way = True
@@ -200,7 +224,10 @@ class LlamaServerManager:
 
         self._port = port
         self._base_url = base_url
-        _LIVE_MANAGERS.add(self)
+        self._watch()
+        if self.gave_way or cancelled():
+            self.stop()
+            raise LocalAiRuntimeError("llama-server was stopped while it was starting.")
 
         health_url = assert_loopback_url(f"{base_url}/health")
         deadline = time.monotonic() + float(self.config.startup_timeout_s)
@@ -256,6 +283,7 @@ class LlamaServerManager:
                     pass
             except OSError:
                 pass
+        self._end_watch()
         self._close_log()
         self._port = 0
         self._base_url = ""

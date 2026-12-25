@@ -1,6 +1,6 @@
 """Ask the real local model the AI helper's test sentences and count: right, asked (a question or a "no" that was not needed), wrong.
 
-    python scripts/try_helper.py A B C                 every sentence of tests/helper_sentences.py in these sets
+    python scripts/try_helper.py A B C D               every sentence of tests/helper_sentences.py in these sets
     python scripts/try_helper.py --file my_lines.txt   one sentence per line: shows what the card would say, nothing is counted
     --model qwen3-vl-4b-q4                             the smaller model (default: the 8B)
 
@@ -36,7 +36,7 @@ def judge(want: helper_sentences.Want, order: Order) -> tuple[str, str]:
         return "asked", f"said no: {order.refused}"
     off = [f for f in FIELDS if not _same(getattr(order, f), getattr(want, f))]
     made_up = [f for f in off if getattr(order, f) not in (None, "")]
-    stops = {q.key for q in order.questions()} & {"words", "number"}
+    stops = {q.key for q in order.questions()} & {"words", "number", "confirm", "screw"}
     if made_up and not stops:
         return "wrong", ", ".join(f"{f}: {getattr(order, f)}" for f in made_up)
     if want.asks and not stops and not off:
@@ -79,7 +79,7 @@ def main() -> int:
             for i, line in enumerate(filter(str.strip, args.file.read_text(encoding="utf-8").splitlines()), 1):
                 print(f"{i:3}. {line.strip()}\n      {on_the_card(ask(client, line, args.unit))}")
         for name in args.sets:
-            wants, count, start = getattr(helper_sentences, "C_SET" if name == "C" else name), {"right": 0, "asked": 0, "wrong": 0}, time.perf_counter()
+            wants, count, start = getattr(helper_sentences, f"{name}_SET" if name in ("C", "D") else name), {"right": 0, "asked": 0, "wrong": 0}, time.perf_counter()
             for want in wants:
                 order = ask(client, want.text, want.unit)
                 verdict, why = judge(want, order)

@@ -20,7 +20,7 @@ from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 import ui_desktop.helper_mode as helper_mode
-from assistant.engine import HelperCancelled, HelperNotReady, HelperSwitch
+from assistant.engine import HelperCancelled, HelperNoModel, HelperNotReady, HelperSwitch
 from assistant.order import check
 from cad_core import PartDocument
 from cad_core.modeling.features import ExtrudeExtent, HoleFeature
@@ -63,6 +63,8 @@ class FakeEngine:
             assert self.gate.wait(10)
         if self.stops != stops:
             raise HelperCancelled("Cancelled.")
+        if not self.downloaded:
+            raise HelperNoModel("The AI model is not on this computer yet.")
         if self.error is not None:
             raise self.error
         return check(sentence, FORMS[sentence], unit)
@@ -328,6 +330,45 @@ def test_a_size_that_is_no_screw_is_shown_as_such(win):
     assert holes(win)[0].size == "" and PartDocument.from_dict(win.document.to_dict()).rebuild().metrics.is_valid
 
 
+def test_the_panel_says_which_words_became_which_size(win):
+    say(win, CORNERS)
+    note = win._panel_note(win.feature_session)
+    assert '"5 mm": width of the hole, 5 mm' in note and '"5 mm from edges": distance from the edges, 5 mm' in note and '"all way through": all the way through' in note
+
+
+def test_a_side_that_is_no_longer_lit_does_not_count(win):
+    click_face(win, x=40)
+    win.viewport.clear_selection()
+    say(win, CORNERS)
+    assert {z for _x, _y, z in centers(win)} == {10}
+
+
+def test_a_hidden_part_gets_no_holes(win):
+    say(win, "a hole in the middle")
+    (body,) = win.displayed_body_names()
+    win.set_body_visible(body, False)
+    assert not win.helper_dock.isVisible() and not win.ask_helper(CORNERS) and "hidden" in win._status_label.text()
+    win.set_body_visible(body, True)
+    say(win, CORNERS)
+    assert win.sketch_state == "feature"
+
+
+def test_no_material_in_the_middle_and_another_place_is_clicked(win, monkeypatch):
+    monkeypatch.setitem(FORMS, "a 5 mm hole in the middle, through", form(size="5 mm", depth="through", place="middle"))
+    win.load_document(plate(holes=((20.0, 10.0),)))
+    say(win, "a 5 mm hole in the middle, through")
+    assert "no material" in said(win)
+    click_face(win, (8.0, 8.0, 10.0), z=10)
+    assert centers(win) == [(8, 8, 10)]
+
+
+def test_what_is_typed_while_the_panel_is_open_stays(win):
+    say(win, CORNERS)
+    win.helper_line.edit.setText("round the edges")
+    win.commit_solid_feature()
+    assert win.helper_line.edit.text() == "round the edges"
+
+
 # -- in the middle of something ---------------------------------------------------------------------------------------------------------
 
 
@@ -440,10 +481,10 @@ def test_without_the_model_the_download_window_is_only_offered(win, monkeypatch)
     win.helper_engine.downloaded = False
     win.helper_confirm = lambda title, text: asked.append(title) or False
     say(win, CORNERS)
-    assert asked == ["Get the AI model?"] and not opened and not win.helper_engine.asked
+    assert asked == ["Get the AI model?"] and not opened and win._helper_order is None
     win.helper_confirm = lambda *_a: True
     say(win, CORNERS)
-    assert opened == [1] and not win.helper_engine.asked
+    assert opened == [1] and win._helper_order is None and win.sketch_state == "idle"
 
 
 def test_the_switch_in_the_settings(win):

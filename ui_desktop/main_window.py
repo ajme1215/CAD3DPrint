@@ -906,6 +906,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         else:
             self.hidden_bodies.add(name)
         self._apply_body_visibility()
+        self._helper_part_changed()
         self.feature_tree.show_body_state(name, visible)
 
     def set_sketch_visible(self, feature_id: str, visible: bool) -> None:
@@ -3688,6 +3689,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         """No highlighted edge any more: Fillet... / Chamfer... no longer start on the last selected one, and the
         Inspector does not describe what is no longer lit up."""
         self._selected_edge = None
+        self._helper_unselected()
         self.inspector.clear_geometry_selection()
 
     def _on_edge_hovered(self, edge_index: int) -> None:
