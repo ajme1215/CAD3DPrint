@@ -122,6 +122,8 @@ class Order:
     unused: tuple[tuple[int, int], ...] = ()  # words that were not understood
     marks: tuple[Mark, ...] = ()
     notes: tuple[str, ...] = ()
+    corners: int = 0  # so many were found and are all meant (an answer, never from the sentence)
+    middle_ok: bool = False  # of a side that has no clear middle (an answer too)
 
     @property
     def ready(self) -> bool:
@@ -174,6 +176,13 @@ class Order:
 
     def with_place(self, place: Place) -> Order:
         return replace(self, place=place)
+
+    def with_corners(self, found: int) -> Order:
+        """All the corners that were found, however many were typed."""
+        return replace(self, corners=found, count=found, many=False)
+
+    def with_middle_ok(self) -> Order:
+        return replace(self, middle_ok=True)
 
     def with_one_hole(self) -> Order:
         return replace(self, count=1, many=False)
