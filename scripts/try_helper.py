@@ -1,6 +1,6 @@
 """Ask the real local model the AI helper's test sentences and count: right, asked (a question or a "no" that was not needed), wrong.
 
-    python scripts/try_helper.py A B C D E F           every sentence of tests/helper_sentences.py in these sets
+    python scripts/try_helper.py A B C D E F G         every sentence of tests/helper_sentences.py in these sets
     python scripts/try_helper.py --file my_lines.txt   one sentence per line: shows what the card would say, nothing is counted
     --model qwen3-vl-4b-q4                             the smaller model (default: the 8B)
 
@@ -18,6 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from assistant.edges import EdgeOrder
 from assistant.order import Order
 from assistant.question import ask
 from sketch_ingest.local_ai import LlamaServerConfig, LlamaServerManager, LocalAiSettingsManager, LocalVlmClient, get_installed_paths
@@ -26,7 +27,7 @@ from tests import helper_sentences
 FIELDS = ("size", "depth", "edge", "place", "side", "count", "spacing", "edge_of", "edge2", "edge2_of", "along", "rim", "rim_width", "blind")
 
 
-def judge(want: helper_sentences.Want, order: Order) -> tuple[str, str]:
+def judge(want: helper_sentences.Want, order: Order | EdgeOrder) -> tuple[str, str]:
     """("right" / "asked" / "risky" / "wrong", why). Wrong: something else than what was typed stands in the order, or it would go on without
     asking. Risky: the same, but another question comes first, so that only a careful look at the card or the preview shows it."""
     if want.action == "refused":
@@ -35,6 +36,10 @@ def judge(want: helper_sentences.Want, order: Order) -> tuple[str, str]:
         return ("asked", "not refused, but it asks about words") if order.unused else ("wrong", "taken for a hole")
     if order.refused:
         return "asked", f"said no: {order.refused}"
+    if (want.action != "hole") is not isinstance(order, EdgeOrder):
+        return "wrong", "edges taken for a hole, or a hole for edges"
+    if isinstance(order, EdgeOrder):
+        return _judge_edges(want, order)
     off = [f for f in FIELDS if not _same(getattr(order, f), getattr(want, f))]
     made_up = [f for f in off if getattr(order, f) not in (None, "")]
     stops = {q.key for q in order.questions()} & {"words", "number", "confirm", "screw", "recess"}
@@ -48,13 +53,27 @@ def judge(want: helper_sentences.Want, order: Order) -> tuple[str, str]:
     return "right", ""
 
 
+def _judge_edges(want: helper_sentences.Want, order: EdgeOrder) -> tuple[str, str]:
+    asked = {"edges": ""}.get(want.action, want.action)
+    off = [f for f, a, b in (("kind", order.kind, asked), ("size", order.size, want.size), ("which", order.which, want.which), ("sides", order.sides, want.sides), ("count", order.count, want.count)) if not _same(a, b)]
+    made_up = [f for f in off if getattr(order, f)]
+    stops = {q.key for q in order.questions()} & {"words", "number"}
+    if made_up:
+        return "risky" if stops else "wrong", ", ".join(f"{f}: {getattr(order, f)}" for f in made_up)
+    if want.asks and not stops:
+        return "wrong", "goes on without asking"
+    if off or (stops and not want.asks):
+        return "asked", ", ".join([*(f"{f}: {getattr(order, f)}" for f in off), *(f'about "{order.sentence[a:b]}"' for a, b in order.unused), *(f'about "{n.text}"' for n in order.spare)])
+    return "right", ""
+
+
 def _same(a: object, b: object) -> bool:
     if isinstance(a, (int, float)) and isinstance(b, (int, float)):
         return abs(a - b) < 1e-3
     return (a or None) == (b or None)
 
 
-def on_the_card(order: Order) -> str:
+def on_the_card(order: Order | EdgeOrder) -> str:
     if order.refused:
         return "No: " + order.refused
     taken = [f'{order.sentence[m.start : m.end]} = {m.meaning}' for m in order.marks]

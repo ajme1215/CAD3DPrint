@@ -55,16 +55,17 @@ class Place(StrEnum):
 
 SIDES = ("top", "bottom", "left", "right", "front", "back")
 
-#: What the form can ask for -> how it is done by hand ("" for the one thing the helper does)
+#: What the form can ask for -> how it is done by hand ("" for holes)
 ACTIONS = {
     "hole": "",
-    "round_edges": "I can't round edges yet. Use Fillet for that.",
-    "bevel_edges": "I can't bevel edges yet. Use Chamfer for that.",
+    # (what is really about edges is read by ``assistant/edges.py``)
+    "round_edges": "If edges should be rounded, type for example: round the top edges 2 mm. Or use Fillet.",
+    "bevel_edges": "If edges should be slanted, type for example: chamfer the top edges 1 mm. Or use Chamfer.",
     "hollow": "I can't hollow a part out yet. Use Shell for that.",
     "change_size": "I can't change a size yet. Use Sizes for that.",
     "delete_step": "I can't delete a step yet. Do it in the Feature History.",
     "undo": "I can't take a step back. Use Undo (Ctrl+Z) for that.",
-    "something_else": "I can only make holes so far.",
+    "something_else": "I can only make holes, and round or slant edges.",
 }
 _MORE_ROWS = "I can only make one row of holes. Make it, then use Linear Pattern for the others."
 _CORNERS_FROM_ONE_EDGE = "I can't measure corner holes from one edge. Type one distance for both edges, for example 10 mm from the edges."

@@ -1,18 +1,20 @@
-"""The AI helper in the window: a sentence in the line at the top becomes holes in the normal Hole panel.
+"""The AI helper in the window: a sentence in the line at the top becomes holes in the normal Hole panel, or edges in the Fillet or Chamfer panel.
 
 ``CadMainWindow`` inherits ``HelperModeMixin``. The AI only fills in an order form (``assistant/``). Here the form is shown on a card, what is
-missing is asked, and the Hole panel opens filled in. The helper never presses OK, and the Enter that sends something never reaches the panel.
+missing is asked, and the panel opens filled in. The helper never presses OK, and the Enter that sends something never reaches the panel.
 """
 
 from __future__ import annotations
 
 import time
 from collections.abc import Callable
+from dataclasses import replace
 
 import numpy as np
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
 from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QLineEdit, QMessageBox, QToolBar, QWidget
 
+from assistant.edges import FILLET, ROLE, EdgeOrder, Which, find_edges
 from assistant.engine import WARNING_TEXT, WARNING_TITLE, HelperCancelled, HelperEngine, HelperNoModel, HelperNotReady, HelperSwitch
 from assistant.order import EVENLY, ROLES, THROUGH, Order, Place, Question
 from assistant.places import Click, Found, find
@@ -37,7 +39,7 @@ class _Asking(QThread):
     answered = Signal(object)
     failed = Signal(str, bool)  # why, and whether the model has to be downloaded first
 
-    def __init__(self, ask: Callable[[str, str], Order], sentence: str, unit: str, parent: QWidget) -> None:
+    def __init__(self, ask: Callable[[str, str], Order | EdgeOrder], sentence: str, unit: str, parent: QWidget) -> None:
         super().__init__(parent)
         self._ask, self._sentence, self._unit = ask, sentence, unit
 
@@ -79,14 +81,15 @@ class HelperModeMixin:
         self.helper_card.typed.connect(self._on_helper_typed)
         self.helper_card.closed.connect(self.cancel_helper)
         self._helper_worker: _Asking | None = None
-        self._helper_order: Order | None = None
+        self._helper_order: Order | EdgeOrder | None = None
         self._helper_found = Found()
         self._helper_click: Click | None = None  # the side that is selected in the view
+        self._helper_edge: int | None = None  # or the edge
         self._helper_saved_pick: str | None = None
         self._helper_session: SolidFeatureSession | None = None
         self._helper_note = self._helper_sentence = ""
         self._helper_opened_at = 0.0
-        self._helper_held: tuple[Order, object] | None = None  # an answer that waits until the user has finished typing elsewhere
+        self._helper_held: tuple[Order | EdgeOrder, object] | None = None  # an answer that waits until the user has finished typing elsewhere
         self._helper_wait = QTimer(self)
         self._helper_wait.setInterval(200)
         self._helper_wait.timeout.connect(self._show_held_answer)
@@ -113,7 +116,7 @@ class HelperModeMixin:
             return False
         if self.sketch_state != "idle":
             if self.sketch_state == "feature" and self.feature_session is self._helper_session:
-                self._helper_says("look at the preview, then press OK or Cancel in the Hole panel.")
+                self._helper_says("look at the preview, then press OK or Cancel in the panel.")
             else:
                 self._helper_says("finish or cancel what is open first.")
             return False
@@ -123,10 +126,10 @@ class HelperModeMixin:
         self._close_helper_card()
         self._drop_held_answer()
         if self._last_build is None or self._last_build.shape is None:
-            self._helper_says("there is no part to put holes in yet. Draw a sketch and use Extrude first.")
+            self._helper_says("there is no part yet. Draw a sketch and use Extrude first.")
             return False
         if not self.viewport.model_visible:
-            self._helper_says("the part is hidden. Show it first (the tick beside Main in the Feature History), so that you see where the holes go.")
+            self._helper_says("the part is hidden. Show it first (the tick beside Main in the Feature History), so that you see what changes.")
             return False
         if not self.helper_switch.on:
             if not self.helper_confirm(WARNING_TITLE, WARNING_TEXT):
@@ -176,7 +179,7 @@ class HelperModeMixin:
                 LocalAiSettingsDialog(self).exec()
             self._helper_says("press Enter again when the AI model is on this computer.")
 
-    def _on_helper_answer(self, worker: _Asking, order: Order, build: object) -> None:
+    def _on_helper_answer(self, worker: _Asking, order: Order | EdgeOrder, build: object) -> None:
         if not self._helper_done(worker):
             return
         self._helper_held = (order, build)
@@ -241,8 +244,8 @@ class HelperModeMixin:
 
     # -- the card -----------------------------------------------------------------------------------------------------------------------
 
-    def show_helper_order(self, order: Order) -> None:
-        """Show what was understood. When nothing is missing the Hole panel opens at once."""
+    def show_helper_order(self, order: Order | EdgeOrder) -> None:
+        """Show what was understood. When nothing is missing the panel opens at once."""
         first = self._helper_order is None
         self._helper_order = order
         self.act_sketch_escape.setEnabled(True)  # Esc closes the card, wherever the focus is
@@ -257,8 +260,11 @@ class HelperModeMixin:
         self.helper_dock.place()
         self.helper_card.focus_first()
 
-    def _find_helper_places(self, order: Order) -> Found:
+    def _find_helper_places(self, order: Order | EdgeOrder) -> Found:
         shown = self._placement if self.on_bed else type(self._placement)()
+        if isinstance(order, EdgeOrder):
+            face = self._helper_click.face if self._helper_click is not None else None
+            return find_edges(order, self._last_build.shape, face=face, edge=self._helper_edge, shown=shown)
         thin = self.print_panel.limits().wall_mm
         return find(order, self._last_build.shape, self._helper_click, lambda mm: said_size(mm, order.unit), shown=shown, thinnest_mm=thin)
 
@@ -276,12 +282,16 @@ class HelperModeMixin:
         questions = order.questions()
         if found.question is not None:
             questions.append(found.question)
-        if not questions and found.centers:
-            self._open_helper_holes(order, found)
+        if not questions and (found.centers or found.edges):
+            self._open_helper_edges(order, found) if isinstance(order, EdgeOrder) else self._open_helper_holes(order, found)
             return False
         self.helper_card.show_order(order, questions, where=self._helper_where(order, found), notes=[*order.notes, *found.notes], wrong=wrong)
         self._light_up_helper(found)
-        self._wait_for_side(any(q.key in ("face", "click") for q in questions) or order.place is Place.HERE)
+        keys = {q.key for q in questions}
+        if isinstance(order, EdgeOrder):
+            self._wait_for_click("edge" if "edge" in keys or order.which is Which.HERE else "face" if "face" in keys else "")
+        else:
+            self._wait_for_click("face" if keys & {"face", "click"} or order.place is Place.HERE else "")
         self._helper_says(questions[0].text if questions else "")
         self._refresh_prompt()
         return True
@@ -291,11 +301,14 @@ class HelperModeMixin:
         order = self._helper_order
         if order is None or order.refused:
             return ""
-        question = next((q for q in [self._helper_found.question] if q is not None and q.key in ("face", "click")), None)
+        question = next((q for q in [self._helper_found.question] if q is not None and q.key in ("face", "click", "edge")), None)
         return f"Helper: {question.text}" if question is not None else "Helper: answer the questions on the card, or click another side of the part."
 
     @staticmethod
-    def _helper_where(order: Order, found: Found) -> str:
+    def _helper_where(order: Order | EdgeOrder, found: Found) -> str:
+        if isinstance(order, EdgeOrder):
+            n = len(found.lit)
+            return f"{n} edge{'s' if n != 1 else ''} of {found.side} (lit in the view)" if n and order.which is not Which.HERE else found.side
         if found.face is None:
             return ""
         what = {Place.EACH_CORNER: f"{len(found.lit)} corners of", Place.MIDDLE: "the middle of", Place.HERE: "where you clicked on", Place.ROW: "a row on", Place.FROM_ONE_EDGE: "on"}[order.place]
@@ -309,12 +322,13 @@ class HelperModeMixin:
         points = move.points(np.array(found.lit)) if found.lit else _NO_POINTS
         self.viewport.set_lit_marks(areas, points)
 
-    def _wait_for_side(self, wait: bool) -> None:
-        """While a side or a point has to be clicked, only faces can be picked."""
-        if wait and self._helper_saved_pick is None:
-            self._helper_saved_pick = self.viewport._selection_mode
-            self.viewport.set_selection_mode("face")
-        elif not wait and self._helper_saved_pick is not None:
+    def _wait_for_click(self, what: str) -> None:
+        """While a side, a point or an edge has to be clicked, only a "face" or only an "edge" can be picked; "": both again."""
+        if what:
+            if self._helper_saved_pick is None:
+                self._helper_saved_pick = self.viewport._selection_mode
+            self.viewport.set_selection_mode(what)
+        elif self._helper_saved_pick is not None:
             self.viewport.set_selection_mode(self._helper_saved_pick)
             self._helper_saved_pick = None
 
@@ -322,7 +336,7 @@ class HelperModeMixin:
         if self._helper_order is None:
             return
         self._helper_order, self._helper_found = None, Found()
-        self._wait_for_side(False)
+        self._wait_for_click("")
         self.helper_dock.hide()
         self.act_sketch_escape.setEnabled(self.sketch_state != "idle")
         self._draw_print_marks()  # in place of what was lit
@@ -350,7 +364,7 @@ class HelperModeMixin:
         self._after_helper_answer(wrong)
 
     @staticmethod
-    def _with_typed(order: Order, texts: dict[str, str], *, all_of_them: bool = False) -> tuple[Order, dict[str, tuple[str, str]]]:
+    def _with_typed(order: Order | EdgeOrder, texts: dict[str, str], *, all_of_them: bool = False) -> tuple[Order | EdgeOrder, dict[str, tuple[str, str]]]:
         """The boxes of the card, read. An empty box is only a fault when Enter was pressed and nothing at all was typed."""
         wrong = {}
         for field, text in texts.items():
@@ -378,10 +392,14 @@ class HelperModeMixin:
             self._helper_click = Click(sel.entity_id, point)
         else:
             self._helper_click = None
+        self._helper_edge = sel.entity_id if sel.kind == "edge" else None
         if self._helper_order is not None and not self._helper_order.refused and self._last_build is not None:
             order, wrong = self._with_typed(self._helper_order, {f: b.text() for f, b in self.helper_card.boxes.items()})
             asked = self._helper_found.question
-            if asked is not None and asked.key == "click" and self._helper_click is not None and order.place is Place.MIDDLE:
+            if isinstance(order, EdgeOrder):
+                if asked is not None and asked.key == "edge" and self._helper_edge is not None:
+                    order = replace(order, which=Which.HERE)  # it was asked to click the edge
+            elif asked is not None and asked.key == "click" and self._helper_click is not None and order.place is Place.MIDDLE:
                 order = order.with_place(Place.HERE)  # there is no material in the middle: it was asked to click another place
             self._helper_order = order
             self._after_helper_answer(wrong)
@@ -392,12 +410,12 @@ class HelperModeMixin:
             self._refresh_helper_card()
 
     def _helper_unselected(self) -> None:
-        """Nothing is lit any more: a side that was clicked before does not count."""
-        self._helper_click = None
+        """Nothing is lit any more: a side or an edge that was clicked before does not count."""
+        self._helper_click = self._helper_edge = None
 
     def _helper_part_changed(self) -> None:
         """The part was built again, or its unit was changed: what was found no longer holds."""
-        self._helper_click = None
+        self._helper_click = self._helper_edge = None
         if self._helper_order is not None:
             self._close_helper_card()
             self._helper_says("the part has changed. Press Enter in the line to ask again.")
@@ -435,16 +453,40 @@ class HelperModeMixin:
             log_handled_exception("The AI helper could not open the Hole panel")
             self._helper_says("the holes could not be placed (see the log). Use Hole and click the places.")
             return False
+        n = len(found.centers)
+        return self._open_helper_panel(session, order, found, self._helper_sizes(order), f"{n} hole{'s' if n != 1 else ''}", "they are" if n != 1 else "it is")
+
+    def _open_helper_edges(self, order: EdgeOrder, found: Found) -> bool:
+        """The normal Fillet or Chamfer panel, filled in, with its preview. OK is left to the user."""
+        assert order.size is not None and order.kind and found.edges
+        self._close_helper_card()
+        try:
+            session = SolidFeatureSession(self.document, order.kind)
+            shape = session.pick_shape()
+            if shape is None or not shape.IsSame(self._last_build.shape):
+                raise ValueError("The tool works on another body than the one that is shown")
+            session.add_edges(found.edges)
+            if session.edge_count() != len(found.edges):
+                raise ValueError("Not all edges were found again")
+            session.set_fields(**{"radius" if order.kind == FILLET else "distance": order.size})
+        except Exception:
+            log_handled_exception("The AI helper could not open the edge panel")
+            self._helper_says(f"the edges could not be picked (see the log). Use {'Fillet' if order.kind == FILLET else 'Chamfer'} and click them.")
+            return False
+        n = len(found.edges)
+        sizes = [f"{ROLE[order.kind]}: {said_size(order.size, order.unit)}"]
+        return self._open_helper_panel(session, order, found, sizes, f"{n} edge{'s' if n != 1 else ''}", "they are" if n != 1 else "it is")
+
+    def _open_helper_panel(self, session: SolidFeatureSession, order: Order | EdgeOrder, found: Found, sizes: list[str], what: str, are: str) -> bool:
         self._helper_session, self._helper_sentence = session, order.sentence
         where = self._helper_where(order, found).removesuffix(" (lit in the view)")
-        self._helper_note = "\n".join([f'From "{order.sentence}": {where}.', *self._helper_sizes(order), *order.notes, *found.notes])
+        self._helper_note = "\n".join([f'From "{order.sentence}": {where}.', *sizes, *order.notes, *found.notes])
         self._helper_opened_at = time.monotonic()
         if not self._enter_feature_mode(session, f"{session.feature.name} (from the helper)"):
             return False
         self._helper_opened_at = time.monotonic()  # (the preview takes a moment)
         self.helper_line.edit.setFocus()  # an Enter that comes now does nothing
-        n = len(found.centers)
-        self._helper_says(f"{n} hole{'s' if n != 1 else ''} to look at. Press OK in the panel if they are right.")
+        self._helper_says(f"{what} to look at. Press OK in the panel if {are} right.")
         return True
 
     @staticmethod
@@ -470,10 +512,14 @@ class HelperModeMixin:
         """The name of the undo step: what was made, also when sizes were changed in the panel."""
         if session is not self._helper_session:
             return label
-        n = session.hole_count()
+        unit = self._helper_unit()
         if " ".join(self.helper_line.edit.text().split()) == self._helper_sentence:
             self.helper_line.edit.clear()  # (not what was typed meanwhile)
-        return f"Helper: {n} hole{'s' if n != 1 else ''}, {said_size(session.feature.diameter.mm, self._helper_unit())}"
+        if session.kind != "hole":
+            n, size = session.edge_count(), session.feature.radius if session.kind == FILLET else session.feature.distance
+            return f"Helper: {n} edge{'s' if n != 1 else ''} {'rounded' if session.kind == FILLET else 'slanted'}, {said_size(size.mm, unit)}"
+        n = session.hole_count()
+        return f"Helper: {n} hole{'s' if n != 1 else ''}, {said_size(session.feature.diameter.mm, unit)}"
 
     # -- the end ------------------------------------------------------------------------------------------------------------------------
 

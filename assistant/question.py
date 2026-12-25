@@ -8,7 +8,8 @@ from __future__ import annotations
 import json
 from typing import Any, Protocol
 
-from assistant.order import ACTIONS, NOT_SAID, SIDES, Order, Place, check
+from assistant.edges import EdgeOrder, read
+from assistant.order import ACTIONS, NOT_SAID, SIDES, Order, Place
 
 MAX_SENTENCE = 300
 _MAX_TOKENS = 200
@@ -77,7 +78,7 @@ def tidy(sentence: str) -> str:
     return sentence
 
 
-def ask(client: Client, sentence: str, unit: str = "mm") -> Order:
+def ask(client: Client, sentence: str, unit: str = "mm") -> Order | EdgeOrder:
     """The checked order for ``sentence``. Errors of the model server come through as they are."""
     sentence = tidy(sentence)
-    return check(sentence, client.chat_json(SYSTEM, "Sentence: " + sentence, json_schema=SCHEMA, max_tokens=_MAX_TOKENS), unit)
+    return read(sentence, client.chat_json(SYSTEM, "Sentence: " + sentence, json_schema=SCHEMA, max_tokens=_MAX_TOKENS), unit)

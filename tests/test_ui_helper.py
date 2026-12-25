@@ -21,7 +21,7 @@ from PySide6.QtWidgets import QApplication
 
 import ui_desktop.helper_mode as helper_mode
 from assistant.engine import HelperCancelled, HelperNoModel, HelperNotReady, HelperSwitch
-from assistant.order import check
+from assistant.edges import read
 from cad_core import PartDocument
 from cad_core.modeling.features import ExtrudeExtent, HoleFeature, HoleType
 from cad_core.modeling.hole_standards import hole_preset
@@ -43,6 +43,7 @@ FORMS = {
     "a 4 mm hole here 3 mm deep": form(size="4 mm", depth="3 mm", place="here"),
     "an M3 hole in the middle, through": form(size="M3", depth="through", place="middle"),
     "round the edges": form(action="round_edges"),
+    "hollow it out": form(action="hollow"),
     "3 holes in a row": form(place="row"),
     "a grid of 5 mm holes": form(size="5 mm", place="row"),
     "a 4 mm hole 10 mm from the left edge, through": form(size="4 mm", depth="through", edge="10 mm", place="from_one_edge"),
@@ -73,7 +74,7 @@ class FakeEngine:
             raise HelperNoModel("The AI model is not on this computer yet.")
         if self.error is not None:
             raise self.error
-        return check(sentence, FORMS[sentence], unit)
+        return read(sentence, FORMS[sentence], unit)
 
     def stop(self):
         self.stops += 1
@@ -336,7 +337,7 @@ def test_it_never_takes_over_a_sketch_that_lies_around(win):
     assert len(centers(win)) == 4 and win.feature_session.feature.sketch_id != "sk_9"
 
 
-@pytest.mark.parametrize("sentence, words", [("round the edges", "Use Fillet"), ("a grid of 5 mm holes", "only make one row")])
+@pytest.mark.parametrize("sentence, words", [("hollow it out", "Use Shell"), ("a grid of 5 mm holes", "only make one row")])
 def test_what_it_cannot_do_it_says(win, sentence, words):
     say(win, sentence)
     assert words in said(win) and words in win._status_label.text() and not win.helper_card.btn_go.isVisible()
@@ -353,7 +354,7 @@ def test_what_was_typed_is_never_read_as_markup(win, monkeypatch):
     assert sentence in said(win)
 
 
-@pytest.mark.parametrize("sentence", ["a hole in the middle", "round the edges"])
+@pytest.mark.parametrize("sentence", ["a hole in the middle", "round the edges", "hollow it out"])
 def test_escape_closes_the_card_wherever_the_focus_is(win, sentence):
     for widget in (win.viewport, win.helper_line.edit, None):
         say(win, sentence)
@@ -371,7 +372,7 @@ def test_the_line_under_the_view_and_the_height_of_the_card(win):
     say(win, "a hole in the middle")
     pump(lambda: win.helper_dock.height() > 300)
     win.cancel_helper()
-    say(win, "round the edges")
+    say(win, "hollow it out")
     pump(lambda: win.helper_dock.height() < 200)
 
 

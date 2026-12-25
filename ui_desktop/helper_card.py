@@ -11,6 +11,7 @@ from PySide6.QtCore import QSize, Qt, Signal
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import QFrame, QHBoxLayout, QLineEdit, QPushButton, QScrollArea, QVBoxLayout, QWidget
 
+from assistant.edges import EdgeOrder
 from assistant.order import TYPED, Order, Question
 from ui_desktop.theme import DIM, GOOD, LINE, WARN, main_button
 from ui_desktop.window_layout import WholeLabel
@@ -32,7 +33,7 @@ class HelperLine(QWidget):
         self.edit.setPlaceholderText(EXAMPLE)
         self.edit.setMaxLength(400)
         self.edit.setClearButtonEnabled(True)
-        self.edit.setToolTip("<b>AI helper</b><br>Makes holes from a sentence. You see what it understood and a preview first. It runs on this computer only.")
+        self.edit.setToolTip("<b>AI helper</b><br>Makes holes, and rounds or slants edges, from a sentence. You see what it understood and a preview first. It runs on this computer only.")
         self.edit.returnPressed.connect(self._send)
         self.edit.escaped.connect(self.cancelled)
         self.button = QPushButton("Go", self)
@@ -119,7 +120,7 @@ class HelperCard(QWidget):
         self._text(reason, WARN)
         self._finish("Close")
 
-    def show_order(self, order: Order, questions: Sequence[Question], *, where: str = "", notes: Sequence[str] = (), wrong: dict[str, tuple[str, str]] | None = None) -> None:
+    def show_order(self, order: Order | EdgeOrder, questions: Sequence[Question], *, where: str = "", notes: Sequence[str] = (), wrong: dict[str, tuple[str, str]] | None = None) -> None:
         """``where``: the place in words, when it is known. ``wrong``: {field: (what was typed, what is wrong with it)}."""
         kept, wrong = {f: b.text() for f, b in self.boxes.items()}, wrong or {}
         self._clear()
@@ -178,7 +179,7 @@ class HelperCard(QWidget):
         line.setFixedHeight(1)
         line.setStyleSheet(f"background:{LINE};")
         self.rows_box.addWidget(line)
-        self._text(q.text, WARN if q.key in ("words", "face", "click") else "")
+        self._text(q.text, WARN if q.key in ("words", "face", "click", "edge") else "")
         if q.key in TYPED:
             box = QLineEdit(typed, self.rows)
             box.setPlaceholderText("for example 3" if q.key == "how_many" else "for example 5 mm")

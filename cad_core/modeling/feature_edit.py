@@ -32,6 +32,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import math
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any, Sequence
 
@@ -943,6 +944,15 @@ class SolidFeatureSession:
             self._drop_edges({edge_index})
         self._edges_changed()
         return added
+
+    def add_edges(self, indices: Iterable[int]) -> None:
+        """Pick all of these edges of ``pick_shape()`` at once. ``ValueError`` if one of them cannot be used: then nothing changes."""
+        have = set(self.picked_edge_indices())
+        refs = [self._ref_from_index(i) for i in dict.fromkeys(indices) if i not in have]
+        if any(r is None for r in refs):
+            raise ValueError("One of these edges cannot be used")
+        self._edge_feature().edge_refs.extend(r for r in refs if r is not None)
+        self._edges_changed()
 
     def add_face_edges(self, face_index: int) -> int:
         """Click on face ``face_index`` of the pick model: add all its edges not picked yet; returns how many.

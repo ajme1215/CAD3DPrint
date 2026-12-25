@@ -31,6 +31,8 @@ class Want(NamedTuple):
     rim: str = ""
     rim_width: float | None = None
     blind: bool = False
+    which: str | None = None  # edges: "all", "side", "upright" or "here"
+    sides: tuple[str, ...] = ()
 
 
 C, M, H, ROW, EDGE = "each_corner", "middle", "here", "row", "from_one_edge"
@@ -40,6 +42,15 @@ W = Want
 
 def no(text: str) -> Want:
     return Want(text, action="refused")
+
+
+def E(text: str, action: str, size: float | None = None, which: str | None = None, sides: tuple[str, ...] = (), *, count: int | None = None, asks: bool = False, unit: str = "mm") -> Want:
+    """Edges to round ("fillet") or to slant ("chamfer"); "" when the sentence does not say which of the two."""
+    return Want(text, size, count=count, asks=asks, action=action or "edges", unit=unit, which=which, sides=sides)
+
+
+ALL, SIDE_EDGES, UPRIGHT = "all", "side", "upright"
+RND, CUT = "fillet", "chamfer"
 
 
 A = [
@@ -96,10 +107,10 @@ A = [
     W("5 holes 4mm in a line along the front", 4, place=ROW, side="front", count=5, asks=True),
     W("a 5 mm hole 1 inch from the left edge", 5, None, IN, EDGE, edge_of="left"),
     W("hole 10 mm from the left and 20 mm from the front edge", None, None, 10, EDGE, edge_of="left", edge2=20, edge2_of="front"),
-    no("round the edges"),
-    no("round all edges 2mm"),
-    no("make the top edges softer, 1.5 mm"),
-    no("chamfer top edges"),
+    E("round the edges", RND),
+    E("round all edges 2mm", RND, 2, ALL),
+    E("make the top edges softer, 1.5 mm", "", 1.5, SIDE_EDGES, ("top",)),
+    E("chamfer top edges", CUT, None, SIDE_EDGES, ("top",)),
     no("make it hollow with 2 mm walls, open at the top"),
     no("make the plate 15 mm thick"),
     no("make the hole bigger"),
@@ -176,10 +187,10 @@ B = [
     W("two holes 30 mm apart, 4 mm wide", 4, place=ROW, count=2, spacing=30),
     W("5 mm hole 20 mm from the front edge", 5, None, 20, EDGE, edge_of="front"),
     W("a hole half an inch from the right edge and 1 inch from the top edge", None, None, IN / 2, EDGE, edge_of="right", edge2=IN, edge2_of="top"),
-    no("round the corners"),
+    E("round the corners", RND),
     no("round off the corners 5 mm"),
-    no("smooth all the edges"),
-    no("bevel the bottom edge 1 mm"),
+    E("smooth all the edges", "", None, ALL),
+    E("bevel the bottom edge 1 mm", CUT, 1, SIDE_EDGES, ("bottom",)),
     no("take the sharp edges off"),
     no("hollow it out"),
     no("make it a box with 2 mm walls"),
@@ -234,7 +245,7 @@ C_SET = [
     W("holes every 10 mm along the edge", place=ROW, spacing=10, asks=True),
     no("make the hole in the middle smaller"),
     no("take out the corner holes"),
-    no("fillet the corners with 3 mm"),
+    E("fillet the corners with 3 mm", RND, 3),
     no("make the walls thinner"),
     no("scale it to 50 percent"),
     no("why is there a hole?"),
@@ -326,7 +337,7 @@ E_SET = [
     W("5 holes in a circle, 4 mm", 4, count=5, asks=True),
     W("a 5 mm hole 10 mm from the hole on the left", 5, asks=True),
     no("two rows of four 3 mm holes"),
-    no("round the rim of the hole"),
+    E("round the rim of the hole", RND, asks=True),
     no("move the row 5 mm to the back"),
 ]
 
@@ -348,4 +359,41 @@ F_SET = [
     W("holes for #6 screws, one in each corner, 6 mm from the edges", 0.1495 * IN, None, 6, C),
     W("another 5 mm hole in the middle, through", 5, THRU, place=M),
     W("two 5 mm holes 20 mm apart, the left one 3 mm deep", 5, place=ROW, count=2, spacing=20, asks=True),
+]
+
+#: Edges. Written on 2026-12-25 before any model saw them
+G_SET = [
+    E("round over all the edges, 1.5 mm", RND, 1.5, ALL, asks=True),
+    E("please fillet every edge 3mm", RND, 3, ALL),
+    E("i want rounded edges all around the top, 2 mm", RND, 2, SIDE_EDGES, ("top",)),
+    E("chamfer the lower edges by half a mm", CUT, 0.5, SIDE_EDGES, ("bottom",)),
+    E("0.8 mm chamfer on the bottom edges", CUT, 0.8, SIDE_EDGES, ("bottom",)),
+    E("put a 1/16 inch bevel on all edges", CUT, IN / 16, ALL),
+    E("make the four upright edges round, radius 5", RND, 5, UPRIGHT, count=4),
+    E("rouned edges 2mm on top please", RND, 2, SIDE_EDGES, ("top",)),
+    E("fillet this edge with 4 mm", RND, 4, H),
+    E("chamfer here 1mm", CUT, 1, H),
+    E("round the edges of this face 1 mm", RND, 1, SIDE_EDGES),
+    E("bevel the front and back edges 2 mm at 45 degrees", CUT, 2, SIDE_EDGES, ("front", "back")),
+    E("round the top right edge 3 mm", RND, 3, SIDE_EDGES, ("top", "right")),
+    E("round the corners", RND),
+    E("can you make the corners round, 6 mm", RND, 6),
+    no("the edges are too sharp"),
+    E("smooth all the edges, 1 mm", "", 1, ALL),
+    E("chamfer the edges", CUT),
+    E("fillet", RND),
+    E("add a 3 mm radius to the vertical edges", RND, 3, UPRIGHT),
+    E("round all edges except the bottom ones 2 mm", RND, 2, asks=True),
+    E("round the edges on the left a tiny bit", RND, None, SIDE_EDGES, ("left",), asks=True),
+    E("round the edges as much as possible", RND, asks=True),
+    E("round the edges 2 mm on top and 1 mm on the bottom", RND, None, asks=True),
+    E("chamfer all edges M3", CUT, None, ALL, asks=True),
+    E("round the inside edges of the pocket 1 mm", RND, 1, asks=True),
+    E("round the rim of the big hole 1 mm", RND, 1, asks=True),
+    E("bevel the upper edges .5", CUT, 0.5, SIDE_EDGES, ("top",)),
+    E("round all 12 edges by 1 mm", RND, 1, ALL, count=12),
+    E("give the outside edges a 1/8\" radius", RND, IN / 8, ALL, unit="in"),
+    no("take the rounding off again"),
+    no("make the fillet 3 mm instead of 2"),
+    no("is a fillet stronger than a chamfer?"),
 ]
