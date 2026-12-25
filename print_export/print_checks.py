@@ -9,6 +9,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from itertools import combinations
 
 import numpy as np
 from OCP.BRep import BRep_Tool
@@ -43,6 +44,7 @@ _ROUGH_DEG = 10.0
 _LEVEL = 0.1  # an edge that rises less than this share of its length starts in one layer
 _ON_PLATE_MM = 0.05
 _BED_SLACK_MM = 0.01
+_OVER_STEP_MM = 0.1  # by how much a part is too big is said in these steps
 #: Two sides of a wall are about parallel; more than this and it is a wedge, whose edge is meant to be sharp
 _WALL_ANGLE_DEG = 15.0
 _WALL_STEP_MM = 1.0  # distance of the points where the thickness is measured,
@@ -66,6 +68,7 @@ class Limits:
     wall_mm: float = 0.8
     overhang_deg: float = 45.0
     hole_mm: float = 1.5
+    bed_round: bool = False  # then ``bed_x_mm`` and ``bed_y_mm`` are both the width of the round bed
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +79,9 @@ class Problem:
     size_mm: float = 0.0
     part_mm: tuple[float, float, float] = (0.0, 0.0, 0.0)
     bed_mm: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    bed_round: bool = False
+    over_mm: tuple[float, float, float] = (0.0, 0.0, 0.0)  # what does not fit, turned by ``turn_deg``: across X, Y and up; round: X only
+    other_mm: tuple[float, float, float] = (0.0, 0.0, 0.0)  # the same on another side, when it misses by less there
     turn_deg: float = 0.0
     count: int = 1  # how many such holes or places
     areas: np.ndarray = field(default_factory=lambda: np.zeros((0, 3, 3)))  # triangles to mark, mm
@@ -88,19 +94,39 @@ class Problem:
         return self.kind == "turn"
 
 
+def _turn_text(turn_deg: float) -> str:
+    way = "" if turn_deg == 90 else " clockwise" if turn_deg < 0 else " counter-clockwise"
+    return f"{abs(turn_deg):g} degrees{way}"
+
+
+def _over_text(over_mm: tuple[float, float, float], bed_round: bool, length: Callable[[float], str]) -> str:
+    """By how much, rounded up to 0.1 mm: a part made that much smaller does fit."""
+    across = (" too wide for the round bed", "") if bed_round else (" too wide (X)", " too deep (Y)")
+    parts = [
+        length(math.ceil(round(over / _OVER_STEP_MM, 3)) * _OVER_STEP_MM) + way
+        for over, way in zip(over_mm, (*across, " too tall")) if over > _BED_SLACK_MM
+    ]
+    return " and ".join(filter(None, [", ".join(parts[:-1]), *parts[-1:]]))
+
+
 def problem_text(problem: Problem, length: Callable[[float], str]) -> str:
     """The problem in plain words. ``length``: mm -> text in the units of the part."""
     size = length(problem.size_mm)
     support = "It may need supports, or lay the part on another side."
     if problem.kind == "turn":
-        way = "" if problem.turn_deg == 90 else " clockwise" if problem.turn_deg < 0 else " counter-clockwise"
-        return f"Fits if turned about {abs(problem.turn_deg):g} degrees{way} on the plate, seen from above."
+        return f"Fits if turned about {_turn_text(problem.turn_deg)} on the plate, seen from above."
     if problem.kind in ("lay_down", "too_big"):
-        part, bed = (" x ".join(length(v) for v in sizes) for sizes in (problem.part_mm, problem.bed_mm))
-        what = f"the part is {part}, the printer has room for {bed}."
+        part = " x ".join(length(v) for v in problem.part_mm)
+        x, y, z = (length(v) for v in problem.bed_mm)
+        room = f"a round bed {x} wide, and {z} in height" if problem.bed_round else f"{x} x {y} x {z}"
+        what = f"the part is {part}, the printer has room for {room}."
+        over = _over_text(problem.over_mm, problem.bed_round, length)
+        miss = f"Turned about {_turn_text(problem.turn_deg)} it is still {over}." if problem.turn_deg else f"It is {over}."
         if problem.kind == "lay_down":
-            return f"Too big as it stands: {what} Laid on another side it fits, if need be turned on the plate."
-        return f"Too big, also when turned or laid on another side: {what} It does not fit. Make it smaller or in two parts."
+            return f"Too big as it stands: {what} {miss} Laid on another side it fits, if need be turned on the plate."
+        if any(problem.other_mm):
+            miss += f" On another side it would only be {_over_text(problem.other_mm, problem.bed_round, length)}."
+        return f"Too big, also when turned or laid on another side: {what} It does not fit. {miss} Make it smaller or in two parts."
     if problem.kind == "ledge":
         return f"A steep overhang sticks out {size} with nothing under it. {support}"
     if problem.kind == "ceiling":
@@ -134,45 +160,130 @@ def _outline(points: np.ndarray) -> np.ndarray:
         return points
 
 
-def _turn_that_fits(points: np.ndarray, up: int, limits: Limits) -> int | None:
-    """Degrees to turn the part on the plate until it fits, counter-clockwise seen from above (less than 0: clockwise), standing
-    with axis ``up`` upwards; ``None`` when it never does."""
-    if np.ptp(points[:, up]) > limits.bed_z_mm + _BED_SLACK_MM:
-        return None
-    flat = _outline(points[:, [i for i in range(3) if i != up]])
-    angles = np.radians(np.arange(180))
+def _circle_around(points: np.ndarray) -> tuple[np.ndarray, float]:
+    """The smallest circle around flat points: its middle and radius."""
+
+    def through(of: list[np.ndarray]) -> tuple[np.ndarray, float] | None:
+        a = of[0]
+        if len(of) < 3:
+            middle = 0.5 * (a + of[-1])
+        else:
+            sides = np.array([of[1] - a, of[2] - a])
+            if abs(np.linalg.det(sides)) < 1e-12:
+                return None
+            middle = a + np.linalg.solve(sides, 0.5 * (sides**2).sum(axis=1))
+        return middle, float(np.linalg.norm(a - middle))
+
+    points = _outline(points)
+    size = max(float(np.ptp(points, axis=0).max()), 1e-9)
+    held = [points[0]]  # the two or three points the circle goes through
+    middle, radius = points[0], 0.0
+    for _ in range(len(points) + 100):  # the circle grows each time, so this ends long before
+        far = np.linalg.norm(points - middle, axis=1)
+        k = int(np.argmax(far))
+        if far[k] <= radius + 1e-9 * size:
+            break
+        # the smallest circle through some of these at most four points that has all of them inside
+        some = [*held, points[k]]
+        fits = []
+        for n in (2, 3):
+            for of in combinations(some, n):
+                circle = through(list(of))
+                if circle is not None and all(np.linalg.norm(p - circle[0]) <= circle[1] + 1e-9 * size for p in some):
+                    fits.append((circle[1], circle[0], list(of)))
+        radius, middle, held = min(fits, key=lambda f: f[0])
+    return middle, radius
+
+
+def _shorter_way(turn: float) -> float:
+    """Half a turn more is the same."""
+    return turn if turn <= 90 else turn - 180
+
+
+def _over_when_turned(flat: np.ndarray, limits: Limits, degrees: np.ndarray) -> np.ndarray:
+    """(2, N): how much flat points reach over a rectangular bed along X and Y (below 0: room left) for each turn."""
+    angles = np.radians(degrees)
     wide = np.ptp(flat @ np.array([np.cos(angles), -np.sin(angles)]), axis=0)
     deep = np.ptp(flat @ np.array([np.sin(angles), np.cos(angles)]), axis=0)
-    fits = np.nonzero((wide <= limits.bed_x_mm + _BED_SLACK_MM) & (deep <= limits.bed_y_mm + _BED_SLACK_MM))[0]
-    if not len(fits):
-        return None
-    if fits[0] == 0:
-        return 0
-    # the middle of each row of angles that fit; half a turn more is the same, so the shorter way round
-    middles = [int(run[len(run) // 2]) for run in np.split(fits, np.nonzero(np.diff(fits) > 1)[0] + 1)]
-    return min((m if m <= 90 else m - 180 for m in middles), key=abs)
+    return np.array([wide - limits.bed_x_mm, deep - limits.bed_y_mm])
+
+
+def _best_turn(points: np.ndarray, up: int, limits: Limits) -> tuple[float, tuple[float, float, float]]:
+    """How to turn the part on the plate, standing with axis ``up`` upwards, and what still reaches over the room of the printer
+    then: across X, across Y (a round bed: only the first) and up, each 0 when it fits. Degrees are counter-clockwise seen from
+    above, less than 0: clockwise."""
+    tall = max(float(np.ptp(points[:, up])) - limits.bed_z_mm, 0.0)
+    tall = tall if tall > _BED_SLACK_MM else 0.0
+    flat = _outline(points[:, [i for i in range(3) if i != up]])
+    if limits.bed_round:
+        over = 2.0 * _circle_around(flat)[1] - limits.bed_x_mm
+        return 0.0, (over if over > _BED_SLACK_MM else 0.0, 0.0, tall)
+    whole = np.arange(180.0)
+    fits = np.nonzero(_over_when_turned(flat, limits, whole).max(axis=0) <= _BED_SLACK_MM)[0]
+    if len(fits):
+        if fits[0] == 0:
+            return 0.0, (0.0, 0.0, tall)
+        # the middle of each row of angles that fit
+        middles = [float(run[len(run) // 2]) for run in np.split(fits, np.nonzero(np.diff(fits) > 1)[0] + 1)]
+        return min((_shorter_way(m) for m in middles), key=abs), (0.0, 0.0, tall)
+    # Between the whole degrees: what misses the least there, or even fits. First roughly, then closely around the best places.
+    rough = np.arange(0.0, 180.0, 0.1)
+    miss = _over_when_turned(flat, limits, rough).max(axis=0)
+    low = np.nonzero((miss <= np.roll(miss, 1)) & (miss <= np.roll(miss, -1)))[0]
+    low = low[np.argsort(miss[low], kind="stable")][:8]
+    close = np.unique(np.concatenate([[0.0], (rough[low][:, None] + np.linspace(-0.1, 0.1, 101)).ravel() % 180.0]))
+    over = _over_when_turned(flat, limits, close)
+    miss = over.max(axis=0)
+    # of turns that are as good, no turn or the shortest one
+    good = np.nonzero(miss <= max(float(miss.min()) + _BED_SLACK_MM, _BED_SLACK_MM if miss.min() <= _BED_SLACK_MM else -math.inf))[0]
+    ways = np.array([_shorter_way(float(a)) for a in close[good]])
+    k = good[int(np.lexsort((over.sum(axis=0)[good].round(2), np.abs(ways)))[0])]
+    x, y = (float(v) if v > _BED_SLACK_MM else 0.0 for v in over[:, k])
+    return _shorter_way(float(close[k])), (x, y, tall)
+
+
+def bed_middle(points: np.ndarray, limits: Limits) -> tuple[float, float]:
+    """Where the middle of the bed is when the part stands on it as well as it can without turning it."""
+    if limits.bed_round:
+        middle = _circle_around(np.asarray(points, dtype=float)[:, :2])[0]
+    else:
+        middle = 0.5 * (points[:, :2].min(axis=0) + points[:, :2].max(axis=0))
+    return float(middle[0]), float(middle[1])
+
+
+def bed_outline(middle: tuple[float, float], limits: Limits) -> np.ndarray:
+    """(N, 2), closed: the edge of the bed."""
+    if limits.bed_round:
+        a = np.linspace(0.0, 2.0 * np.pi, 97)
+        return np.array(middle) + 0.5 * limits.bed_x_mm * np.stack([np.cos(a), np.sin(a)], axis=1)
+    corners = np.array([(-1, -1), (1, -1), (1, 1), (-1, 1), (-1, -1)], dtype=float)
+    return np.array(middle) + 0.5 * corners * (limits.bed_x_mm, limits.bed_y_mm)
 
 
 def _printer_box(points: np.ndarray, limits: Limits) -> tuple[np.ndarray, ...]:
-    low, high = points.min(axis=0), points.max(axis=0)
-    size = np.array([limits.bed_x_mm, limits.bed_y_mm, limits.bed_z_mm])
-    start = np.array([*(0.5 * (low + high)[:2] - 0.5 * size[:2]), low[2]])
-    corner = [start + size * c for c in ((0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1))]
-    around = (0, 1, 2, 3, 0, 4, 5, 6, 7, 4)
-    return (np.array([corner[i] for i in around]), *(np.array([corner[i], corner[i + 4]]) for i in (1, 2, 3)))
+    edge = bed_outline(bed_middle(points, limits), limits)
+    low = float(points[:, 2].min())
+    bottom, top = (np.column_stack([edge, np.full(len(edge), z)]) for z in (low, low + limits.bed_z_mm))
+    quarter = (len(edge) - 1) // 4
+    return (np.vstack([bottom, top]), *(np.array([bottom[i], top[i]]) for i in range(quarter, 4 * quarter, quarter)))
 
 
 def too_big(mesh: PrintMesh, limits: Limits) -> list[Problem]:
     points = np.asarray(mesh.vertices, dtype=float)
-    turn = _turn_that_fits(points, 2, limits)
-    if turn == 0:
+    turn, over = _best_turn(points, 2, limits)
+    if not turn and not any(over):
         return []
-    lies = turn is None and any(_turn_that_fits(points, up, limits) is not None for up in (0, 1))
+    others = [_best_turn(points, up, limits)[1] for up in (0, 1)] if any(over) else []
+    lies = any(not any(o) for o in others)
+    other = min(others, key=max, default=over)
     return [Problem(
-        "turn" if turn is not None else "lay_down" if lies else "too_big",
+        "turn" if not any(over) else "lay_down" if lies else "too_big",
         part_mm=tuple(float(v) for v in np.ptp(points, axis=0)),  # type: ignore[arg-type]
         bed_mm=(limits.bed_x_mm, limits.bed_y_mm, limits.bed_z_mm),
-        turn_deg=float(turn or 0),
+        bed_round=limits.bed_round,
+        over_mm=over,
+        other_mm=other if not lies and max(other) < max(over) - _OVER_STEP_MM else (0.0, 0.0, 0.0),
+        turn_deg=round(turn, 1),
         lines=_printer_box(points, limits),
     )]
 
