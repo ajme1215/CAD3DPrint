@@ -59,7 +59,7 @@ _WORDS = {
     "edge": frozenset("from edge edges side sides rim border away inside each all every both outside".split()),
     Place.EACH_CORNER: frozenset("corner corners each every all four".split()),
     Place.MIDDLE: frozenset("middle right".split()),
-    Place.HERE: frozenset("here there this spot point clicked selected".split()),
+    Place.HERE: frozenset("here there this spot point clicked selected where".split()),
     Place.ROW: frozenset("row line lined apart".split()),
 }
 _SIDE_WORDS = {
@@ -213,8 +213,9 @@ def check(sentence: str, form: Mapping[str, Any], unit: str = "mm") -> Order:
     if action != "hole" or not names & {"hole", "holes", "drill", "bore"}:
         return replace(order, refused=ACTIONS.get(action) or ACTIONS["something_else"])
     place = next((p for p in Place if p == said.get("place")), None)
-    if place in _NOT_YET and names & (_WORDS[Place.ROW] | _WORDS["edge"]):
-        return replace(order, refused=_NOT_YET[place])
+    said_place = _not_yet(tokens) or (place if place in _NOT_YET and names & (_WORDS[Place.ROW] | _WORDS["edge"]) else None)
+    if said_place is not None:
+        return replace(order, refused=_NOT_YET[said_place])
 
     used: dict[int, str] = {}  # token -> what it was taken for
     numbers = _find_numbers(tokens, said, unit)
@@ -323,24 +324,37 @@ def _cue(tokens: list, i: int) -> str:
     return ""
 
 
+def _not_yet(tokens: list) -> Place | None:
+    """Holes "in a row" and "20 mm from the left edge" are known by their words, whatever the form says."""
+    names = [name_at(tokens, i) for i in range(len(tokens))]
+    for i, n in enumerate(names):
+        if n == "apart" or (n in ("row", "line") and names[max(i - 2, 0) : i] == ["in", "a"]):
+            return Place.ROW
+        if n == "from" and _cue(tokens, i - 1 - (names[i - 1] in ("in", "away"))) in ("edge", "other"):
+            to = names[i + 2] if names[i + 1 : i + 2] == ["the"] else name_at(tokens, i + 1)
+            if any(to in words for words in _SIDE_WORDS.values()):
+                return Place.FROM_ONE_EDGE
+    return None
+
+
 def _find_place(tokens: list, place: Place | None, used: dict[int, str]) -> Place | None:
     """``place`` if the sentence really says so."""
     if place is None or place in _NOT_YET:
         return None
     names = [name_at(tokens, i) for i in range(len(tokens))]
-    said = {Place.EACH_CORNER: {"corner", "corners"}, Place.MIDDLE: {"middle"}, Place.HERE: {"here", "there", "spot", "point"}}[place]
+    said = {Place.EACH_CORNER: {"corner", "corners"}, Place.MIDDLE: {"middle"}, Place.HERE: {"here", "there", "spot", "point", "clicked"}}[place]
     at = [i for i, n in enumerate(names) if n in said]
     if len(at) != 1:
         return None
     k = at[0]
-    if place is Place.EACH_CORNER and names[k] == "corner" and not {"each", "every", "all"} & set(names[max(k - 3, 0) : k]):
+    if place is Place.EACH_CORNER and names[k] == "corner" and name_at(tokens, k + 1) != "holes" and not {"each", "every", "all"} & set(names[max(k - 3, 0) : k]):
         return None  # "in the corner": which one?
     meaning = {Place.EACH_CORNER: "in each corner", Place.MIDDLE: "in the middle", Place.HERE: "where you clicked"}[place]
     used[k] = meaning
     for j in range(k - 1, max(k - 4, -1), -1):
         if names[j] in _WORDS[place]:
             used[j] = meaning
-        elif names[j] not in _FILLER:
+        elif names[j] not in _FILLER and getattr(tokens[j], "count", None) is None:  # "all four corners"
             break
     return place
 

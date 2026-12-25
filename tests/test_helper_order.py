@@ -161,6 +161,12 @@ def test_not_through_is_no_through():
     assert check("a 5 mm hole in the middle", form(size="5 mm", depth="through", place="middle")).depth is None
 
 
+@pytest.mark.parametrize("text, place", [("5 mm holes in all four corners", "each_corner"), ("corner holes 5 mm", "each_corner"), ("5 mm hole where i clicked", "here")])
+def test_other_words_for_a_place(text, place):
+    order = check(text, form(size="5 mm", place=place))
+    assert order.place == place and not order.unused
+
+
 def test_a_count_that_does_not_go_with_the_place_is_asked():
     order = check("two 5 mm holes in the middle, through", form(size="5 mm", depth="through", place="middle"))
     assert keys(order) == ["count"] and order.with_one_hole().ready
@@ -206,10 +212,11 @@ def test_what_it_cannot_do_it_says(action):
 def test_a_row_and_a_place_from_one_edge_are_refused_with_the_way_by_hand():
     assert "Pattern" in check("3 holes in a row, 20 mm apart", form(place="row")).refused
     assert "sketch" in check("a hole 1 inch from the left edge", form(edge="1 inch", place="from_one_edge")).refused
-    # and when the form calls it "each corner", the words are left over
-    for text in ["3 5 mm holes in a row", "a 5 mm hole 1 inch from the left edge"]:
-        order = check(text, form(size="5 mm", edge="1 inch", depth="through", place="each_corner"))
-        assert {"words", "place"} <= set(keys(order)), text
+    # also when the form calls it "each corner"
+    for text in ["3 5 mm holes in a row", "a 5 mm hole 1 inch from the left edge", "hole 10 mm in from the front and 20 mm from the right side", "holes 20 mm apart"]:
+        assert "not built in here yet" in check(text, form(size="5 mm", edge="1 inch", depth="through", place="each_corner")).refused, text
+    for text in ["a 5 mm hole in the middle of the front, 8 mm deep", "5 mm holes on the left side in each corner, 3 mm from the edges", "a 5 mm hole in line with the rest"]:
+        assert not check(text, form(size="5 mm")).refused, text
 
 
 def test_answers():
