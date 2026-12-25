@@ -145,6 +145,9 @@ Five fresh reviewers looked at everything between `print-tools` and `ui-polish`;
 - **Fixed elsewhere:** Extrude left shapes out in silence when they touched each other (two squares side by side made one), and a hole that touches the rim came out wrong or not at all. An open tool, a size that is being
   typed and a changed unit are no longer lost on closing. Zoom and fit look at the open sketch too. An edge under a thin plate, or the wall of a wide hole, is no longer picked by mistake.
 
+- **A sixth reviewer checked the fixes** and found more (`tests/test_fix_review.py`): touching shapes drawn with the Line tool were still lost; "hole in the middle, hole 10 mm from the left" still made one hole in silence;
+  "equally big" was read as spread evenly; Finish dropped a refused size such as 0. All fixed. Then 2,800 random sketches (no wrong volume) and 24,000 random sentences (no wrong order without a question).
+
 ## Third version (2026-12-25, branch `ai-edges`): round and slant edges
 "Round the top edges 2 mm", "chamfer all edges 1 mm", "fillet this edge 3 mm". The Fillet or Chamfer panel opens filled in, with its preview.
 - **Which edges:** all, around a side ("top", "the top and bottom", "this side"), where two sides meet ("the top left edge"), the upright ones, or the one that is clicked. "Corners" and just "the edges" are asked.

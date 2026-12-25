@@ -7,7 +7,7 @@ state, the code map, known issues and the roadmap.
 
 ## 0. Cold-start checklist
 1. Read `GEMINI.md` (hard rules) and this file.
-2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`11316 passed`** expected (~7.7k of them are the generated click matrix).
+2. Run the suite and confirm the baseline: `.\.venv\Scripts\python.exe -m pytest -v` → **`11548 passed`** expected (branch `ai-edges`; `ui-polish` has 11443) (~7.7k of them are the generated click matrix).
    The generated sets (`test_sketch_click_matrix`, `test_sketch_random_actions`) carry the `slow` marker:
    `-m "not slow"` gives a quick check while iterating (814 tests, 7688 deselected), but the full `pytest -v` is what must pass before a commit.
    In one process the full run takes about 45 minutes, because every window a test leaves open slows the next ones. One process per
@@ -29,14 +29,18 @@ state, the code map, known issues and the roadmap.
    print([(d.kind, d.raw_text, d.provenance) for v in b.views for d in v.dimensions])
    PY
    ```
-4. **RESUME HERE (2026-12-25, stopped by the usage limit during the owner's night list).** Work only on `ui-polish` in `.claude/worktrees/overnight`. **No more pushes, do not move the test copy, never touch `main`.**
-   - **1 done:** privacy check found nothing, `ui-polish` pushed at `a87d99b`, test copy at `a87d99b` (its WallpaperEngine file is untouched). Everything after `a87d99b` is local.
-   - **2 done:** the ten sentences on both models, provisional. Results: `Sketch Pics/ten/` in the main folder (git-ignored). Never put their texts into git.
-   - **3 done:** rows, named edges, US screws, recess and slanted rim (`docs/AI_HELPER_PLAN.md`, "Second version"). "Swiss cheese" and "surprise me" are only ideas there.
-   - **4 NOT STARTED:** review of `print-tools..ui-polish` with the superpowers code review skill and fresh subagents (they only report; one agent changes code). Look for wrong geometry, lost work, crashes, slow spots,
-     Windows problems, code that is too complicated. Confirm each with a failing test, then fix. Look hard at the second version: it has had no review, nor a try in the real window with a real mouse.
-   - **5 NOT STARTED:** only after 4: branch `ai-edges` from `ui-polish`, teach the helper to round and slant edges with the same rules. Then stop.
-   - Fast full run (about 2 to 3 minutes, all tests, checks its own count): `python3 "<main folder>/Sketch Pics/ten/tools/suite.py"` from the worktree. The older `runtests.sh` misses 21 tests in its total.
+4. **RESUME HERE (2026-12-25): the owner's night list is done.** The newest branch is **`ai-edges`** (made from `ui-polish`), checked out in `.claude/worktrees/overnight`. **Nothing after `a87d99b` is pushed, the test copy
+   is still at `a87d99b`, `main` is untouched.** Pushing and moving the test copy need the owner's word.
+   - **1** `ui-polish` pushed at `a87d99b` after the privacy check, test copy moved there (its WallpaperEngine file is untouched).
+   - **2** The ten sentences, provisional, on both models: 9 asked, 1 refused, none wrong, no size guessed. Texts and answers only in `Sketch Pics/ten/` in the main folder (git-ignored); never put them into git.
+   - **3** Rows, named edges, US screws, recess and slanted rim. "Swiss cheese" and "surprise me" are only ideas (`docs/AI_HELPER_PLAN.md`).
+   - **4** Reviewed by five fresh subagents, and the fixes by a sixth; each problem got a failing test first. What was found: `docs/AI_HELPER_PLAN.md`, "The review of the second version". Commits `09e71fe` and `d55db25` on `ui-polish`.
+   - **5** The helper rounds and slants edges (`assistant/edges.py`, `cad_core/modeling/edge_sides.py`), on `ai-edges` only. No fresh reviewer has looked at it; it was tried with the real model on a virtual screen.
+   - **Next:** the owner does click test **P** (needs the test copy moved to `ai-edges`), then what they report comes first.
+   - **Left open:** (a) of two touching rectangles with different heights, neither can be picked by its area in a sketch (Extrude makes both). (b) Holes that already come out sideways by a hair: 5 rare cases in 1,900 random
+     parts are not said. (c) One random sketch of six shapes gave a Revolve volume 1.4% too large; it could not be made smaller. (d) Alt+F4 can be given to a tool as its key, and Ctrl+Alt+E is the euro sign on some
+     keyboards. (e) Nothing of this was tried on Windows. (f) "All edges" on a part with more than 200 edges takes about a second. (g) Old code that could go: the older tooltips and key constants in `main_window.py` and `tips.py`.
+   - Fast full run (about 4 minutes, all tests, checks its own count): `python3 "<main folder>/Sketch Pics/ten/tools/suite.py"` from the worktree. The older `runtests.sh` misses 21 tests in its total.
    **The state before that (2026-12-24):** The newest branch is **`ui-polish`** (made from `print-tools`: print checks, text, threads, Lay Flat, Move / Rotate), checked out in `.claude/worktrees/overnight`. It sits on
    `named-sizes`, which has a review of everything since `main` with its fixes (§1), and that sits on `bracket-to-stl`. The branch `named-sizes` itself is not pushed
    after `674f6b5`, but `print-tools` contains all of it. `print-tools` and `ui-polish` were pushed as backups on 2026-12-24 with the
@@ -60,8 +64,8 @@ state, the code map, known issues and the roadmap.
    a real graphics card, the owner's screen, a part with very many triangles in this layout. For tests with a real mouse: in Xvfb here the mouse stays inside 1280 x 1024
    pixels, however big the screen was asked for; move the window so that the target is in there.
    **The printer list is built and reviewed (2026-12-24):** 52 printers by name, any size, round beds, own printers, a default, nozzle and limits, and by how much a part is too big. Rules, sources and
-   what the review changed: `docs/PRINT_TOOLS_PLAN.md` part 6. Click test M is open. **AI helper (`docs/AI_HELPER_PLAN.md`): the first version (holes only) is built**, steps 1 to 6: a line at the top, a card, the filled-in Hole panel. A fresh review found sentences that still made a wrong hole; fixed, now 0 wrong in 230 made-up sentences on both models (plan, step 7). Click test N is open; nothing new before the owner's answer. The owner's ten sentences are in a private photo (`10Holes*`, git-ignored; only the local model reads it) and are tested as typed
-   once the owner has corrected the reading; never tune to them. Rows and holes from one edge come after the click test. Nothing is
+   what the review changed: `docs/PRINT_TOOLS_PLAN.md` part 6. Click test M is open. **AI helper (`docs/AI_HELPER_PLAN.md`): the first version (holes only) is built**, steps 1 to 6: a line at the top, a card, the filled-in Hole panel. A fresh review found sentences that still made a wrong hole; fixed (plan, step 7). Click test N is open. The second version (rows, named edges, US screws, heads) and the third (edges) came on 2026-12-25. The owner's ten sentences are in a private photo (`10Holes*`, git-ignored; only the local model reads it) and are tested as typed
+   once the owner has corrected the reading; never tune to them. Nothing is
    **merged into `main`**; merging needs the owner's OK. The main project folder
    is still on the older `holes-and-edges`. The worktree has no venv of its own: run `../../../.venv/bin/python` from there.
    - **Test copy:** the owner runs the app only from `.claude/worktrees/test` (detached; start:
