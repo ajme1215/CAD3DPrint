@@ -17,7 +17,8 @@ from sketch_ingest.size_text import UNIT_MM, size_text
 NUMBER_WORDS = {w: i for i, w in enumerate("one two three four five six seven eight nine ten eleven twelve".split(), 1)}
 SCREW_WORDS = frozenset({"screw", "screws", "bolt", "bolts"})
 _ALIASES = {"thru": "through", "frm": "from", "hol": "hole", "ad": "add", "u": "you", "pls": "please", "center": "middle", "centre": "middle",
-            "centered": "middle", "centred": "middle", "centers": "middle", "centres": "middle", "dia": "diameter", "ø": "diameter", "⌀": "diameter"}
+            "centered": "middle", "centred": "middle", "centers": "middle", "centres": "middle", "dia": "diameter", "ø": "diameter", "⌀": "diameter",
+            "al": "all", "makea": "make", "adda": "add", "puta": "put", "drilla": "drill", "ahole": "hole"}
 
 _UNIT = r"(?:mm|mill?im\w*|cm|centim\w*|inch(?:es)?|in|\"|”|“|″|'')(?![A-Za-z])"
 _OTHER_UNIT = r"(?:'|’|′|°|º|%|(?:ft|feet|foot|yds?|yards?|deg|degrees?|m(?!\s?\d)|met(?:er|re)s?|percent)(?![A-Za-z]))"
@@ -187,7 +188,7 @@ def _with_counts(tokens: list[Token], unit: str) -> list[Token]:
     for i, t in enumerate(tokens):
         many = _counts_holes(tokens, i)
         if isinstance(t, Word) and t.name in NUMBER_WORDS:
-            if many or (t.name == "one" and name_at(tokens, i + 1) == "hole"):
+            if many or (t.name == "one" and _one_hole(tokens, i)):
                 out[i] = Number(t.start, t.end, t.name, count=NUMBER_WORDS[t.name])
         elif isinstance(t, Number) and t.choices:
             if not many:
@@ -196,6 +197,12 @@ def _with_counts(tokens: list[Token], unit: str) -> list[Token]:
         elif isinstance(t, Number) and many and re.fullmatch(r"\d{1,3}", t.text):
             out[i] = replace(t, mm=None, count=int(t.text))
     return out
+
+
+def _one_hole(tokens: list[Token], i: int) -> bool:
+    """ "one hole", "one 5 mm hole"."""
+    after = tokens[i + 1] if i + 1 < len(tokens) else None
+    return name_at(tokens, i + 1) == "hole" or (isinstance(after, Number) and bool(after.unit or after.screw) and name_at(tokens, i + 2) == "hole")
 
 
 def _counts_holes(tokens: list[Token], i: int) -> bool:

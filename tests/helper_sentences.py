@@ -1,6 +1,7 @@
 """Made-up sentences for the AI helper with what has to come out (docs/AI_HELPER_PLAN.md, step 2). Not the owner's: those are kept apart.
 
-``A`` was used while the question to the model was written. ``B`` was not: only its result says something about new sentences.
+``A`` was used while the question to the model was written, ``B`` to find needless questions afterwards. ``C`` was written before those were
+fixed and is asked once, at the end: only its result says something about new sentences. ``scripts/try_helper.py`` asks them.
 """
 
 from __future__ import annotations
@@ -186,4 +187,47 @@ B = [
     no("make a thread M8 on the pin"),
     no("hello"),
     no("close the hole"),
+]
+
+C_SET = [
+    W("can u put 3mm holes in every corner 5mm from the edges", 3, None, 5, C),
+    W("middle hole, 14 mm, all the way", 14, THRU, place=M),
+    W("drill me a hole 6 mm wide right in the center", 6, place=M),
+    W("we need four M4 holes, one at each corner", 4.5, place=C, count=4),
+    W("holes at the 4 corners, 10 mm from each side, 5 mm across, thru", 5, THRU, 10, C, count=4),
+    W("a tiny hole in the middle of the bottom, 1 mm", 1, place=M, side="bottom"),
+    W("put a hole exactly in the middle with a diameter of 9 mm", 9, place=M),
+    W("6mm hole here please and make it 4 mm deep", 6, 4, place=H),
+    W("the hole goes here, 5 mm, through", 5, THRU, place=H),
+    W("make holes in the corners for M5 screws", 5.5, place=C),
+    W("center of the top, 1/2 inch hole, 1/4 inch deep", IN / 2, IN / 4, place=M, side="top"),
+    W("0.5 hole in every corner, 1 from the edge, through all", 0.5 * IN, THRU, IN, C, unit="in"),
+    W("hole of 8 in the middle", 8, place=M),
+    W("holes 4.2 mm, corners, 9 mm to the edge", 4.2, None, 9, C),
+    W("i want some holes in the corners of the plate, 6 mm wide", 6, place=C),
+    W("corner holes, m3, through, 7 mm from the edges", 3.4, THRU, 7, C),
+    W("a hole with 12 mm diameter in the middle of the left side", 12, place=M, side="left"),
+    W("drill a hole 10 mm deep where i clicked, 3 mm wide", 3, 10, place=H),
+    W("plese drill 5 mm holse in evry corner", 5, place=C),
+    W("just one hole, middle, 7 mm, 7 mm deep", 7, 7, place=M, count=1),
+    W("a hole for a pencil here, 8 mm", 8, place=H, asks=True),
+    W("5 mm holes in three of the corners", 5, asks=True),
+    W("a 6 mm hole a bit left of the middle", 6, place=M, asks=True),
+    W("5 mm holes in the corners, same depth as the others", 5, place=C, asks=True),
+    W("a 10 mm hole in the middle with a 2 mm rounding", 10, place=M, asks=True),
+    W("tapered hole in the middle, 8 mm", 8, place=M, asks=True),
+    W("6 mm hole in each corner but only on the right side", 6, place=C, asks=True),
+    W("don't put a hole in the middle, 5 mm", 5, place=M, asks=True),
+    W("6 to 8 mm hole in the middle", place=M, asks=True),
+    W("a hole in the middle that nearly goes through, 5 mm", 5, place=M, asks=True),
+    no("a grid of 5 mm holes"),
+    no("4 mm hole 15 mm from the top edge"),
+    no("holes every 10 mm along the edge"),
+    no("make the hole in the middle smaller"),
+    no("take out the corner holes"),
+    no("fillet the corners with 3 mm"),
+    no("make the walls thinner"),
+    no("scale it to 50 percent"),
+    no("why is there a hole?"),
+    no("add a 20 mm cylinder on top"),
 ]

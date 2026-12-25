@@ -142,6 +142,45 @@ def test_words_that_were_not_used_stop_it(text, left):
         assert any(set(words.split()) <= set(found.split()) for found in left_over(order)) or words in " ".join(left_over(order)), left_over(order)
 
 
+@pytest.mark.parametrize(
+    "text, filled",
+    [
+        ("hole dead center 9mm thru", form(size="9mm", depth="through", place="middle")),
+        ("4mm hloes in al corners 6 mm frm edges, thru", form(size="4mm", depth="through", edge="6 mm", place="each_corner")),
+        ("a 3 mm hole at each corner 5mm in from the edges and all the way through", form(size="3 mm", depth="through", edge="5mm", place="each_corner")),
+        ("a 3 mm hole in the middle and through", form(size="3 mm", depth="through", place="middle")),
+        ("holes at the corners, diameter 5, distance from edges 10, through", form(size="5", depth="through", edge="10", place="each_corner")),
+        ("makea hole in the midle 5mm thru", form(size="5mm", depth="through", place="middle")),
+        ("I would like to have holes of 4 mm in each of the corners, 5 mm from the edges, 3 deep", form(size="4 mm", depth="3", edge="5 mm", place="each_corner")),
+        ("a small hole at this point, 2 mm, 1 mm deep", form(size="2 mm", depth="1 mm", place="here")),
+        ("only one 5 mm hole in the middle, through", form(size="5 mm", depth="through", place="middle")),
+        ("one 5 mm hole in each corner, 6 mm from the edges, through", form(size="5 mm", depth="through", edge="6 mm", place="each_corner")),
+    ],
+)  # fmt: skip
+def test_no_needless_question(text, filled):
+    order = check(text, filled)
+    assert order.ready and order.count in (None, 1), order.questions()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "a 5 mm hole in the middle and through the back",
+        "a 5 mm hole in the middle and all the way through a pin",
+        "a 5 mm hole in the middle and one here, through",
+        "only a 5 mm hole in the middle, through",
+        "only the top 5 mm hole in the middle, through",
+        "a smaller 5 mm hole in the middle, through",
+        "one 5 mm hole in the corners, through",
+        "one 5 mm hole and one 3 mm hole in the middle, through",
+    ],
+)
+def test_words_like_those_still_ask(text):
+    corner = "corners" in text
+    order = check(text, form(size="5 mm", depth="through", place="each_corner" if corner else "middle"))
+    assert not order.ready and ("words" in keys(order) or "number" in keys(order) or order.count == 1), order
+
+
 def test_a_place_and_a_side_need_their_words():
     assert check("a 5 mm hole", form(size="5 mm", place="each_corner", side="top")).place is None
     assert check("a 5 mm hole", form(size="5 mm", place="each_corner", side="top")).side == ""

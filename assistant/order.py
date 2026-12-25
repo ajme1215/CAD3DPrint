@@ -50,15 +50,15 @@ _NOT_YET = {
 _FILLER = frozenset(
     """a an the add make making put drill bore cut create give place get do want need would like i i'd i'll we me my please can could you some new another
     more also of in on at to into with for it it's its is are be that which should will go goes going hole holes part plate piece body model object
-    just exactly about roughly size sized big one ok okay so x at""".split()
+    just exactly about roughly size sized big small large have one ok okay so x at""".split()
 )
 _WORDS = {
     "size": frozenset("wide diameter across width drill fit fits".split()) | SCREW_WORDS,
     "depth": frozenset("deep depth down".split()),
     THROUGH: frozenset("through all way whole entire completely right clean straight".split()),
-    "edge": frozenset("from edge edges side sides rim border away inside each all every both outside".split()),
+    "edge": frozenset("distance from edge edges side sides rim border away inside each all every both outside".split()),
     Place.EACH_CORNER: frozenset("corner corners each every all four".split()),
-    Place.MIDDLE: frozenset("middle right".split()),
+    Place.MIDDLE: frozenset("middle right dead".split()),
     Place.HERE: frozenset("here there this spot point clicked selected where".split()),
     Place.ROW: frozenset("row line lined apart".split()),
 }
@@ -79,6 +79,7 @@ _STOPPERS = frozenset(
 )
 LITTLE = _FILLER - {"hole", "holes", "drill"}
 KNOWN = _FILLER | _FACE_WORDS | _STOPPERS | frozenset().union(*_WORDS.values(), *_SIDE_WORDS.values()) | {"halves"}
+KNOWN -= {"dead"}  # only as it is: "deap" is a slip of "deep"
 
 _FIELDS = ("size", "depth", "edge")
 
@@ -248,6 +249,9 @@ def check(sentence: str, form: Mapping[str, Any], unit: str = "mm") -> Order:
     count = tokens[counts[0]].count if len({tokens[i].count for i in counts}) == 1 else None  # type: ignore[union-attr]
     if count is not None:
         used |= dict.fromkeys(counts, "how many")
+        used |= {i - 1: "how many" for i in counts if name_at(tokens, i - 1) == "only"}  # "only one hole"
+    if count == 1 and place is Place.EACH_CORNER and names & {"each", "every"}:
+        count = None  # one in each of them
     order = replace(
         order,
         **values,
@@ -422,6 +426,12 @@ def _claim_words(tokens: list, fields: set[str], used: dict[int, str]) -> None:
                 for j in range(max(i - 4, 0), min(i + 3, len(tokens))):
                     if names[j] in _WORDS[THROUGH] and j not in used:
                         used[j] = "all the way through"
+        # "and all the way through" at the end goes on with the same hole; "and through the back" may be a second wish
+        for i, n in enumerate(names):
+            rest = names[i + 1 :]
+            stop = next((k for k, r in enumerate(rest) if r == "," or not (r in _WORDS[THROUGH] or r == "the")), len(rest))
+            if n == "and" and stop and rest[stop : stop + 1] in ([], [","]) and ("through" in rest[:stop] or rest[:3] == ["all", "the", "way"]):
+                used[i] = ""
     for i, n in enumerate(names):
         if n in SCREW_WORDS and i not in used:
             used[i] = "for a screw"
