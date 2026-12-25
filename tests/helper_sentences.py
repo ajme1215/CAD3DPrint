@@ -329,3 +329,23 @@ E_SET = [
     no("round the rim of the hole"),
     no("move the row 5 mm to the back"),
 ]
+
+#: Written after the fixes of the review of 2026-12-25 and before any model saw them: a second hole, holes that are there, depths of a recess
+F_SET = [
+    W("6 mm hole here, through, and one more 15 mm from the right edge", asks=True, size=6, depth=THRU),
+    W("drill 5 mm holes in all corners, 8 mm in, two of them countersunk", asks=True, size=5, place=C),
+    W("a 4 mm hole in the middle and a second hole 4 mm in from the front", asks=True, size=4),
+    W("put a 6 mm hole right under the top hole", 6, asks=True),
+    W("3 mm hole beside the big one", 3, asks=True),
+    W("make a 5 mm hole in the middle, 10 mm deep, countersunk for an M5 screw", asks=True, place=M, rim=SINK),
+    W("M4 hole here with a counterbore 5 mm deep, all the way through", 4.5, THRU, place=H, rim=BORE, asks=True),
+    W("hole for a 1/4-20 bolt in each corner, 1/2 inch from the edges", 0.2656 * IN, None, IN / 2, C),
+    W("four evenly spaced 6 mm holes in a row, through", 6, THRU, place=ROW, count=4, spacing="evenly"),
+    W("make the hole in the middle a bit wider", asks=True),
+    W("M3 x 10 screw hole in the middle", 3.4, place=M, asks=True),
+    W("one 8 mm hole in the middle, 5 mm deep, not through the bottom", 8, 5, place=M, blind=True, asks=True),
+    W("5 mm hole in the middle of the back, 6 deep", 5, 6, place=M, side="back"),
+    W("holes for #6 screws, one in each corner, 6 mm from the edges", 0.1495 * IN, None, 6, C),
+    W("another 5 mm hole in the middle, through", 5, THRU, place=M),
+    W("two 5 mm holes 20 mm apart, the left one 3 mm deep", 5, place=ROW, count=2, spacing=20, asks=True),
+]

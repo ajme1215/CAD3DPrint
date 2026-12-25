@@ -9,6 +9,7 @@ of the body, for example on a plane inside it, is only checked against the walls
 from __future__ import annotations
 
 import math
+from collections import Counter
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -22,6 +23,7 @@ from OCP.BRepExtrema import BRepExtrema_DistShapeShape
 from OCP.GeomAbs import GeomAbs_Circle, GeomAbs_Cylinder, GeomAbs_Line, GeomAbs_Plane
 from OCP.IntCurvesFace import IntCurvesFace_ShapeIntersector
 from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_IN, TopAbs_ON, TopAbs_REVERSED
+from OCP.TopTools import TopTools_IndexedMapOfShape
 from OCP.TopoDS import TopoDS, TopoDS_Face, TopoDS_Shape
 from OCP.gp import gp_Dir, gp_Lin, gp_Pnt
 
@@ -91,10 +93,12 @@ class HoleRoom:
 
     def _read_outline(self) -> None:
         """The edges around the faces the holes start on, in sketch coordinates."""
-        edges = [e for face in self._faces for e in _parts(face, TopAbs_EDGE)]
+        numbers, seen = TopTools_IndexedMapOfShape(), Counter()  # (the same edge has the same number, whichever way it runs)
+        edges = [(numbers.Add(e), e) for face in self._faces for e in _parts(face, TopAbs_EDGE)]
+        seen.update(k for k, _e in edges)
         segments, circles = [], []
-        for i, shape in enumerate(edges):
-            if any(shape.IsSame(other) for j, other in enumerate(edges) if j != i):
+        for number, shape in edges:
+            if seen[number] > 1:
                 continue  # between two faces on one level, or the seam of a face: nothing ends there
             edge = TopoDS.Edge_s(shape)
             if BRep_Tool.Degenerated_s(edge):
@@ -120,6 +124,20 @@ class HoleRoom:
     @property
     def on_a_face(self) -> bool:
         return bool(self._faces)
+
+    def thickness(self, at: tuple[float, float], radius: float = 0.0) -> float:
+        """How deep the material goes from the start, where it is thinnest under a hole of ``radius``; infinite without material there."""
+        around = [(at[0] + 0.999 * radius * math.cos(a), at[1] + 0.999 * radius * math.sin(a)) for a in np.arange(8) * math.pi / 4.0] if radius > 0.0 else []
+        ends = [next((end for start, end in self.material(p) if start <= _ON_PLANE_MM), math.inf) for p in (at, *around)]
+        return min(ends)
+
+    def head_breaks_out(self, at: tuple[float, float], depth: float, *, straight: bool) -> bool:
+        """Does the room for the screw head, ``depth`` deep and as wide as ``start_radius``, come out on the other side? ``straight``: a
+        counterbore; else a countersink, which gets narrower down to the hole."""
+        if straight:
+            return depth >= self.thickness(at, self.start_radius) - WALL_TOL_MM
+        half = (self.radius + self.start_radius) / 2.0
+        return depth >= self.thickness(at, self.radius) - WALL_TOL_MM or depth / 2.0 >= self.thickness(at, half) - WALL_TOL_MM
 
     def room_at_the_start(self, at: tuple[float, float], radius: float = 0.0) -> float:
         """Distance (mm) to the nearest edge of the start face; negative outside it, infinite without such a face.

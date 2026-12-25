@@ -413,11 +413,6 @@ def _combine(tools: list[TopoDS_Shape], centers_3d: list[tuple[float, float, flo
     return parts[0] if len(parts) == 1 else _compound(parts)
 
 
-def _first_bottom(room: HoleRoom, at: tuple[float, float]) -> float:
-    """Where the material a hole starts in ends (mm deep); infinite when it does not start in material."""
-    return next((stop for start, stop in room.material(at) if start <= _FUZZY_MM), math.inf)
-
-
 def _seat_depth_mm(feature: HoleFeature) -> float:
     """How deep the place for the screw head goes; 0 without one."""
     if feature.hole_type == HoleType.COUNTERBORE and feature.cbore_depth is not None:
@@ -465,13 +460,13 @@ def _misfits(
             missed = (u, v) not in hits
             text = describe_misfit(room, sketch, (u, v), pid, which, missed=missed, text=lambda mm: _fmt_len(mm, units))
             if not text and feature.extent == ExtrudeExtent.BLIND:
-                bottom = _first_bottom(room, (u, v))
                 point = drill_point_depth_mm(feature.diameter.mm) if feature.drill_point else 0.0
+                bottom = min(room.thickness((u, v)), room.thickness((u, v), 0.5 * feature.diameter.mm) + point)
                 if feature.depth.mm + point >= bottom - WALL_TOL_MM:
                     text = f"{which} goes all the way through"
                     if bottom > point:
                         text += f": the largest depth that does not is just under {_fmt_len(bottom - point, units)}"
-            if not text and _seat_depth_mm(feature) >= _first_bottom(room, (u, v)) - WALL_TOL_MM:
+            if not text and room.head_breaks_out((u, v), _seat_depth_mm(feature), straight=feature.hole_type != HoleType.COUNTERSINK):
                 text = f"{which} is as wide as the screw head all the way: nothing is left for the screw head to rest on"
             if text:
                 found.append(text)

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from assistant.words import SCREW_WORDS, Number, Token, name_at
+from assistant.words import SCREW_WORDS, Number, Token, Word, name_at
 
 SIDE_WORDS = {
     "top": frozenset({"top", "upper"}),
@@ -26,9 +26,10 @@ _COUNTERBORE_WORDS = frozenset({"counterbore", "counterbored"})
 _COUNTERSINK_WORDS = frozenset({"countersink", "countersunk"})
 _RECESS_WORDS = frozenset({"recess", "recessed"})
 _SLANTED = frozenset({"chamfered", "beveled", "bevelled", "slanted", "sloped"})
+RIM_NOUNS = frozenset({"counterbore", "recess"})
 RIM_WORDS = _COUNTERBORE_WORDS | _COUNTERSINK_WORDS | _RECESS_WORDS
 #: Words that are known because of the phrases in here
-PHRASE_WORDS = RIM_WORDS | _SLANTED | frozenset("head heads spaced spacing rows doesn't doesnt does going".split())
+PHRASE_WORDS = RIM_WORDS | _SLANTED | frozenset("head heads spaced spacing rows doesn't doesnt does going evenly equally spread".split())
 _EDGE_WORDS = frozenset("edge edges side sides border rim face".split())
 _NOT = frozenset("not doesn't doesnt don't dont isn't isnt without".split())
 
@@ -108,6 +109,68 @@ def row_way(tokens: list[Token]) -> tuple[str, set[int]]:
         if side and names[i + 1 : i + 2] == ["to"] and side_of(name_at(tokens, i + 2)) == OPPOSITE[side]:
             found.append((side if side in ROW_WAYS else OPPOSITE[side], {i, i + 1, i + 2} | ({i - 1} if name_at(tokens, i - 1) == "from" else set())))
     return found[0] if len(found) == 1 else ("", set())
+
+
+def evenly(tokens: list[Token]) -> set[int]:
+    """The places of "evenly spaced", "spread evenly"."""
+    names = _names(tokens)
+    at = {i for i, n in enumerate(names) if n in ("evenly", "equally")}
+    return at | {k for i in at for k in (i - 1, i + 1) if name_at(tokens, k) in ("spaced", "spread", "apart")}
+
+
+_HOLES = frozenset({"hole", "holes"})
+_LOOKS = frozenset("big bigger small smaller large larger little tiny huge other first second last wide deep screw bolt drill drilled round existing old same mm x".split())
+
+
+def other_wishes(tokens: list[Token]) -> set[int]:
+    """Words that show that more than one kind of hole is meant, or a hole that is there already: "another 10 mm from the left", "some
+    countersunk", "a hole here, a hole there", "the left hole", "in line with the big hole". The helper makes one kind of hole at a time
+    and cannot go by other holes, so these are never passed over in silence."""
+    names, out = _names(tokens), set()
+
+    def before(i: int) -> int:
+        """The first word before ``i`` that is no size and does not only say how the hole looks."""
+        k = i - 1
+        while k >= 0 and (isinstance(tokens[k], Number) and tokens[k].count is None or names[k] in _LOOKS or side_of(names[k])):  # type: ignore[union-attr]
+            k -= 1
+        return k
+
+    first = next((i for i, n in enumerate(names) if n in _HOLES), len(names))
+    for i, n in enumerate(names):
+        if side_of(n):  # "the left hole", "the left one"
+            k = i + 1
+            while name_at(tokens, k) in _LOOKS:
+                k += 1
+            if name_at(tokens, k) in _HOLES | {"one", "ones"}:
+                out |= {i, k}
+        elif n in ("another", "one", "some", "more", "new", "also"):
+            if n == "one" and (names[i + 1 : i + 2] in (["in"], ["at"]) and {"each", "every"} & set(names[i + 2 : i + 3]) or names[i - 1 : i + 2] in (["from", "one", "edge"], ["from", "one", "side"])):
+                continue  # "one in each corner"
+            k = i + 1
+            while k < len(tokens) and (isinstance(tokens[k], Number) or names[k] in _LOOKS or names[k] in ("a", "more", "new")):
+                k += 1
+            if i > first or n != "also" and name_at(tokens, k) not in _HOLES | {"drill"}:
+                out.add(i)
+        elif n in _HOLES and i > first:
+            k = before(i)
+            if k >= 0 and (names[k] in ("a", "an", "another", "or") or isinstance(tokens[k], Number)):  # a second one
+                out |= {k, i} if isinstance(tokens[k], Word) else {i}
+            elif k >= 0 and names[k] in ("the", "this", "that", "my", "each", "every") and k < i - 1 and any(isinstance(tokens[j], Word) for j in range(k + 1, i)):
+                out |= {k, i}  # "the big hole", "the other hole"
+    return out
+
+
+def not_meant_place(tokens: list[Token]) -> set[int]:
+    """Where a hole must not come out or go: the "back" of "doesn't go through the back", the "middle" of "not through the middle"."""
+    used = not_through(tokens)
+    if not used:
+        return set()
+    k = max(used) + 1
+    while name_at(tokens, k) in ("the", "its", "to"):
+        k += 1
+    if not side_of(name_at(tokens, k)) and name_at(tokens, k) not in ("middle", "corner", "corners", "other"):
+        return set()
+    return {k, k + 1} if name_at(tokens, k + 1) in _EDGE_WORDS else {k}
 
 
 def not_through(tokens: list[Token]) -> set[int]:

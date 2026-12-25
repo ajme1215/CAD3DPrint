@@ -409,6 +409,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         self.viewport.arrow_dragged.connect(self.arrow_drag_display)
         self.viewport.arrow_released.connect(self.arrow_release_display)
 
+        self.viewport.sketch_box = self._open_sketch_box
         self._init_helper()  # the line at the top (ui_desktop/helper_mode.py)
         self._init_panels()
         self._build_menus_and_toolbar()
@@ -952,12 +953,34 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
 
     def _may_replace_part(self, what: str = "Replace it") -> bool:
         """Ask before work that is in no file gets lost (from the menus and their keys)."""
+        typing = QApplication.focusWidget()
+        if typing is not None and typing.window() is self:
+            typing.clearFocus()  # a number that is being typed in a table counts too
         drawing = self.sketch_session is not None and self.sketch_session.dirty
-        if self._doc_state("").data == self._kept_state and not drawing:
+        tool = self._open_tool_would_be_lost()
+        if self._file_state() == self._kept_state and not drawing and not tool:
             return True
         yes = QMessageBox.StandardButton.Yes
         text = f"This part has changes that are not saved. {what} without saving?"
+        if tool:
+            text = f"{tool} is open and not finished. {what} without it?" if self._file_state() == self._kept_state else f"{tool} is open and not finished, and this part has changes that are not saved. {what} without saving?"
         return QMessageBox.question(self, "Not Saved", text, yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No) == yes
+
+    def _open_tool_would_be_lost(self) -> str:
+        """The name of the step that is being made or changed in an open panel; "" when nothing would be lost."""
+        if self.sketch_state == "tool" and self.tool_session is not None and self.tool_session.kind != "measure":
+            self.tool_panel.flush_edits()
+            session: SolidFeatureSession = self.tool_session
+        elif self.sketch_state == "feature" and self.feature_session is not None:
+            self.feature_panel.flush_edits()
+            session = self.feature_session
+        else:
+            return ""
+        return session.feature.name if session.is_new or session.dirty else ""
+
+    def _file_state(self) -> str:
+        """Everything that Save writes, to see whether something is not saved. (The units are no undo step.)"""
+        return f"{self.document.units.display_unit.value} {self._doc_state('').data}"
 
     def _new_empty_document(self) -> None:
         self.load_document(PartDocument(name="New Part", units=DocumentUnits()))
@@ -1257,7 +1280,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
             return
         try:
             saved = self.document.save_json(path)
-            self._kept_state = self._doc_state("").data
+            self._kept_state = self._file_state()
             self._status_label.setText(f"Saved project to {saved}")
         except Exception as exc:
             log_handled_exception(f"Save project failed: {path}")
@@ -1330,7 +1353,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
 
     def _reset_doc_history(self) -> None:
         self.doc_history.reset(self._doc_state("Open"))
-        self._kept_state = self._doc_state("").data  # nothing to lose yet; Save sets it again
+        self._kept_state = self._file_state()  # nothing to lose yet; Save sets it again
         self._update_undo_actions()
 
     def _commit_document(self, label: str) -> bool:
@@ -1556,6 +1579,15 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
             return ((float(lo[0] + hi[0]) / 2.0, float(lo[1] + hi[1]) / 2.0), half)
         return ((0.0, 0.0), 60.0)
 
+    def _open_sketch_box(self) -> tuple[np.ndarray, np.ndarray] | None:
+        """(low, high) corner of the open sketch in the part's coordinates."""
+        session = self.sketch_session
+        if session is None:
+            return None
+        (u, v), half = self._sketch_view_extent(session)
+        corners = np.asarray(session.plane.to_world(np.array([(u + a * half, v + b * half) for a in (-1, 1) for b in (-1, 1)])))
+        return corners.min(axis=0), corners.max(axis=0)
+
     def _enter_sketch(self, session: SketchEditSession, title: str) -> None:
         self._leave_bed()
         self.sketch_session = session
@@ -1603,6 +1635,8 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         """
         if self.sketch_state != "editing" or self.sketch_session is None:
             return None
+        if self.inline_editor.is_open and not self._on_inline_accepted(self.inline_editor.text()):
+            return None  # a size is being typed that is none: it says so, and the sketch stays open
         session = self.sketch_session
         fid = session.feature_id
         if fid is not None:
@@ -1731,7 +1765,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         self.act_finish_sketch.setEnabled(editing)
         self.panel_actions["Sketch"].setEnabled(editing)
         self.act_cancel_sketch.setEnabled(self.sketch_state in ("pick_face", "editing"))
-        self.act_sketch_escape.setEnabled(not idle or self._helper_order is not None)
+        self.act_sketch_escape.setEnabled(not idle or self._helper_is_on())
         self.act_sketch_delete.setEnabled(editing)
         if not editing:
             self.constraint_pick = None
@@ -1792,7 +1826,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         self.viewport.render()
 
     def sketch_escape(self) -> None:
-        if self.sketch_state == "idle" and self._helper_order is not None:
+        if self.sketch_state == "idle" and self._helper_is_on():
             self.cancel_helper()
             return
         if self.sketch_state == "feature":
@@ -2043,6 +2077,16 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         if et == QEvent.Type.EnabledChange and obj in (self.feature_panel.btn_ok, self.tool_panel.btn_ok) and self.command_actions:
             self.command_line.set_keys(self.keys_now())
         if (et == QEvent.Type.ToolTip or self._tip_of is not None) and isinstance(obj, QWidget) and self._tip_event(obj, event):
+            return True
+        if (
+            et == QEvent.Type.ShortcutOverride
+            and isinstance(event, QKeyEvent)
+            and isinstance(obj, QComboBox)
+            and event.text().isprintable()
+            and event.text().strip()
+            and not event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier)
+        ):
+            event.accept()  # a letter in a list goes to the entry that starts with it, and starts no tool
             return True
         if (
             et in (QEvent.Type.KeyPress, QEvent.Type.ShortcutOverride)
@@ -2308,19 +2352,20 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         except Exception:
             return None
 
-    def _on_inline_accepted(self, text: str) -> None:
+    def _on_inline_accepted(self, text: str) -> bool:
+        """Take the size that was typed in the drawing; False when it is none."""
         ctx = self.inline_editor.context
         self._close_inline_editor()
         if self.sketch_session is None or not isinstance(ctx, tuple):
-            return
+            return True
         if ctx[0] == "set":
             _, cid, angle, shown = ctx
             if text.strip() == shown:
-                return  # only looked at: the shown number is rounded, the size is not
+                return True  # only looked at: the shown number is rounded, the size is not
             value = self._parse_inline(text, angle)
             if value is None:
                 self._status_label.setText(f"'{text}' is not {'an angle' if angle else 'a length'}.")
-                return
+                return False
             self.set_sketch_dimension_value(cid, value)
         elif ctx[0] == "add":
             self.sketch_tools.end_dimension_pick()  # the value is committed: the next pick starts afresh
@@ -2328,8 +2373,9 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
             value = self._parse_inline(text, request.kind == "angle")
             if value is None:
                 self._status_label.setText(f"'{text}' is not a value.")
-                return
+                return False
             self._after_dimension_add(self.sketch_session.add_dimension(request, value))
+        return True
 
     def _cancel_inline_editor(self) -> None:
         """Esc in the in-place editor: nothing is added, and the Dimension tool's next pick starts afresh."""
@@ -2848,8 +2894,7 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         return self._enter_feature_mode(session, f"Editing {feat.name}")
 
     def _enter_feature_mode(self, session: SolidFeatureSession, title: str) -> bool:
-        """Open the panel on ``session``; False (back to idle, nothing changed) when a hole / fillet / chamfer panel
-        could not be filled in."""
+        """Open the panel on ``session``; False (back to idle, nothing changed) when the panel could not be filled in."""
         self._leave_bed()
         self.feature_session = session
         self.sketch_state = "feature"
@@ -2857,9 +2902,8 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         self.hole_picking_face = False
         self._arrow_drag = None
         self._feature_title = title
-        f = session.feature
-        if session.kind in RUN2_KINDS:
-            try:
+        try:
+            if session.kind in RUN2_KINDS:
                 self._load_run2_panel(session, title)
                 self.inspector.clear_geometry_selection()
                 self._arrow_anchor = None
@@ -2869,11 +2913,18 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
                 self._update_sketch_ui()
                 self.update_feature_preview()
                 self.feature_panel.focus_value()
-            except Exception:
-                log_handled_exception(f"{title}: opening the feature panel failed")
-                self._back_out_of_feature_mode(session, f"{f.name}: the panel could not be opened (see the log).")
-                return False
-            return True
+            else:
+                self._open_profile_panel(session, title)
+        except Exception:
+            log_handled_exception(f"{title}: opening the feature panel failed")
+            why = "its sketch is missing" if session.sketch_id and self.document.get_feature(session.sketch_id) is None else "see the log"
+            self._back_out_of_feature_mode(session, f"{session.feature.name}: the panel could not be opened ({why}).")
+            return False
+        return True
+
+    def _open_profile_panel(self, session: SolidFeatureSession, title: str) -> None:
+        """The panel of Extrude and Revolve."""
+        f = session.feature
         sk = self.document.get_feature(session.sketch_id)
         choices = session.axis_choices() if isinstance(f, RevolveFeature) else []
         self.feature_panel.load(
@@ -2900,7 +2951,6 @@ class CadMainWindow(WindowLayoutMixin, ToolModeMixin, StandModeMixin, PickModeMi
         self._update_sketch_ui()
         self.update_feature_preview()
         self.feature_panel.focus_value()
-        return True
 
     def _back_out_of_feature_mode(self, session: SolidFeatureSession, message: str) -> None:
         """Opening the panel failed half-way: cancel the session and go back to idle (dock hidden, tree and

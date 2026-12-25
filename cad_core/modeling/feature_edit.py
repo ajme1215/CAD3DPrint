@@ -1122,10 +1122,11 @@ class SolidFeatureSession:
         ones no longer fit the new diameter, they are reset to the defaults (2 x diameter, 0.5 x depth, 90 deg)."""
         if self.kind != "hole":
             raise TypeError("presets apply to a hole")
+        other_screw = size != self.feature.size
         fields = preset_fields(size, fit, self.feature.hole_type)
         self.set_fields(**fields)
         f = self.feature
-        no_seat = f.hole_type == HoleType.COUNTERBORE and "cbore_diameter" not in fields  # nor the one of the screw before
+        no_seat = other_screw and f.hole_type == HoleType.COUNTERBORE and "cbore_diameter" not in fields  # nor the one of the screw before
         if no_seat or not self._seat_valid(f, f.hole_type):
             for key, value in self._seat_defaults(f, f.hole_type).items():
                 setattr(f, key, value)

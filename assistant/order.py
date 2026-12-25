@@ -16,14 +16,18 @@ from assistant.phrases import (
     COUNTERBORE,
     COUNTERSINK,
     PHRASE_WORDS,
+    RIM_NOUNS,
     RIM_WORDS,
     ROW_WAYS,
     SIDE_WORDS,
+    evenly,
     find_rim,
     more_rows,
     named_edges,
+    not_meant_place,
     not_through,
     one_edge,
+    other_wishes,
     row_way,
     row_words,
 )
@@ -35,6 +39,8 @@ THROUGH = "through"
 NOT_SAID = "not said"
 EVENLY = "evenly"
 MIDDLE = "middle"
+#: On the back of the part left is right, so it is asked (``seen_from``: "back" or "front")
+SEEN_FROM = ("From the back", "From the front")
 #: More holes than this in a row are a typing mistake
 MOST_IN_A_ROW = 50
 
@@ -80,14 +86,15 @@ _WORDS = {
     Place.HERE: frozenset("here there this spot point clicked selected where".split()),
     Place.ROW: frozenset("row rows line lined apart grid".split()),
     "spacing": frozenset("apart spaced spacing every".split()),
-    "rim_width": RIM_WORDS,
+    "rim_width": RIM_WORDS | {"wide", "across"},
+    "rim_depth": RIM_WORDS | {"deep"},
 }
 _FACE_WORDS = frozenset({"side", "face", "surface"})
 #: Known, so that a typing mistake is not taken for another word, but the helper does nothing with them: they always stop it
 _STOPPERS = frozenset(
     """and or but not no except without only then half halfway partway partly part-way two slot slots notch pocket square hex oval round rounded pin
     boss block text thread threaded tapped tap insert inserts countersunk countersink counterbore counterbored blind angled tilted between around
-    twice double bigger smaller larger deeper radius slide wire hope hose home pole mole tip tops shell cone face faces""".split()
+    twice double bigger smaller larger deeper wider widen narrower narrow enlarge shallower belt belts radius slide wire hope hose home pole mole tip tops shell cone face faces""".split()
 )
 LITTLE = _FILLER - {"hole", "holes", "drill"}
 _PART_WORDS = frozenset("plate part piece body model object".split())
@@ -150,6 +157,7 @@ class Order:
     edge_of: str = ""
     edge2: float | None = None
     edge2_of: str = ""  # a side, or ``MIDDLE``: in the middle the other way
+    seen_from: str = ""  # on the back of the part: from where left is left
     spacing: float | str | None = None  # from middle to middle, or ``EVENLY``
     along: str = ""  # a key of ``ROW_WAYS``
     # Room for the head of the screw
@@ -176,12 +184,13 @@ class Order:
             out.append(Question("number", f'What does "{number.text}" mean?', tuple(self._reading(c) for c in number.choices), number))
         for text in self.confirm:
             out.append(Question("confirm", text, ("Yes",)))
-        if self.screw_or_hole and self.size is not None:
+        if self.screw_or_hole and self.size is not None and abs(self.size - _nominal(self.screw_or_hole)) < 1e-6:
+            unit = "in" if self.screw_or_hole in US_SIZES else "mm"
             through = hole_preset(self.screw_or_hole, "normal").diameter_mm
-            words = (f"The screw: make the hole {said_size(through, 'mm')}, so that it goes through", f"The hole: {said_size(self.size, 'mm')}")
-            out.append(Question("screw", f"Is {said_size(self.size, 'mm')} the screw or the hole?", words))
+            words = (f"The screw: make the hole {_short(through, unit)}, so that it goes through", f"The hole: {said_size(self.size, unit)}")
+            out.append(Question("screw", f"Is {said_size(self.size, unit)} the screw or the hole?", words))
         for number in self.spare:
-            roles = [name for f, name in ROLES.items() if self._can_be(f)] if number.mm is not None else []
+            roles = [name for f, name in ROLES.items() if self._can_be(f) and self._fits_as(f, number.mm)] if number.mm is not None else []
             out.append(Question("number", f'What is "{number.text}" for?', (*roles, LEAVE_OUT), number))
         if self.recess:
             words = ("A wider step for the screw head, and the hole goes on below it", "Only a hole that does not go all the way through")
@@ -203,7 +212,7 @@ class Order:
                 out.append(Question("spacing", "How far apart, from the middle of one hole to the next?", ("Spread them evenly",)))
         elif self.many or (self.count or 1) > 1:
             out.append(Question("count", "Here I can only make one hole. Make one?", ("Yes, one hole",)))
-        if self.place is Place.FROM_ONE_EDGE and self.edge is None and not self._is_unclear("edge"):
+        if (self.place is Place.FROM_ONE_EDGE or self.place is Place.ROW and self.edge_of) and self.edge is None and not self._is_unclear("edge"):
             out.append(Question("edge", f"How far from the {self.edge_of or 'first'} edge to the middle of the hole?"))
         if self.edge2 is None and self.edge2_of not in ("", MIDDLE) and not self._is_unclear("edge2"):
             out.append(Question("edge2", f"How far from the {self.edge2_of} edge to the middle of the hole?"))
@@ -217,8 +226,8 @@ class Order:
         if (self.rim_width is None or too_narrow) and not self._is_unclear("rim_width"):
             what = "recess" if self.rim == COUNTERBORE else "slanted rim"
             text = f"How wide is the {what} for the screw head?" + (f" It has to be wider than the hole, {said_size(self.size, self.unit)}." if too_narrow else "")  # type: ignore[arg-type]
-            head = self._head()
-            offer = (f"As wide as the flat head of {self.screw}, {_short(head.csk_diameter_mm, self.unit)}",) if head is not None and self.rim == COUNTERSINK else ()  # type: ignore[arg-type]
+            usual, kind = self._usual_head()[0], "socket" if self.rim == COUNTERBORE else "flat"
+            offer = (f"As usual for the {kind} head of {self.screw}, {_short(usual, self.unit)}",) if usual is not None else ()
             out.append(Question("rim_width", text, offer))
         if self.rim == COUNTERBORE and self.rim_depth is None and not self._is_unclear("rim_depth"):
             out.append(Question("rim_depth", "How deep is the recess for the screw head?"))
@@ -234,6 +243,13 @@ class Order:
         if field == "rim_width" and not self.rim or field == "rim_depth" and self.rim != COUNTERBORE:
             return False
         return getattr(self, field) is None and not self._is_unclear(field)
+
+    def _fits_as(self, field: str, mm: float) -> bool:
+        try:
+            self.with_size(field, mm)
+        except ValueError:
+            return False
+        return True
 
     def _is_unclear(self, field: str) -> bool:
         return any(f == field for f, _n in self.unclear)
@@ -258,32 +274,54 @@ class Order:
             if field == "rim_width" and self.size is not None and mm <= self.size:
                 raise ValueError(f"It has to be wider than the hole, {said_size(self.size, self.unit)}.")
         order = replace(self, **{field: mm})
+        if field in ("rim_width", "rim_depth"):
+            return order._with_head_note()
         if field == "size":
-            order = replace(order, screw="")
-            if self.screw:  # the head of the screw before does not stay
-                order = replace(order, rim_width=None, rim_depth=None, rim_angle=CSK_ANGLE_DEG, notes=tuple(n for n in self.notes if not n.startswith(_HEAD_NOTES)))
+            order = replace(order, screw="", rim_angle=CSK_ANGLE_DEG)
+            if self._has_usual_head():  # the head of the screw before does not stay; one that was typed does
+                order = replace(order, rim_width=None, rim_depth=None)
+            order = order._with_head_note()
         return order
+
+    def _usual_head(self) -> tuple[float | None, float | None]:
+        """(width, depth) of the usual room for the head of this screw; None where there is none."""
+        head = self._head()
+        if head is None or not self.rim:
+            return None, None
+        return (head.csk_diameter_mm, None) if self.rim == COUNTERSINK else (head.cbore_diameter_mm, head.cbore_depth_mm)
+
+    def _has_usual_head(self) -> bool:
+        return self.rim_width is not None and (self.rim_width, self.rim_depth) == self._usual_head()
+
+    def _with_head_note(self) -> Order:
+        """The note about the usual room for the head stands there only while that is what is made."""
+        notes = tuple(n for n in self.notes if not n.startswith(_HEAD_NOTES))
+        if self._has_usual_head():
+            wide = _short(self.rim_width, self.unit)  # type: ignore[arg-type]
+            if self.rim == COUNTERSINK:
+                notes += (f"{_HEAD_NOTES[1]} {wide} wide at {self.rim_angle:g} degrees, for the flat head of {self.screw}.",)
+            else:
+                notes += (f"{_HEAD_NOTES[0]} {wide} wide and {_short(self.rim_depth, self.unit)} deep, for a socket head {self.screw}.",)  # type: ignore[arg-type]
+        return replace(self, notes=notes)
 
     def with_screw(self, screw: str) -> Order:
         """The hole such a screw goes through, with room for its head if that was asked for."""
         return replace(self.with_size("size", hole_preset(screw, "normal").diameter_mm), screw=screw).with_head()
 
     def with_head(self, offered: bool = False) -> Order:
-        """The usual room for the head of the screw. ``offered``: the user clicked it; without that, only if the sentence says it clearly."""
+        """The usual room for the head of the screw, unless a size of it was typed. ``offered``: the user clicked it; without that, only if the
+        sentence says it clearly."""
         head = self._head()
-        if head is None or not self.rim or not (self.rim_exact or offered):
+        if head is None or not self.rim:
             return self
-        if self.rim == COUNTERSINK:
-            assert head.csk_diameter_mm is not None
-            note = f"{_HEAD_NOTES[1]} {_short(head.csk_diameter_mm, self.unit)} wide at {head.csk_angle_deg:g} degrees, for the flat head of {self.screw}."
-            return replace(self, rim_width=head.csk_diameter_mm, rim_angle=head.csk_angle_deg, notes=(*self.notes, note))
-        if head.cbore_diameter_mm is None or head.cbore_depth_mm is None:
-            return self  # a #12: there is no usual one
-        note = f"{_HEAD_NOTES[0]} {_short(head.cbore_diameter_mm, self.unit)} wide and {_short(head.cbore_depth_mm, self.unit)} deep, for a socket head {self.screw}."
-        return replace(self, rim_width=head.cbore_diameter_mm, rim_depth=head.cbore_depth_mm, notes=(*self.notes, note))
+        order = replace(self, rim_angle=head.csk_angle_deg) if self.rim == COUNTERSINK else self
+        wide, deep = self._usual_head()
+        if offered or (self.rim_exact and self.rim_width is None and self.rim_depth is None and wide is not None):  # (a #12 has no usual recess)
+            order = replace(order, rim_width=wide, rim_depth=self.rim_depth or deep)
+        return order._with_head_note()
 
     def with_place(self, place: Place) -> Order:
-        order = replace(self, place=place, corners=0, middle_ok=False)
+        order = replace(self, place=place, corners=0, middle_ok=False, seen_from="")
         if place in (Place.MIDDLE, Place.HERE) and (self.edge is not None or self.spacing is not None):  # not dropped in silence
             said = ((self.edge, self._from(self.edge_of)), (self.edge2, self._from(self.edge2_of)), (self.spacing, "apart"))
             words = [f"{said_size(mm, self.unit)} {what}" for mm, what in said if isinstance(mm, (int, float))]
@@ -329,6 +367,8 @@ class Order:
             return replace(self, recess=False, blind=True, depth=None if self.depth == THROUGH else self.depth)
         if key == "along":
             return replace(self, along=next(way for way, words in ROW_WAYS.items() if words == question.choices[choice]))
+        if key == "seen_from":
+            return replace(self, seen_from=("back", "front")[choice])
         if key == "which_edge":
             return replace(self, edge_of=question.choices[choice].lower())
         if key == "other_edge":
@@ -394,7 +434,8 @@ class Order:
         if count is not None:
             order = replace(order, count=count, many=False)
         for field in fields:
-            order = order.with_size(field, mm)
+            if order._fits_as(field, mm):  # else it is asked for again
+                order = order.with_size(field, mm)
         return order
 
     def with_role(self, number: Number, field: str | None) -> Order:
@@ -414,7 +455,7 @@ class Order:
 
 _ANSWER_WORDS = frozenset("a an the deep depth wide across diameter from edge edges in is it about hole holes , size".split()) | SCREW_WORDS
 ROLES = {
-    "size": "width of the hole", "depth": "depth", "edge": "distance from the edges", "spacing": "distance between the holes", "rim_width": "width for the screw head",
+    "size": "width of the hole", "depth": "depth", "edge": "distance from the edges", "spacing": "distance from middle to middle", "rim_width": "width for the screw head",
     "rim_depth": "depth for the screw head",
 }  # fmt: skip
 _HEAD_NOTES = ("Recess for the head:", "Slanted rim:")
@@ -423,6 +464,11 @@ _SCREWS_KNOWN = f"from {SIZES[0]} to {SIZES[-1]} and from {US_SIZES[0]} to {US_S
 
 def _short(mm: float, unit: str) -> str:
     return said_size(mm if unit == "in" else round(mm, 2), unit)
+
+
+def _nominal(screw: str) -> float:
+    """How thick the screw itself is, for those that are named by it: M3, 1/4"."""
+    return 6.35 if screw == '1/4"' else float(screw.removeprefix("M")) if screw.startswith("M") else 0.0
 
 
 def _no_unit(number: Number, unit: str) -> str:
@@ -450,9 +496,11 @@ def check(sentence: str, form: Mapping[str, Any], unit: str = "mm") -> Order:
         return replace(order, refused=_CORNERS_FROM_ONE_EDGE)
 
     used: dict[int, str] = {}  # token -> what it was taken for
+    nowhere, others = not_meant_place(tokens), other_wishes(tokens)
+    used |= dict.fromkeys(nowhere | others, "")  # no side and no place; they are reported at the end
     numbers = _find_numbers(tokens, said, unit, {e.number for e in edges})
     place = _find_place_kind(tokens, next((p for p in Place if p == said.get("place")), None), bool(edges), numbers)
-    where = _measured(tokens, place, edges, used)
+    where = _measured(tokens, place, edges, used, "spacing" in numbers)
     numbers |= where.pop("numbers")
     if place not in (Place.ROW, Place.FROM_ONE_EDGE):
         place = _find_place(tokens, place, used)
@@ -464,6 +512,8 @@ def check(sentence: str, form: Mapping[str, Any], unit: str = "mm") -> Order:
     blind = not_through(tokens)
     used |= dict.fromkeys(blind, "not all the way through")
     rim = find_rim(tokens)
+    if rim.kind != COUNTERBORE:
+        numbers.pop("rim_depth", None)
     used |= dict.fromkeys(rim.used, "a recess" if rim.unclear else ROOM[rim.kind] if rim.kind else "")
     if not rim.kind:
         numbers.pop("rim_width", None)
@@ -496,7 +546,7 @@ def check(sentence: str, form: Mapping[str, Any], unit: str = "mm") -> Order:
         used |= {i - 1: "how many" for i in counts if name_at(tokens, i - 1) == "only"}  # "only one hole"
     if count == 1 and place is Place.EACH_CORNER and names & {"each", "every"}:
         count = None  # one in each of them
-    others = _other_holes(tokens)
+    others |= nowhere | _other_holes(tokens)
     order = replace(
         order,
         **values,
@@ -506,7 +556,7 @@ def check(sentence: str, form: Mapping[str, Any], unit: str = "mm") -> Order:
         recess=rim.unclear,
         blind=bool(blind),
         confirm=_not_clearly_said(tokens, {f: i for f, i in numbers.items() if i not in {e.number for e in edges}}, values, place) + _maybe_not_meant(tokens, edges, rim.used, numbers),
-        screw_or_hole=_screw_or_hole(tokens, numbers, values),
+        screw_or_hole=_screw_or_hole(tokens, numbers),
         place=place,
         side=side,
         count=count,
@@ -517,7 +567,7 @@ def check(sentence: str, form: Mapping[str, Any], unit: str = "mm") -> Order:
         marks=tuple(Mark(tokens[i].start, tokens[i].end, m) for i, m in sorted(used.items()) if m),
         notes=tuple(notes),
     )
-    return order if "rim_width" in values else order.with_head()
+    return order.with_head()
 
 
 #: What the words for a screw head are called on the card
@@ -535,7 +585,7 @@ def _find_place_kind(tokens: list, place: Place | None, edges: bool, numbers: Ma
     return None if place in (Place.ROW, Place.FROM_ONE_EDGE) else place
 
 
-def _measured(tokens: list, place: Place | None, edges: list, used: dict[int, str]) -> dict[str, Any]:
+def _measured(tokens: list, place: Place | None, edges: list, used: dict[int, str], spaced: bool) -> dict[str, Any]:
     """The fields of the order for a row and for named edges, and under "numbers" which number is which distance."""
     out: dict[str, Any] = {"numbers": {}}
     if place not in (Place.ROW, Place.FROM_ONE_EDGE):
@@ -545,6 +595,9 @@ def _measured(tokens: list, place: Place | None, edges: list, used: dict[int, st
         out["along"], words = row_way(tokens)
         if out["along"]:
             used |= dict.fromkeys(words, ROW_WAYS[out["along"]].lower())
+        if (words := evenly(tokens)) and not spaced:
+            out["spacing"] = EVENLY
+            used |= dict.fromkeys(words, "spread evenly")
     for edge, (field, of) in zip(edges, (("edge", "edge_of"), ("edge2", "edge2_of"))):  # a third one stays, and is asked about
         out["numbers"][field], out[of] = edge.number, edge.side
         for i in (edge.number, *edge.used):
@@ -558,10 +611,19 @@ def _measured(tokens: list, place: Place | None, edges: list, used: dict[int, st
 
 def _maybe_not_meant(tokens: list, edges: list, rim: tuple[int, ...], numbers: Mapping[str, int]) -> tuple[str, ...]:
     out = [f'Is "{tokens[e.number].text} from the {e.side}" the distance from the {e.side} edge of that side?' for e in edges if not e.sure]
-    its_hole = rim and any(name_at(tokens, i) in ("hole", "holes") for i in range(rim[0], rim[0] + 5))  # "a counterbored 5 mm hole, 8 mm deep"
-    if rim and not its_hole and "depth" in numbers and numbers["depth"] > max(rim):  # "with a counterbore, 3 mm deep"
+    if rim and "depth" in numbers and _maybe_of_the_rim(tokens, rim, numbers["depth"]):
         out.append(f"Is {tokens[numbers['depth']].text} the depth of the whole hole, measured from the surface?")
     return tuple(out)
+
+
+def _maybe_of_the_rim(tokens: list, rim: tuple[int, ...], depth: int) -> bool:
+    """ "With a counterbore, 3 mm deep", "an 8 mm deep 10 mm wide recess". Not "a counterbored 5 mm hole, 8 mm deep"."""
+    if depth < rim[0]:
+        return all(isinstance(tokens[k], Number) or tokens[k].name in ("deep", "wide", "across", "x", "and", "by") for k in range(depth, rim[0]))
+    k = rim[0] + 1
+    while k < len(tokens) and (isinstance(tokens[k], Number) or tokens[k].name in SCREW_WORDS):
+        k += 1
+    return name_at(tokens, k) not in ("hole", "holes")
 
 
 def _find_numbers(tokens: list, said: Mapping[str, str], unit: str, taken: set[int]) -> dict[str, int]:
@@ -609,6 +671,8 @@ def _cue(tokens: list, i: int) -> str:
         return "other"
     one, two = name_at(tokens, i + 1), name_at(tokens, i + 2)
     before, further = name_at(tokens, i - 1), name_at(tokens, i - 2)
+    if one == "deep" and (two in RIM_NOUNS or two == "countersink") and name_at(tokens, i + 3) not in ("hole", "holes"):
+        return "rim_depth"  # "a 6 mm deep recess"
     if one in ("deep", "depth") or (one == "in" and two == "depth") or (one == "down" and two != "from") or "depth" in (before, further if before in ("of", "is") else ""):
         return "depth"
     k = i + 1
@@ -617,10 +681,14 @@ def _cue(tokens: list, i: int) -> str:
     if name_at(tokens, k) == "from":
         rest = [name_at(tokens, j) for j in range(k + 1, k + 4)]
         return "edge" if any(w in ("edge", "edges", "side", "sides", "rim", "border", "outside") for w in rest) else "other"
+    if one in ("hole", "holes") and before == "spaced":
+        return "size"  # "evenly spaced 5 mm holes"
     if one in ("apart", "spacing") or before in ("spaced", "spacing", "every") or (further in ("spaced", "spacing") and before in ("of", "is", "by", "at")):
         return "spacing"
     if one in RIM_WORDS and two not in ("hole", "holes"):
         return "rim_width"
+    if (before in RIM_NOUNS | {"countersink"} or before == "of" and further in RIM_NOUNS | {"countersink"}) and one not in ("hole", "holes"):
+        return "rim_width"  # "a counterbore of 9 mm", "with a counterbore 9 mm wide"
     if one in ("between", "radius", "thick", "high", "long") or before == "radius" or (further == "radius" and before in ("of", "is")):
         return "other"
     if one in ("hole", "holes", "wide", "across", "diameter", "drill") or two in ("hole", "holes"):
@@ -674,13 +742,13 @@ def _not_clearly_said(tokens: list, numbers: Mapping[str, int], values: Mapping[
     return tuple(out)
 
 
-def _screw_or_hole(tokens: list, numbers: Mapping[str, int], values: Mapping[str, Any]) -> str:
+def _screw_or_hole(tokens: list, numbers: Mapping[str, int]) -> str:
     """ "a screw hole, 3 mm": an M3 screw needs more room than 3 mm. Not in "a 3 mm hole for a screw"."""
     i = numbers.get("size")
-    if i is None or "size" not in values or tokens[i].screw or name_at(tokens, i + 1) in ("hole", "holes", "wide", "diameter"):
+    if i is None or tokens[i].screw or name_at(tokens, i + 1) in ("hole", "holes", "wide", "diameter"):
         return ""
-    screw = f"M{values['size']:g}"
-    return screw if screw in SIZES and any(isinstance(t, Word) and t.name in SCREW_WORDS for t in tokens) else ""
+    screw = as_screw(replace(tokens[i], unit=tokens[i].unit or "mm"))
+    return screw if screw in SCREWS and any(isinstance(t, Word) and t.name in SCREW_WORDS for t in tokens) else ""
 
 
 def _find_place(tokens: list, place: Place | None, used: dict[int, str]) -> Place | None:
@@ -689,7 +757,7 @@ def _find_place(tokens: list, place: Place | None, used: dict[int, str]) -> Plac
         return None
     names = [name_at(tokens, i) for i in range(len(tokens))]
     said = {Place.EACH_CORNER: {"corner", "corners"}, Place.MIDDLE: {"middle"}, Place.HERE: {"here", "there", "spot", "point", "clicked"}}[place]
-    at = [i for i, n in enumerate(names) if n in said]
+    at = [i for i, n in enumerate(names) if n in said and used.get(i) != ""]  # "": "not through the middle"
     if len(at) != 1:
         return None
     k = at[0]
@@ -726,6 +794,7 @@ def _find_side(tokens: list, side: str, used: dict[int, str]) -> str:
     at = [i for i in at if not (name_at(tokens, i - 1) == "the" and name_at(tokens, i - 2) == "to" and i > 2 and isinstance(tokens[i - 3], Number))]
     # "right through", "right in the middle"
     at = [i for i in at if side != "right" or name_at(tokens, i + 1) in _FACE_WORDS or name_at(tokens, i - 1) in ("the", "on")]
+    at = [i for i in at if name_at(tokens, i - 1) != "middle"]  # "in the middle left"
     if len(at) != 1:
         return ""
     used[at[0]] = f"{side} side"

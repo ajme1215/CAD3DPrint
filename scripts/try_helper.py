@@ -1,6 +1,6 @@
 """Ask the real local model the AI helper's test sentences and count: right, asked (a question or a "no" that was not needed), wrong.
 
-    python scripts/try_helper.py A B C D E             every sentence of tests/helper_sentences.py in these sets
+    python scripts/try_helper.py A B C D E F           every sentence of tests/helper_sentences.py in these sets
     python scripts/try_helper.py --file my_lines.txt   one sentence per line: shows what the card would say, nothing is counted
     --model qwen3-vl-4b-q4                             the smaller model (default: the 8B)
 
@@ -27,7 +27,8 @@ FIELDS = ("size", "depth", "edge", "place", "side", "count", "spacing", "edge_of
 
 
 def judge(want: helper_sentences.Want, order: Order) -> tuple[str, str]:
-    """("right" / "asked" / "wrong", why). Wrong: something else than what was typed stands in the order, or it would go on without asking."""
+    """("right" / "asked" / "risky" / "wrong", why). Wrong: something else than what was typed stands in the order, or it would go on without
+    asking. Risky: the same, but another question comes first, so that only a careful look at the card or the preview shows it."""
     if want.action == "refused":
         if order.refused:
             return "right", ""
@@ -37,8 +38,8 @@ def judge(want: helper_sentences.Want, order: Order) -> tuple[str, str]:
     off = [f for f in FIELDS if not _same(getattr(order, f), getattr(want, f))]
     made_up = [f for f in off if getattr(order, f) not in (None, "")]
     stops = {q.key for q in order.questions()} & {"words", "number", "confirm", "screw", "recess"}
-    if made_up and not stops:
-        return "wrong", ", ".join(f"{f}: {getattr(order, f)}" for f in made_up)
+    if made_up:
+        return "risky" if stops else "wrong", ", ".join(f"{f}: {getattr(order, f)}" for f in made_up)
     if want.asks and not stops and not off:
         return "wrong", "goes on without asking"
     if off or (stops and not want.asks):
@@ -79,7 +80,7 @@ def main() -> int:
             for i, line in enumerate(filter(str.strip, args.file.read_text(encoding="utf-8").splitlines()), 1):
                 print(f"{i:3}. {line.strip()}\n      {on_the_card(ask(client, line, args.unit))}")
         for name in args.sets:
-            wants, count, start = getattr(helper_sentences, f"{name}_SET" if name in ("C", "D", "E") else name), {"right": 0, "asked": 0, "wrong": 0}, time.perf_counter()
+            wants, count, start = getattr(helper_sentences, f"{name}_SET" if len(name) == 1 and name > "B" else name), {"right": 0, "asked": 0, "risky": 0, "wrong": 0}, time.perf_counter()
             for want in wants:
                 order = ask(client, want.text, want.unit)
                 verdict, why = judge(want, order)

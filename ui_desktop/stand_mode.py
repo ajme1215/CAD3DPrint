@@ -153,6 +153,7 @@ class StandModeMixin:
         if on != self.on_bed and self.sketch_state == "idle":
             self.on_bed = on
             self._show_model(fit=True)
+            self._helper_view_changed()
         self._mark_bed_state()
 
     def _leave_bed(self) -> None:

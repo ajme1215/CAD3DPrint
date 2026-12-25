@@ -81,7 +81,7 @@ class HelperCard(QWidget):
     """``chosen``: (question, which of its choices); ``typed``: {field: text} of all boxes, when Enter or the button is pressed."""
 
     chosen = Signal(object, int)
-    typed = Signal(dict)
+    typed = Signal(object)  # (a dict would arrive sorted by name; the size has to be read first)
     closed = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:

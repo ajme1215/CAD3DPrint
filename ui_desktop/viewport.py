@@ -708,6 +708,7 @@ class CadViewportWidget(QWidget):
         self._hover_timer.setSingleShot(True)
         self._hover_timer.setInterval(HOVER_PICK_MS)
         self._hover_timer.timeout.connect(self._flush_hover)
+        self.sketch_box: Callable[[], tuple[np.ndarray, np.ndarray] | None] | None = None  # (low, high) corner of the open sketch
         self._under: tuple[tuple[int, int], tuple[float, float, float]] | None = None  # (mouse, point of the part under it)
         # a change of the view on its way
         self._glide: tuple[Pose, Pose, float] | None = None  # from, to, when it started
@@ -796,6 +797,11 @@ class CadViewportWidget(QWidget):
             return None
         x0, x1, y0, y1, z0, z1 = poly.GetBounds()
         return np.array([x0, y0, z0]), np.array([x1, y1, z1])
+
+    def _view_box(self) -> tuple[np.ndarray, np.ndarray] | None:
+        """What has to fit into the view: the part, and the sketch that is open (``sketch_box`` tells its size)."""
+        boxes = [b for b in (self._part_box(), self.sketch_box() if self._sketch_plane is not None and self.sketch_box is not None else None) if b is not None]
+        return (np.min([low for low, _high in boxes], axis=0), np.max([high for _low, high in boxes], axis=0)) if boxes else None
 
     def _rebuild_grid(self) -> None:
         """The grid lies under the part, on round numbers, and reaches a little past it. It fades out toward its rim."""
@@ -1609,6 +1615,7 @@ class CadViewportWidget(QWidget):
 
     def go_to(self, pose: Pose, glide: bool = True) -> None:
         """Change the view, gliding when there is someone to see it. ``camera_state`` and ``pose`` are those of the end at once."""
+        self._under = None  # another point is under the mouse then
         self._glide_to(pose, GLIDE_MS if glide else 0, cam_math.eased)
 
     def _glide_to(self, pose: Pose, ms: float, pace: Callable[[float], float]) -> None:
@@ -1660,7 +1667,7 @@ class CadViewportWidget(QWidget):
 
     def _fitted(self, back: cam_math.Vec3, up: cam_math.Vec3) -> Pose:
         """The view from that side with the whole part in it (not the bed around it); without a part, the sketches."""
-        box = self._part_box()
+        box = self._view_box()
         if box is None and self._ref_sketch_poly.GetNumberOfPoints():
             b = self._ref_sketch_poly.GetBounds()
             box = np.array(b[::2]), np.array(b[1::2])
@@ -1753,7 +1760,7 @@ class CadViewportWidget(QWidget):
             self._render_timer.start()
 
     def _zoomed(self, pose: Pose, factor: float, at: cam_math.Vec3) -> Pose:
-        box = self._part_box()
+        box = self._view_box()
         size = max(float(np.linalg.norm(box[1] - box[0])) if box is not None else 2.0 * EMPTY_HALF_MM, 1.0)
         most = 5.0 * size if self.bed is None else max(5.0 * size, 1.5 * max(self.bed[1]))
         return cam_math.zoom(pose, factor, at, least_mm=2e-3 * size, most_mm=max(most, pose.half_mm))
@@ -1783,6 +1790,8 @@ class CadViewportWidget(QWidget):
     def hover_cube(self, x: float, y: float) -> bool:
         """Light up what a click on the view cube would take; True when the mouse is on it."""
         spot = self.cube_spot(x, y)
+        if spot is not None:
+            self.hold_hover()
         if spot is not None and (self.hover_face is not None or self.hover_edge is not None):
             self.stop_hover()
         if self.cube.set_hover(spot):

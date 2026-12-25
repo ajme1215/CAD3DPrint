@@ -141,12 +141,13 @@ def _is_seen(mesh: DisplayMesh, camera: CameraState, point: np.ndarray) -> bool:
     for dx, dy in _LOOK_AROUND_PX:
         origin, way = pixel_ray(camera, x + dx, y + dy)
         depth = float((point - origin) @ way)
-        if camera.parallel:
-            px_mm = 2.0 * camera.parallel_scale / max(camera.height_px, 1)
-        else:
-            px_mm = 2.0 * depth * math.tan(math.radians(camera.view_angle_deg) / 2.0) / max(camera.height_px, 1)
         hit = _first_hit(mesh, camera, x + dx, y + dy)
-        if hit is None or hit[1] >= depth - 2.0 * px_mm - _MESH_SLACK_MM:
+        if hit is None or hit[1] >= depth - 1e-9:
+            return True
+        # Something is in front of it. That is the face beside the edge, or it hides the edge, like a thin plate that lies over it
+        a, b, c = mesh.vertices[mesh.triangles[hit[0]]]
+        across = np.cross(b - a, c - a)
+        if abs(float((point - a) @ across)) <= _MESH_SLACK_MM * max(float(np.linalg.norm(across)), 1e-30):
             return True
     return False
 
@@ -240,6 +241,8 @@ _RIM_LEAST_PX = 2.0
 #: The same for the other end of the hole the mouse is in: it is seen through the hole, and in a small one it is under the mouse
 #: everywhere, so there it has to be asked for
 _FAR_RIM_SHARE = 0.12
+#: Through a hole wider than this on the screen, the floor that is seen in it is meant, not the wall of the hole
+_BIG_HOLE_PX = 80.0
 #: How far around the mouse the other side of a face is looked for
 _ACROSS_PX = 60.0
 
@@ -418,9 +421,10 @@ def things_under(
                 others.append(Hit("edge", edge, _vec(near.point[i])))
         later += others + [hit for _depth, hit in sorted(ends, key=lambda e: e[0])]
     if faces:
-        sure += [hit for _size, hit, through in walls if through and usable("face", hit.index)]
-        if seen is not None and usable("face", seen.index):
-            sure.append(seen)
+        floor = [seen] if seen is not None and usable("face", seen.index) else []
+        for big in (False, True):
+            sure += [hit for size, hit, through in walls if through and usable("face", hit.index) and (math.sqrt(size) > _BIG_HOLE_PX * scale) is big]
+            sure += [] if big else floor
     sure += later
     if faces:
         sure += [hit for _size, hit, through in walls if not through and usable("face", hit.index)]

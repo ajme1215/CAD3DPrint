@@ -11,18 +11,18 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
-from OCP.BRepAdaptor import BRepAdaptor_Curve
+from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
 from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
 from OCP.BRepGProp import BRepGProp
 from OCP.BRepTools import BRepTools, BRepTools_WireExplorer
-from OCP.GeomAbs import GeomAbs_Line
+from OCP.GeomAbs import GeomAbs_Line, GeomAbs_Plane
 from OCP.GProp import GProp_GProps
 from OCP.IntCurvesFace import IntCurvesFace_ShapeIntersector
 from OCP.TopAbs import TopAbs_REVERSED
-from OCP.TopoDS import TopoDS_Shape
+from OCP.TopoDS import TopoDS_Face, TopoDS_Shape
 from OCP.gp import gp_Dir, gp_Lin, gp_Pnt
 
-from cad_core.modeling.operations import get_indexed_faces, inspect_face
+from cad_core.modeling.operations import get_indexed_faces, outward_normal
 from cad_core.modeling.planes import SketchPlane
 from cad_core.modeling.references import _face_sample_points
 from cad_core.modeling.shape_facts import HOLE, ShapeFacts
@@ -84,6 +84,15 @@ class FaceOutline:
         """From where to where the outline goes along ``way``."""
         along = [x * way[0] + y * way[1] for x, y in self.points]
         return min(along), max(along)
+
+    def inside(self, along: UV, across: UV, v: float, near: float) -> tuple[float, float]:
+        """From where to where the line at ``v`` (measured along ``across``) lies inside the outline, for the piece that has ``near`` in it or
+        lies nearest to it. Holes in the face do not count."""
+        v += 1e-7  # not exactly along an edge
+        flat = [(x * along[0] + y * along[1], x * across[0] + y * across[1]) for x, y in self.points]
+        cuts = sorted(a[0] + (b[0] - a[0]) * (v - a[1]) / (b[1] - a[1]) for a, b in zip(flat, [*flat[1:], flat[0]], strict=True) if (a[1] < v) != (b[1] < v))
+        pieces = list(zip(cuts[::2], cuts[1::2]))
+        return min(pieces, key=lambda p: max(p[0] - near, near - p[1], 0.0)) if pieces else self.reach(along)
 
     def nearest_side(self, at: UV) -> float:
         """Distance from ``at`` to the nearest of the ``sides``."""
@@ -245,28 +254,29 @@ def _is_even(pieces: list[_Piece], middle: np.ndarray) -> bool:
 def faces_looking(shape: TopoDS_Shape, way: Sequence[float]) -> list[int]:
     """The flat faces that look exactly that way and can be seen from there. The floor of a hole and the ledge in one are left out:
     nobody means those."""
-    facts, out = ShapeFacts(shape), []
+    facts, out, all_faces = ShapeFacts(shape), [], get_indexed_faces(shape)
     want = np.asarray(way, dtype=float) / np.linalg.norm(way)
     beside: dict[int, set[int]] = {}
     for faces in facts.faces_of_edge:
         for f in faces:
             beside.setdefault(f, set()).update(g for g in faces if g != f)
-    for i in range(len(get_indexed_faces(shape))):
-        info = inspect_face(shape, i)
-        if info.surface_type != "Plane" or info.normal is None or float(np.dot(info.normal, want)) < _SAME_WAY:
+    for i, face in enumerate(all_faces):
+        if BRepAdaptor_Surface(face, False).GetType() != GeomAbs_Plane or float(np.dot(outward_normal(face), want)) < _SAME_WAY:
             continue
         around = beside.get(i, set())
         if around and all(facts.face(g).kind == HOLE for g in around):
             continue
         out.append(i)
-    return [i for i in out if not _covered(shape, i, want)] if len(out) > 1 else out
-
-
-def _covered(shape: TopoDS_Shape, face_index: int, way: np.ndarray) -> bool:
-    """Is there material over all of the face, as over the floor of a tunnel?"""
+    if len(out) < 2:
+        return out
     lines = IntCurvesFace_ShapeIntersector()
     lines.Load(shape, 1e-7)
-    points = _face_sample_points(get_indexed_faces(shape)[face_index])
+    return [i for i in out if not _covered(lines, all_faces[i], want)]
+
+
+def _covered(lines: IntCurvesFace_ShapeIntersector, face: TopoDS_Face, way: np.ndarray) -> bool:
+    """Is there material over all of the face, as over the floor of a tunnel? ``lines``: loaded with the part."""
+    points = _face_sample_points(face)
     for p in points:
         lines.Perform(gp_Lin(gp_Pnt(*p.tolist()), gp_Dir(*way.tolist())), 1e-4, 1e7)
         if not lines.IsDone() or lines.NbPnt() == 0:

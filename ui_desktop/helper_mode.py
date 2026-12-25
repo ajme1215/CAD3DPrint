@@ -11,7 +11,7 @@ from collections.abc import Callable
 
 import numpy as np
 from PySide6.QtCore import Qt, QThread, QTimer, Signal
-from PySide6.QtWidgets import QMessageBox, QToolBar, QWidget
+from PySide6.QtWidgets import QAbstractSpinBox, QApplication, QLineEdit, QMessageBox, QToolBar, QWidget
 
 from assistant.engine import WARNING_TEXT, WARNING_TITLE, HelperCancelled, HelperEngine, HelperNoModel, HelperNotReady, HelperSwitch
 from assistant.order import EVENLY, ROLES, THROUGH, Order, Place, Question
@@ -45,6 +45,8 @@ class _Asking(QThread):
         try:
             self.answered.emit(self._ask(self._sentence, self._unit))
         except (HelperCancelled, HelperNotReady, ValueError) as exc:
+            if exc.__cause__ is not None:  # with what the model's own program said last
+                log_handled_exception("The AI on this computer did not answer")
             self.failed.emit(str(exc) or "Cancelled.", isinstance(exc, HelperNoModel))
         except Exception:
             log_handled_exception("The AI helper failed")
@@ -84,6 +86,10 @@ class HelperModeMixin:
         self._helper_session: SolidFeatureSession | None = None
         self._helper_note = self._helper_sentence = ""
         self._helper_opened_at = 0.0
+        self._helper_held: tuple[Order, object] | None = None  # an answer that waits until the user has finished typing elsewhere
+        self._helper_wait = QTimer(self)
+        self._helper_wait.setInterval(200)
+        self._helper_wait.timeout.connect(self._show_held_answer)
         self._helper_idle = QTimer(self)
         self._helper_idle.setInterval(20_000)
         self._helper_idle.timeout.connect(self.helper_engine.stop_if_idle)
@@ -115,6 +121,7 @@ class HelperModeMixin:
             self._helper_says("type what you want, for example: add a 5 mm hole in each corner.")
             return False
         self._close_helper_card()
+        self._drop_held_answer()
         if self._last_build is None or self._last_build.shape is None:
             self._helper_says("there is no part to put holes in yet. Draw a sketch and use Extrude first.")
             return False
@@ -128,6 +135,7 @@ class HelperModeMixin:
             self.helper_switch.turn_on()
         self._helper_says("thinking..." if self.helper_engine.running else "starting the AI, a few seconds...")
         self.helper_line.set_busy(True)
+        self.act_sketch_escape.setEnabled(True)  # Esc cancels it, wherever the focus is
         worker = _Asking(self.helper_engine.ask, sentence, self._helper_unit(), self)
         build = self._last_build
         worker.answered.connect(lambda order: self._on_helper_answer(worker, order, build))
@@ -171,18 +179,59 @@ class HelperModeMixin:
     def _on_helper_answer(self, worker: _Asking, order: Order, build: object) -> None:
         if not self._helper_done(worker):
             return
+        self._helper_held = (order, build)
+        self._show_held_answer()
+
+    def _helper_is_on(self) -> bool:
+        """It thinks, or its card is open: Esc belongs to it."""
+        return self._helper_order is not None or self._helper_worker is not None or self._helper_held is not None
+
+    def _drop_held_answer(self) -> None:
+        self._helper_held = None
+        self._helper_wait.stop()
+
+    def _show_held_answer(self) -> None:
+        """Not while the user types a size or a name somewhere else, or a window or menu is open: the card would take the keys away, and
+        half a number would go into the part."""
+        if self._helper_held is None:
+            self._helper_wait.stop()
+            return
+        order, build = self._helper_held
         if build is not self._last_build or self.sketch_state != "idle" or order.unit != self._helper_unit():
+            self._drop_held_answer()
             self._helper_says("the part has changed meanwhile, so the answer was dropped. Press Enter to ask again.")
             return
+        if not self.viewport.model_visible:
+            self._drop_held_answer()
+            self._helper_says("the part is hidden now, so the answer was dropped. Show it and press Enter to ask again.")
+            return
+        if self._is_typing_elsewhere():
+            if not self._helper_wait.isActive():
+                self._helper_wait.start()
+                self._helper_says("the answer is here. It is shown when you have finished what you are typing.")
+            return
+        self._drop_held_answer()
         self.show_helper_order(order)
+
+    def _is_typing_elsewhere(self) -> bool:
+        if QApplication.activeModalWidget() is not None or QApplication.activePopupWidget() is not None:
+            return True
+        there = QApplication.focusWidget()
+        return isinstance(there, (QLineEdit, QAbstractSpinBox)) and there is not self.helper_line.edit
 
     def cancel_helper(self) -> None:
         """Esc in the line, Cancel in the line or on the card."""
+        held = self._helper_held is not None
+        self._drop_held_answer()
         if self._helper_worker is not None:
             worker, self._helper_worker = self._helper_worker, None
             self.helper_engine.stop()
-            release_worker(worker)
+            release_worker(worker, 0)  # (asking Windows about the graphics card cannot be interrupted, and the window must not wait for it)
             self.helper_line.set_busy(False)
+            self.act_sketch_escape.setEnabled(self.sketch_state != "idle")
+            self._helper_says("cancelled.")
+        elif held:
+            self.act_sketch_escape.setEnabled(self.sketch_state != "idle")
             self._helper_says("cancelled.")
         elif self._helper_order is not None:
             self._close_helper_card()
@@ -278,16 +327,20 @@ class HelperModeMixin:
         self.act_sketch_escape.setEnabled(self.sketch_state != "idle")
         self._draw_print_marks()  # in place of what was lit
         self._refresh_prompt()
-        self.helper_line.edit.setFocus()
+        if self.sketch_state == "idle":  # else the tool that was started gets the keys
+            self.helper_line.edit.setFocus()
 
     def _on_helper_choice(self, question: Question, choice: int) -> None:
         if self._helper_order is None:
             return
         order, wrong = self._with_typed(self._helper_order, {f: b.text() for f, b in self.helper_card.boxes.items() if f != question.key})
         try:
-            self._helper_order = order.choose(question, choice)
-        except (ValueError, IndexError, StopIteration):
+            order = order.choose(question, choice)
+        except ValueError as exc:
+            wrong[question.key] = ("", str(exc))
+        except (IndexError, StopIteration):
             log_handled_exception("The AI helper could not use an answer")
+        self._helper_order = order
         self._after_helper_answer(wrong)
 
     def _on_helper_typed(self, texts: dict[str, str]) -> None:
@@ -332,6 +385,11 @@ class HelperModeMixin:
                 order = order.with_place(Place.HERE)  # there is no material in the middle: it was asked to click another place
             self._helper_order = order
             self._after_helper_answer(wrong)
+
+    def _helper_view_changed(self) -> None:
+        """The part stands another way, so another side may be the top."""
+        if self._helper_order is not None and not self._helper_order.refused:
+            self._refresh_helper_card()
 
     def _helper_unselected(self) -> None:
         """Nothing is lit any more: a side that was clicked before does not count."""
@@ -426,6 +484,7 @@ class HelperModeMixin:
 
     def _stop_helper(self) -> None:
         self._helper_idle.stop()
+        self._drop_held_answer()
         worker, self._helper_worker = self._helper_worker, None
         self.helper_engine.stop()
         release_worker(worker)

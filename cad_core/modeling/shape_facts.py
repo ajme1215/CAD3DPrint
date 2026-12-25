@@ -14,12 +14,12 @@ import numpy as np
 from OCP.BRep import BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Surface
 from OCP.GeomAbs import GeomAbs_Cone, GeomAbs_Cylinder, GeomAbs_Plane, GeomAbs_Sphere, GeomAbs_Torus
-from OCP.TopAbs import TopAbs_EDGE, TopAbs_FACE, TopAbs_REVERSED
+from OCP.TopAbs import TopAbs_EDGE, TopAbs_REVERSED
 from OCP.TopExp import TopExp
 from OCP.TopoDS import TopoDS, TopoDS_Shape
-from OCP.TopTools import TopTools_IndexedDataMapOfShapeListOfShape, TopTools_IndexedMapOfShape
+from OCP.TopTools import TopTools_IndexedMapOfShape
 
-from cad_core.modeling.operations import EdgeInfo, get_indexed_faces, inspect_edge
+from cad_core.modeling.operations import EdgeInfo, _parts, get_indexed_faces, inspect_edge
 
 FLAT, HOLE, ROD, ROUND, CONE, BALL, RING, OTHER = "flat", "hole", "rod", "round", "cone", "ball", "ring", "other"
 #: Faces that go this far round (degrees) are a whole hole or rod
@@ -113,16 +113,13 @@ class ShapeFacts:
 
     @cached_property
     def faces_of_edge(self) -> list[tuple[int, ...]]:
-        edges, faces = TopTools_IndexedMapOfShape(), TopTools_IndexedMapOfShape()
+        edges = TopTools_IndexedMapOfShape()
         TopExp.MapShapes_s(self._shape, TopAbs_EDGE, edges)
-        TopExp.MapShapes_s(self._shape, TopAbs_FACE, faces)
-        owners = TopTools_IndexedDataMapOfShapeListOfShape()
-        TopExp.MapShapesAndAncestors_s(self._shape, TopAbs_EDGE, TopAbs_FACE, owners)
-        out = []
-        for i in range(1, edges.Extent() + 1):
-            at = owners.FindIndex(edges.FindKey(i))
-            out.append(tuple(sorted({faces.FindIndex(f) - 1 for f in owners.FindFromIndex(at)})) if at else ())
-        return out
+        out: list[set[int]] = [set() for _ in range(edges.Extent())]
+        for i, face in enumerate(get_indexed_faces(self._shape)):
+            for edge in _parts(face, TopAbs_EDGE):
+                out[edges.FindIndex(edge) - 1].add(i)
+        return [tuple(sorted(faces)) for faces in out]
 
     @cached_property
     def rims(self) -> list[Rim]:

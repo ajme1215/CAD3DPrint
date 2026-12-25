@@ -28,6 +28,7 @@ _VULGAR = {"½": 1 / 2, "¼": 1 / 4, "¾": 3 / 4, "⅛": 1 / 8, "⅜": 3 / 8, "�
 _NUM = "|".join(NUMBER_WORDS)
 _TOKEN_RE = re.compile(
     r"(?<![A-Za-z0-9])m\s?(?P<screw>\d+(?:[.,]\d+)?)(?![\d/]|[.,]\d|[a-wyz])"
+    r"|(?<![\d./])(?P<us4>1/4)[\"”″]?-(?:20|28)(?![\d/-]|[.,]\d)"
     r"|#\s?(?P<us>\d{1,2})(?:-\d\d)?(?![\d/-]|[.,]\d)"
     rf"|(?<![A-Za-z0-9])(?:(?P<whole_w>{_NUM}|\d+)\s+and\s+)?(?:(?P<top_w>an?|one|three|five|seven|[1357])\s+)?(?P<part>{'|'.join(_PARTS)})[\s-]+"
     rf"(?:of\s+)?(?:an?\s+)?(?P<part_unit>{_UNIT})"
@@ -111,6 +112,10 @@ def split(text: str, unit: str, known: Iterable[str] = (), little: Iterable[str]
             elif m["sign"] not in "-–—":
                 tokens.append(Word(m.start(), at, ","))
             continue
+        if m["word"] and m["word_unit"].lower() == "in" and _IN_A_PLACE_RE.match(text, at):  # "one in each corner"
+            at = m.end("word")
+            tokens.append(Word(m.start(), at, m["word"].lower()))
+            continue
         number, at = _number(text, m, unit)
         tokens.append(number)
     return _with_counts(_with_screws(tokens), unit)
@@ -122,6 +127,8 @@ def _is_minus(text: str, at: int) -> bool:
 
 def _number(text: str, m: re.Match[str], unit: str) -> tuple[Number, int]:
     start, end = m.span()
+    if m["us4"]:  # with its thread: 1/4-20
+        return Number(start, end, text[start:end], screw='1/4"'), end
     if m["us"] and not re.search(r"\b(?:holes?|corners?|sides?|steps?)\s*$", text[:start], re.IGNORECASE):  # "hole #2" is the second hole
         return Number(start, end, text[start:end], screw="#" + m["us"]), end
     if m["us"]:
@@ -190,6 +197,8 @@ def _with_screws(tokens: list[Token]) -> list[Token]:
         if isinstance(t, Number) and not t.screw and name_at(tokens, i + 1) in SCREW_WORDS:
             screw = as_screw(t)
             out[i] = replace(t, mm=None, choices=(), screw=screw if screw in SCREWS else "")
+        elif isinstance(t, Number) and t.screw and name_at(tokens, i + 1) in ("drill", "bit"):
+            out[i] = replace(t, screw="")  # a number 8 drill bit is no #8 screw
     return out
 
 
@@ -237,6 +246,8 @@ def _one_hole(tokens: list[Token], i: int) -> bool:
 
 def _counts_holes(tokens: list[Token], i: int) -> bool:
     sizes = 0
+    if name_at(tokens, i - 1) in ("x", "×") and i > 1 and isinstance(tokens[i - 2], Number) and tokens[i - 2].screw:  # type: ignore[union-attr]
+        return False  # "M4 x 12 screw holes": the screw is 12 mm long
     for k in range(i + 1, min(i + 6, len(tokens))):
         t = tokens[k]
         if isinstance(t, Number):

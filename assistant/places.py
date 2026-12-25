@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 
 from OCP.TopoDS import TopoDS_Shape
 
-from assistant.order import COUNTERBORE, EVENLY, MIDDLE, THROUGH, Order, Place, Question
+from assistant.order import COUNTERBORE, EVENLY, MIDDLE, SEEN_FROM, THROUGH, Order, Place, Question
 from assistant.phrases import OPPOSITE, ROW_WAYS
 from cad_core.modeling.face_outline import FaceOutline, face_outline, faces_looking
 from cad_core.modeling.hole_fit import WALL_TOL_MM, HoleRoom
@@ -19,6 +19,7 @@ from cad_core.modeling.operations import inspect_face
 from cad_core.modeling.placement import Placement
 
 Vec3 = tuple[float, float, float]
+UV = tuple[float, float]
 WAYS: dict[str, Vec3] = {"top": (0, 0, 1), "bottom": (0, 0, -1), "left": (-1, 0, 0), "right": (1, 0, 0), "front": (0, -1, 0), "back": (0, 1, 0)}
 _FAR = 1e7
 _SEEN_ORDER = ("left", "right", "front", "back", "top", "bottom")
@@ -113,16 +114,29 @@ def _in_corners(order: Order, shape: TopoDS_Shape, where: Found, outline: FaceOu
             return replace(where, question=Question("corners", f"This side has {n} corners{curved}, they are lit. A hole in each of them?", (f"Yes, {n} holes",), found=n))
     if order.edge is None:
         return where
-    spots = [c.inside(order.edge) for c in corners]
-    if any(outline.nearest_side(at) < order.edge - 1e-6 * max(1.0, order.edge) for at in spots):
+
+    def inside(other: Order) -> list[UV]:
+        """Empty when another edge would be nearer."""
+        mm = other.edge or 0.0
+        spots = [c.inside(mm) for c in corners]
+        return [] if any(outline.nearest_side(at) < mm - 1e-6 * max(1.0, mm) for at in spots) else spots
+
+    spots = inside(order)
+    if not spots:
         return replace(where, question=Question("edge", f"{text(order.edge)} from the edges is too far: another edge would be nearer. How far from the edges?"))
-    return _placed(order, shape, where, outline, spots, text, thinnest_mm)
+    edge = {"edge": ("How far from the edges?", _to_try(0.0, max(b - a for a, b in (outline.reach((1.0, 0.0)), outline.reach((0.0, 1.0)))) / 2.0))}
+    return _placed(order, shape, where, outline, spots, text, thinnest_mm, _Again(inside, edge))
 
 
 def _measured(order: Order, shape: TopoDS_Shape, where: Found, outline: FaceOutline, text: Callable[[float], str], thinnest_mm: float, shown: Placement) -> Found:
     """A row, or one hole measured from named edges."""
-    ways = _ways_on(outline, shown)
-    row = order.place is Place.ROW
+    ways, row = _ways_on(outline, shown), order.place is Place.ROW
+    behind = "back" not in ways and sum(a * b for a, b in zip(shown.direction(outline.plane.normal), WAYS["back"], strict=True)) > 0.0
+    if behind and "left" in ways and "right" in ways and {order.edge_of, order.edge2_of} & {"left", "right"}:
+        if not order.seen_from:
+            return replace(where, question=Question("seen_from", "This is the back of the part. Left and right as you see them from where?", SEEN_FROM))
+        if order.seen_from == "back":
+            ways["left"], ways["right"] = ways["right"], ways["left"]
     if row and order.along not in ways:
         choices = tuple(words for way, words in ROW_WAYS.items() if way in ways)
         if not choices:
@@ -132,46 +146,74 @@ def _measured(order: Order, shape: TopoDS_Shape, where: Found, outline: FaceOutl
     question = _edge_question(order, outline, ways, lines)
     if question is not None:
         return replace(where, question=question)
-    fixed = {of: mm for of, mm in ((order.edge_of, order.edge), (order.edge2_of, order.edge2)) if of in lines and mm is not None}
-    if len(fixed) < len({order.edge_of, order.edge2_of} - {"", MIDDLE}):
+    if order.edge is None and order.edge_of or order.edge2 is None and order.edge2_of not in ("", MIDDLE):
         return where  # a distance is still missing
-    first = order.along if row else order.edge_of
-    along = (-ways[first][0], -ways[first][1])  # the way the row runs, or away from the first edge
-    across = next((way for side, way in ways.items() if abs(way[0] * along[0] + way[1] * along[1]) < 0.5), (-along[1], along[0]))
-    middle = [outline.middle[0] * w[0] + outline.middle[1] * w[1] for w in (along, across)]
-    start = next((side for side in fixed if side in (first, OPPOSITE[first])), "")  # what the first hole is measured from
-    beside = next((side for side in fixed if side != start), "")
-    if not (start and beside) and not outline.evenly and not order.middle_ok:
+    if row and (order.count is None or order.count < 2 or order.spacing is None):
+        return where
+    axes = _axes(order, ways)
+    if not (axes.start and axes.beside) and not outline.evenly and not order.middle_ok:
         return replace(where, question=Question("middle", "This side has no clear middle, and the place is measured from it. Take the middle of its area?", ("Yes",)))
-
-    def at_edge(side: str, way: tuple[float, float]) -> float:
-        """The place along ``way`` that is the typed distance from the edge."""
-        sign = ways[side][0] * way[0] + ways[side][1] * way[1]
-        return sign * (lines[side] - fixed[side])
-
-    v = at_edge(beside, across) if beside else middle[1]
+    spots = _spots(order, outline, axes, ways, lines)
     notes = list(where.notes)
-    if not row:
-        places = [at_edge(start, along)]
+    if row:
+        if order.spacing == EVENLY and len(spots) > 1:
+            notes.append(f"Spread evenly: {text(round(math.dist(spots[0], spots[1]), 2))} from middle to middle.")
+        if axes.start:
+            notes.append(f"The first hole is {text(_fixed(order)[axes.start])} from the {axes.start} edge.")
+        notes.append(f"The row is {text(_fixed(order)[axes.beside])} from the {axes.beside} edge." if axes.beside else "The row goes through the middle of the side.")
+    again = _Again(lambda o: _spots(o, outline, axes, ways, lines), _keys(order, outline, ways), tuple(side.capitalize() for side in lines if side not in (order.along, OPPOSITE.get(order.along))))
+    return _placed(order, shape, replace(where, notes=tuple(notes)), outline, spots, text, thinnest_mm, again)
+
+
+@dataclass(frozen=True, slots=True)
+class _Axes:
+    """``along``: the way the row runs, or away from the first edge. ``start``: the edge the first hole is measured from, ``beside``: the one
+    the whole row is measured from; "" for the middle."""
+
+    along: UV
+    across: UV
+    start: str
+    beside: str
+
+
+def _fixed(order: Order) -> dict[str, float]:
+    return {of: mm for of, mm in ((order.edge_of, order.edge), (order.edge2_of, order.edge2)) if of not in ("", MIDDLE) and mm is not None}
+
+
+def _axes(order: Order, ways: dict[str, UV]) -> _Axes:
+    first = order.along if order.place is Place.ROW else order.edge_of
+    along = (-ways[first][0], -ways[first][1])
+    across = next((way for way in ways.values() if abs(way[0] * along[0] + way[1] * along[1]) < 0.5), (-along[1], along[0]))
+    start = next((side for side in _fixed(order) if side in (first, OPPOSITE[first])), "")
+    return _Axes(along, across, start, next((side for side in _fixed(order) if side != start), ""))
+
+
+def _spots(order: Order, outline: FaceOutline, axes: _Axes, ways: dict[str, UV], lines: dict[str, float]) -> list[UV]:
+    """The middles of the holes; empty when there is no room at all for the row."""
+    fixed, along, across = _fixed(order), axes.along, axes.across
+
+    def at_edge(side: str, way: UV) -> float:
+        """The place along ``way`` that is the typed distance from the edge."""
+        return (ways[side][0] * way[0] + ways[side][1] * way[1]) * (lines[side] - fixed[side])
+
+    middle = [outline.middle[0] * w[0] + outline.middle[1] * w[1] for w in (along, across)]
+    v = at_edge(axes.beside, across) if axes.beside else middle[1]
+    if order.place is not Place.ROW:
+        places = [at_edge(axes.start, along)]
     else:
-        n, (low, high) = order.count or 0, outline.reach(along)
-        if n < 2 or order.spacing is None:
-            return where
-        gap = order.spacing
+        n, gap = order.count or 0, order.spacing
+        first = at_edge(axes.start, along) if axes.start else 0.0
+        way = 1.0 if axes.start in ("", order.along) else -1.0
         if gap == EVENLY:
-            gap = (high - low - 2.0 * fixed[start]) / (n - 1) if start else (high - low) / (n + 1)
+            low, high = outline.inside(along, across, v, first if axes.start else middle[0])
+            gap = ((high - first if way > 0 else first - low) - fixed[axes.start]) / (n - 1) if axes.start else (high - low) / (n + 1)
             if gap <= 0.0:
-                return replace(where, question=Question(_field_of(order, start), f"{text(fixed[start])} from the {start} edge leaves no room for the row. {_how_far(start)}"))
-            notes.append(f"Spread evenly: {text(round(gap, 2))} from middle to middle.")
-        if start:
-            way = 1.0 if start == first else -1.0
-            places = [at_edge(start, along) + way * i * float(gap) for i in range(n)]
-            notes.append(f"The first hole is {text(fixed[start])} from the {start} edge.")
-        else:
-            places = [middle[0] + (i - (n - 1) / 2.0) * float(gap) for i in range(n)]
-        notes.append(f"The row is {text(fixed[beside])} from the {beside} edge." if beside else "The row goes through the middle of the side.")
-    spots = [(u * along[0] + v * across[0], u * along[1] + v * across[1]) for u in places]
-    return _placed(order, shape, replace(where, notes=tuple(notes)), outline, spots, text, thinnest_mm, ask=_at_fault(order, outline, ways, fixed, row))
+                return []
+            first = first if axes.start else low + gap
+        elif not axes.start:
+            first = middle[0] - (n - 1) / 2.0 * float(gap)  # type: ignore[arg-type]
+        places = [first + way * i * float(gap) for i in range(n)]  # type: ignore[arg-type]
+    return [(u * along[0] + v * across[0], u * along[1] + v * across[1]) for u in places]
 
 
 def _ways_on(outline: FaceOutline, shown: Placement) -> dict[str, tuple[float, float]]:
@@ -211,75 +253,111 @@ def _edge_question(order: Order, outline: FaceOutline, ways: dict[str, tuple[flo
     return Question("other_edge", text, ("In the middle", *(f"From the {side} edge" for side in others)))
 
 
-def _how_far(side: str) -> str:
-    return f"How far from the {side} edge?"
+@dataclass(frozen=True, slots=True)
+class _Again:
+    """What can be asked again when the holes do not fit. ``spots``: where they would go with another order. ``keys``: the questions, the
+    likeliest first, each with sizes to try. ``edges``: what a row can be measured from instead."""
+
+    spots: Callable[[Order], list[UV]]
+    keys: dict[str, tuple[str, list[float]]]
+    edges: tuple[str, ...] = ()
 
 
-def _field_of(order: Order, side: str) -> str:
-    return "edge" if side == order.edge_of else "edge2"
+def _to_try(low: float, high: float) -> list[float]:
+    return [low + (high - low) * k / 24.0 for k in range(1, 25)] if high > low else []
 
 
-def _at_fault(order: Order, outline: FaceOutline, ways: dict[str, tuple[float, float]], fixed: dict[str, float], row: bool) -> Question:
-    """What to ask again when the holes do not fit: the distance that is too short or too long, else the space between them."""
+def _keys(order: Order, outline: FaceOutline, ways: dict[str, UV]) -> dict[str, tuple[str, list[float]]]:
     wide = max(order.size or 0.0, order.rim_width or 0.0)
-    for side, mm in fixed.items():
-        low, high = outline.reach(ways[side])
-        if mm <= wide / 2.0 + WALL_TOL_MM or mm >= high - low - wide / 2.0 - WALL_TOL_MM:
-            return Question(_field_of(order, side), _how_far(side))
-    if row:
-        return Question("spacing", "How far apart, from middle to middle?", ("Spread them evenly",) if order.spacing != EVENLY else ())
-    side = next(iter(fixed))
-    return Question(_field_of(order, side), _how_far(side))
+    out: dict[str, tuple[str, list[float]]] = {}
+    if order.place is Place.ROW:
+        low, high = outline.reach(ways[order.along])
+        out["spacing"] = ("How far apart, from middle to middle?", _to_try(wide, high - low))
+    for key, side in (("edge", order.edge_of), ("edge2", order.edge2_of)):
+        if side not in ("", MIDDLE):
+            low, high = outline.reach(ways[side])
+            out[key] = (f"How far from the {side} edge?", _to_try(wide / 2.0, high - low))
+    if order.place is Place.ROW:
+        out["how_many"] = ("How many holes are in the row?", [float(n) for n in range(2, order.count or 0)])
+    return out
+
+
+def _ask_again(order: Order, again: _Again, fits: Callable[[Order], bool]) -> Question:
+    """A question that has an answer: with one of the sizes that are tried the holes do fit."""
+    for key, (words, values) in again.keys.items():
+        orders = [replace(order, count=int(v)) if key == "how_many" else replace(order, **{key: v}) for v in values]
+        choices = ("Spread them evenly",) if key == "spacing" and order.spacing != EVENLY else ()
+        if any(fits(o) for o in orders):
+            return Question(key, words, choices)
+    if order.size is not None:
+        if order.rim and order.rim_width is not None and any(fits(replace(order, rim_width=order.size + (order.rim_width - order.size) * k)) for k in (0.9, 0.6, 0.3, 0.1)):
+            return Question("rim_width", "How wide is it?")
+        if any(fits(replace(order, size=order.size * k, rim_width=None)) for k in (0.9, 0.7, 0.5, 0.3, 0.1, 0.03)):
+            return Question("size", "How wide is the hole?")
+    if order.place in (Place.HERE, Place.MIDDLE):
+        return Question("click", "Click where the hole goes.")
+    if order.place is Place.ROW and not order.edge_of and again.edges:
+        return Question("which_edge", "Which edge should the row be measured from?", again.edges)
+    return Question("face", "Click another side.")
+
+
+def _misfit(order: Order, room: HoleRoom, spots: list[UV], text: Callable[[float], str]) -> str:
+    """Why the holes cannot be there, in words; "" when they can."""
+    if not spots:
+        return "There is no room for the row."
+    if any(room.room_at_the_start(at) <= WALL_TOL_MM for at in spots):
+        return "There is no material there." if len(spots) == 1 else "At that distance there is no material for one of the holes."
+    if order.size is None:
+        return ""
+    head = order.rim_width if order.rim and order.rim_width is not None else 0.0
+    wide = max(order.size, head)
+    if any(room.margin(at) <= WALL_TOL_MM for at in spots):
+        return f"{f'A hole of {text(order.size)}' if wide == order.size else f'The room for the screw head, {text(round(wide, 2))} wide,'} touches an edge there."
+    if _between(spots, wide) <= WALL_TOL_MM:
+        return f"{f'Holes of {text(order.size)}' if wide == order.size else 'The places for the screw heads'} touch each other there."
+    return ""
+
+
+def _between(spots: list[UV], wide: float) -> float:
+    return min((math.dist(a, b) - wide for i, a in enumerate(spots) for b in spots[i + 1 :]), default=math.inf)
 
 
 def _placed(
-    order: Order, shape: TopoDS_Shape, where: Found, outline: FaceOutline, spots: list[tuple[float, float]], text: Callable[[float], str], thinnest_mm: float, *,
-    ask: Question | None = None,
+    order: Order, shape: TopoDS_Shape, where: Found, outline: FaceOutline, spots: list[UV], text: Callable[[float], str], thinnest_mm: float, again: _Again | None = None,
 ) -> Found:  # fmt: skip
-    """``ask``: what is asked again when a hole does not fit there; without it, the usual question for the place."""
+    """``again``: what is asked again when a hole does not fit there; without it, the usual questions for the place."""
     plane = outline.plane
     points = tuple(plane.to_3d_tuple(*at) for at in spots)
     where = replace(where, lit=where.lit or points)
-    if ask is None and order.place is Place.EACH_CORNER:
-        ask = Question("edge", "How far from the edges?")
-
-    def again(problem: str, other: Question) -> Found:
-        question = ask or other
-        return replace(where, question=replace(question, text=f"{problem} {question.text}"))
-
-    head = order.rim_width if order.rim and order.rim_width is not None else 0.0
-    radius, wide = (order.size or 0.0) / 2.0, max(order.size or 0.0, head)
+    again = again or _Again(lambda _order: spots, {})
     axis = tuple(-c for c in plane.normal)
-    room = HoleRoom(shape, plane, axis, _FAR if order.depth in (None, THROUGH) else float(order.depth), wide / 2.0, radius)
-    rooms = [room.room_at_the_start(at) for at in spots]
-    if min(rooms) <= WALL_TOL_MM:
-        words = "There is no material there." if len(spots) == 1 else "At that distance there is no material for one of the holes."
-        return again(words, Question("click", "Click where the hole goes."))
-    if order.size is None:
+    room = HoleRoom(shape, plane, axis, _FAR if order.depth in (None, THROUGH) else float(order.depth), 0.0, 0.0)
+
+    def misfit(other: Order, there: list[UV]) -> str:
+        room.radius = (other.size or 0.0) / 2.0
+        room.start_radius = max(room.radius, (other.rim_width or 0.0) / 2.0 if other.rim else 0.0)
+        return _misfit(other, room, there, text)
+
+    problem = misfit(order, spots)
+    if problem:
+        question = _ask_again(order, again, lambda other: not misfit(other, again.spots(other)))
+        return replace(where, question=replace(question, text=f"{problem} {question.text}"))
+    if order.size is None or order.depth is None or order.rim and order.rim_width is None:
         return where
-    wall = min(room.margin(at) for at in spots)
-    what = f"A hole of {text(order.size)}" if wide == order.size else f"The room for the screw head, {text(round(wide, 2))} wide,"
-    if wall <= WALL_TOL_MM:
-        return again(f"{what} touches an edge there.", Question("size", "How wide is the hole?") if wide == order.size else Question("rim_width", "How wide is it?"))
-    between = min((math.dist(a, b) - wide for i, a in enumerate(spots) for b in spots[i + 1 :]), default=math.inf)
-    if between <= WALL_TOL_MM:
-        return again(f"{'Holes of ' + text(order.size) if wide == order.size else 'The places for the screw heads'} touch each other there.", Question("edge", "How far from the edges?"))
-    if order.depth is None or order.rim and order.rim_width is None:
-        return where
-    pieces = [room.material(at) for at in spots]
-    bottom = min((p[0][1] for p in pieces if p), default=math.inf)
-    question = _depth_question(order, bottom, text)
+    question = _depth_question(order, room, spots, text)
     if question is not None:
         return replace(where, question=question)
     notes = list(where.notes)
-    thin = min(wall, between)
+    thin = min(min(room.margin(at) for at in spots), _between(spots, 2.0 * room.start_radius))
     if thin < thinnest_mm:
         notes.append(f"Only {text(thin)} of wall is left beside a hole. For your printer it should be {text(thinnest_mm)}.")
+    pieces = [room.material(at) for at in spots]
     if order.depth == THROUGH:
         walls = max(len(p) for p in pieces)
         if walls > 1:
             notes.append(f"All the way through goes through {walls} walls.")
     else:
+        bottom = min(room.thickness(at, room.radius) for at in spots)
         if float(order.depth) >= bottom - WALL_TOL_MM:
             notes.append(f"{text(float(order.depth))} deep goes all the way through: the part is {text(bottom)} thick there.")
         walls = max(sum(start < float(order.depth) - WALL_TOL_MM for start, _end in p) for p in pieces)
@@ -288,19 +366,19 @@ def _placed(
     return replace(where, centers=points, notes=tuple(notes))
 
 
-def _depth_question(order: Order, bottom: float, text: Callable[[float], str]) -> Question | None:
-    """A depth that goes through although it must not, or that does not go with the room for the screw head. ``bottom``: how thick the part is there."""
-    if order.blind and order.depth != THROUGH and float(order.depth) >= bottom - WALL_TOL_MM:  # type: ignore[arg-type]
-        return Question("depth", f"{text(float(order.depth))} deep goes through: the part is {text(bottom)} thick there. How deep?")  # type: ignore[arg-type]
+def _depth_question(order: Order, room: HoleRoom, spots: list[UV], text: Callable[[float], str]) -> Question | None:
+    """A depth that goes through although it must not, or that does not go with the room for the screw head."""
+    if order.blind and order.depth != THROUGH:
+        bottom = min(room.thickness(at, room.radius) for at in spots)
+        if float(order.depth) >= bottom - WALL_TOL_MM:  # type: ignore[arg-type]
+            return Question("depth", f"{text(float(order.depth))} deep goes through: the part is {text(bottom)} thick there. How deep?")  # type: ignore[arg-type]
     if not order.rim or order.rim_width is None or order.size is None:
         return None
-    if order.rim == COUNTERBORE:
-        head = order.rim_depth or 0.0
-    else:
-        head = (order.rim_width - order.size) / 2.0 / math.tan(math.radians(order.rim_angle / 2.0))
-    if head >= bottom - WALL_TOL_MM:
-        thick = f"The part is {text(bottom)} thick there, so nothing is left for the screw head to rest on."
-        return Question("rim_depth", f"{thick} How deep is the recess?") if order.rim == COUNTERBORE else Question("rim_width", f"{thick} How wide is the slanted rim?")
+    bore = order.rim == COUNTERBORE
+    head = (order.rim_depth or 0.0) if bore else (order.rim_width - order.size) / 2.0 / math.tan(math.radians(order.rim_angle / 2.0))
+    if any(room.head_breaks_out(at, head, straight=bore) for at in spots):
+        thick = f"The part is {text(min(room.thickness(at, room.start_radius) for at in spots))} thick there, so nothing is left for the screw head to rest on."
+        return Question("rim_depth", f"{thick} How deep is the recess?") if bore else Question("rim_width", f"{thick} How wide is the slanted rim?")
     if order.depth != THROUGH and float(order.depth) <= head + WALL_TOL_MM:  # type: ignore[arg-type]
         return Question("depth", f"The room for the screw head alone is {text(round(head, 2))} deep. How deep is the whole hole, measured from the surface?")
     return None

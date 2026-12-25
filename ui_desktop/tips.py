@@ -437,7 +437,7 @@ class TipsMixin:
         """Why it cannot be used right now; "" when it can."""
         if self.command_ready(command):
             return ""
-        if command in ("undo", "redo"):
+        if command in ("undo", "redo") and self.sketch_state in ("idle", "editing"):
             return "There is nothing to " + command + "."
         if COMMANDS[command].where == SKETCH:
             return "Works in a sketch: start or open one first."

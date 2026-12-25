@@ -187,11 +187,18 @@ class Keymap:
 
     def __init__(self, settings) -> None:
         self._settings = settings
+        saved = {c: settings.value(f"shortcuts/{c}") for c in COMMANDS}
+        self._chosen = {c: str(key) for c, key in saved.items() if key is not None}  # by the user
 
     def key(self, command: str) -> str:
-        """``"Ctrl+E"``; "" when it has none."""
-        saved = self._settings.value(f"shortcuts/{command}")
-        return COMMANDS[command].key if saved is None else str(saved)
+        """``"Ctrl+E"``; "" when it has none. A key the user gave to another command is not taken from it: that happens when a new version
+        of the program comes with a new command."""
+        if command in self._chosen:
+            return self._chosen[command]
+        first = COMMANDS[command]
+        mine = _listens(command, first.key)
+        taken = any(c != command and meet(COMMANDS[c].where, first.where) and mine & _listens(c, key) for c, key in self._chosen.items())
+        return "" if taken else first.key
 
     def is_changed(self, command: str) -> bool:
         return self.key(command) != COMMANDS[command].key
@@ -223,11 +230,14 @@ class Keymap:
     def reset_all(self) -> None:
         for command in COMMANDS:
             self._settings.remove(f"shortcuts/{command}")
+        self._chosen = {}
 
     def _save(self, command: str, key: str) -> None:
         if key == COMMANDS[command].key:
+            self._chosen.pop(command, None)
             self._settings.remove(f"shortcuts/{command}")
         else:
+            self._chosen[command] = key
             self._settings.setValue(f"shortcuts/{command}", key)
 
     def command_for(self, key: str, where: str) -> str | None:
