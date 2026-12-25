@@ -318,7 +318,7 @@ def find_edges(order: EdgeOrder, shape: TopoDS_Shape, *, face: int | None = None
             return Found(question=Question("edge", "Click the edge you mean."))
         if edge not in edges:
             return Found(question=Question("edge", "That edge is not sharp: the sides run smoothly into each other there. Click another edge."))
-        return Found(side="the edge you clicked", edges=(edge,), lit=(edges[edge].middle,), notes=("More edges? Click them while the panel is open.",))
+        return Found(side="the edge you clicked", edges=(edge,), lit_edges=(edge,), notes=("More edges? Click them while the panel is open.",))
     if order.which is Which.SIDE:
         where, found = _around_sides(order, shape, edges, face, shown)
         if where.question is not None:
@@ -355,7 +355,7 @@ def _which_of(order: EdgeOrder, where: Found, found: dict[int, SharpEdge]) -> Fo
         found = outer
     if not found:
         return replace(where, face=None, question=Question("edge", "There is no sharp edge like that on the part. Click the edge you mean."))
-    where = replace(where, lit=tuple(e.middle for e in found.values()))
+    where = replace(where, lit_edges=tuple(found))
     if order.inner is None and len(outer) != len(found):
         more = len(found) - len(outer)
         if outer:

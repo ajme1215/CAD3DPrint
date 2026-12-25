@@ -120,7 +120,7 @@ Report what is wrong by its letter and step, for example "B3: ...". Older hand t
    then click **Switch It On**. A card shows what it understood and asks how deep and how far from the edges. Do the four corners light up?
 2. Answer on the card and press Enter **twice, quickly**. The Hole panel opens with four holes on the part, and nothing may be made yet. Then click OK. Ctrl+Z takes all four back in one step.
 3. Type **drill a 3 mm hole here, 4 mm deep**, press Enter and click a place on the part. Is the hole where you clicked?
-4. Type **3 holes in a row**, then **round the edges**. It must say plainly that it can't do that yet, and which tool does it.
+4. Type **hollow it out**, then **make the plate 15 mm thick**. It must say plainly that it can't do that yet, and which tool does it.
 5. Now type three wishes for holes your own way, typing mistakes included. Tell me the sentence each time it made something else than you meant, or asked something silly.
 
 ## O. AI helper, second version (needs the test copy moved to the newest commit first)
@@ -129,3 +129,10 @@ Report what is wrong by its letter and step, for example "B3: ...". Older hand t
 3. Type **a countersunk hole for a #10 screw in the middle, through**. The panel shows Countersink and #10.
 4. Type **a hole in the middle with a recess for the bolt head**. It must ask for the size, not guess it.
 5. Type two wishes of your own and tell me what went wrong.
+
+## P. Newest things in one go: holes, edges and touching shapes (needs the test copy moved to the newest commit of `ai-edges` first)
+1. Make a plate (a rectangle of 60 x 40, Extrude 10). Type **round the top edges 2 mm** in the line at the top. The Fillet panel shows four rounded edges, and nothing is made yet. Press OK, then Ctrl+Z.
+2. Type **4 holes for #10 screws in a row, through**. Answer the questions. Are four holes in the preview where you want them? Press OK.
+3. Type **chamfer the bottom edges 1 mm**. It must ask whether the edges of the holes are meant too. Choose the outer ones.
+4. New part: draw two rectangles side by side that touch, and Extrude them. Both must be there.
+5. Type two wishes of your own about holes or edges, and tell me the sentence each time it was wrong or asked something silly.

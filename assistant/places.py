@@ -45,7 +45,9 @@ class Found:
     lit: tuple[Vec3, ...] = ()
     question: Question | None = None
     notes: tuple[str, ...] = ()
-    edges: tuple[int, ...] = ()  # to round or slant (``assistant/edges.py``), in ``get_indexed_edges`` order
+    # to round or slant (``assistant/edges.py``), in ``get_indexed_edges`` order; ``lit_edges``: also while something is still asked
+    edges: tuple[int, ...] = ()
+    lit_edges: tuple[int, ...] = ()
 
 
 def find(order: Order, shape: TopoDS_Shape, click: Click | None, text: Callable[[float], str], *, shown: Placement = Placement(), thinnest_mm: float = 0.0) -> Found:

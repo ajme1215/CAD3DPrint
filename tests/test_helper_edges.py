@@ -262,7 +262,7 @@ def test_the_edges_of_a_plate(text, n, test):
     order = said(text)
     assert order.ready, (keys(order), left_over(order))
     found = find_edges(order, shape)
-    assert found.question is None and len(found.edges) == len(set(found.edges)) == len(found.lit) == n and all(test(m) for m in middles(shape, found))
+    assert found.question is None and len(found.edges) == len(set(found.edges)) == len(found.lit_edges) == n and all(test(m) for m in middles(shape, found))
 
 
 def test_edges_of_holes_are_never_taken_along_in_silence():

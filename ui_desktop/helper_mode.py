@@ -307,7 +307,7 @@ class HelperModeMixin:
     @staticmethod
     def _helper_where(order: Order | EdgeOrder, found: Found) -> str:
         if isinstance(order, EdgeOrder):
-            n = len(found.lit)
+            n = len(found.lit_edges)
             return f"{n} edge{'s' if n != 1 else ''} of {found.side} (lit in the view)" if n and order.which is not Which.HERE else found.side
         if found.face is None:
             return ""
@@ -317,6 +317,10 @@ class HelperModeMixin:
     def _light_up_helper(self, found: Found) -> None:
         move = self._placement if self.on_bed else type(self._placement)()
         areas, mesh = _NO_AREAS, self._design_mesh
+        if found.lit_edges and mesh is not None:
+            pieces = mesh.edge_lines[np.isin(mesh.edge_ids, found.lit_edges)]
+            self.viewport.set_lit_marks(_NO_AREAS, _NO_POINTS, [move.points(mesh.edge_points[piece]) for piece in pieces])
+            return
         if found.face is not None and mesh is not None:
             areas = move.points(mesh.vertices[mesh.triangles[mesh.face_ids == found.face]])
         points = move.points(np.array(found.lit)) if found.lit else _NO_POINTS
@@ -519,7 +523,7 @@ class HelperModeMixin:
             n, size = session.edge_count(), session.feature.radius if session.kind == FILLET else session.feature.distance
             return f"Helper: {n} edge{'s' if n != 1 else ''} {'rounded' if session.kind == FILLET else 'slanted'}, {said_size(size.mm, unit)}"
         n = session.hole_count()
-        return f"Helper: {n} hole{'s' if n != 1 else ''}, {said_size(session.feature.diameter.mm, unit)}"
+        return f"Helper: {n} hole{'s' if n != 1 else ''}, {said_size(round(session.feature.diameter.mm, 2) if unit == "mm" else session.feature.diameter.mm, unit)}"
 
     # -- the end ------------------------------------------------------------------------------------------------------------------------
 

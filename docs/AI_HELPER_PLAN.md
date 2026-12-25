@@ -131,11 +131,34 @@ The owner asked for these after the ten sentences. The same rules hold: what is 
 - **Room for the head:** counterbore ("recess for the head") and countersink. With a screw the usual size is filled in and named; without one it is asked. A #12 has no standard recess: asked. "Slanted rim" only
   offers the size as a button. "A recess" alone is asked: for the head, or a hole that does not go through?
 - **Code:** `assistant/phrases.py` (words), `order.py` (questions), `places.py` (places). The question to the model is unchanged.
-- **Score, 0 wrong everywhere:** set E (41 new sentences, asked once, unseen): 8B 35 right, 6 asked; 4B 34 right, 7 asked. After one fix, 4B on all 271: 241 right, 30 asked. 8B on A, B, C: 176 of 190 right.
+- **Score at that time (too kind, see the review below):** set E (41 new sentences, asked once, unseen): 8B 35 right, 6 asked; 4B 34 right, 7 asked. After one fix, 4B on all 271: 241 right, 30 asked. 8B on A, B, C: 176 of 190 right.
   8B was not asked D and E again after that fix.
 - **The owner's ten sentences** (provisional, texts and answers only in the private folder): both models before: 8 asked, 2 refused. After: 9 asked, 1 refused. None wrong, no size guessed, none complete without a question.
 - **Ideas only, not built:** (1) "Surprise me" / "Swiss cheese": the owner types how many, the smallest and largest size and the wall between holes; the program draws places with a number that can be typed again, so the same
   picture comes back; a button "Another one"; only places that pass the checks for walls. (2) A part of a width ("three quarters of the way over"). (3) "gimme" and sentences about something else ("make sure ...").
+
+## The review of the second version (2026-12-25)
+Five fresh reviewers looked at everything between `print-tools` and `ui-polish`; each problem was confirmed with a failing test first (`tests/test_helper_review_*.py`, `test_layout_review.py`, `test_view_review.py`).
+- **The scores above were too kind.** "Asked" also counted sentences where a wrong value stood on the card behind another question. Those are now counted as **risky**: only a careful look at the card or the preview shows them.
+- **Fixed in the helper:** a second hole in the sentence ("and one more ...", "two of them countersunk") is reported; the depth of a recess is not taken for the depth of the hole; every question can be answered; left and
+  right on the back of the part are asked ("From the back / From the front"); thickness is measured under the whole hole; an answer waits while something is being typed elsewhere; Cancel never waits for the model.
+- **Fixed elsewhere:** Extrude left shapes out in silence when they touched each other (two squares side by side made one), and a hole that touches the rim came out wrong or not at all. An open tool, a size that is being
+  typed and a changed unit are no longer lost on closing. Zoom and fit look at the open sketch too. An edge under a thin plate, or the wall of a wide hole, is no longer picked by mistake.
+
+## Third version (2026-12-25, branch `ai-edges`): round and slant edges
+"Round the top edges 2 mm", "chamfer all edges 1 mm", "fillet this edge 3 mm". The Fillet or Chamfer panel opens filled in, with its preview.
+- **Which edges:** all, around a side ("top", "the top and bottom", "this side"), where two sides meet ("the top left edge"), the upright ones, or the one that is clicked. "Corners" and just "the edges" are asked.
+- **Never in silence:** rims of holes and inner corners are asked about ("Only the 4 outer edges / All 6 edges"); another number of edges than typed is asked; after "except" or "but not" the whole question which edges is asked;
+  a chamfer of "45" without a unit is asked (45 degrees is how it is made anyway).
+- **Code:** `assistant/edges.py` (words, questions, which edges), `cad_core/modeling/edge_sides.py` (which edges are sharp and stick out). The question to the model is unchanged; it only says that it is about edges.
+- **Not there yet:** two sizes in one sentence, a part of a side's edges, "the rim of the hole" by words (it asks for a click). On a part with more than 200 edges, "all edges" takes about a second.
+
+| all sets, 320 sentences | right | asked | risky | wrong | set F (16 traps, unseen) | set G (33 about edges, unseen) |
+|---|---|---|---|---|---|---|
+| Qwen3-VL 8B | 286 (89%) | 14 | 20 | **0** | 8 right, 1 asked, 7 risky | **32 right, 1 asked** |
+| Qwen3-VL 4B | 282 (88%) | 18 | 20 | **0** | 8 right, 1 asked, 7 risky | **32 right, 1 asked** |
+
+F was made of what the review had found, so it is hard on purpose. "0 wrong" holds for these sentences only: look at the preview before OK.
 
 ## How it was built (steps 3 to 6, 2026-12-24)
 - `cad_core/modeling/face_outline.py` finds the corners, the middle and the side; `assistant/places.py` turns an order into points or a question; `assistant/engine.py` runs the model;

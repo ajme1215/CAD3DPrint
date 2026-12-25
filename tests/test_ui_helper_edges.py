@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
@@ -112,6 +113,18 @@ def test_holes_are_asked_about(win):  # noqa: F811
     assert "holes" in said(win) and win.sketch_state == "idle"
     win.helper_card.buttons["inner"][0].click()
     assert win.sketch_state == "feature" and win.feature_session.edge_count() == 4
+
+
+def test_the_edges_themselves_are_lit_not_the_side(win, monkeypatch):  # noqa: F811
+    lit = []
+    monkeypatch.setattr(win.viewport, "set_lit_marks", lambda areas, points, lines=(): lit.append((areas, points, lines)))
+    win.load_document(plate())
+    lit.clear()
+    say(win, "chamfer the bottom edges 1 mm")
+    areas, points, lines = lit[-1]
+    assert len(areas) == len(points) == 0 and {z for line in lines for z in line[:, 2]} == {0}
+    length = sum(np.linalg.norm(np.diff(line, axis=0), axis=1).sum() for line in lines)
+    assert length == pytest.approx(2 * (40 + 20) + 2 * np.pi * 4, rel=0.02)  # around the plate and around both holes
 
 
 def test_a_size_that_does_not_fit_is_said_in_the_panel(win):  # noqa: F811
