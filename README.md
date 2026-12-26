@@ -25,7 +25,7 @@ The repository is split into five modules:
 
 ## Setup
 
-The newest work is on the branch `ai-edges`; `main` is older. You need about 3 GB of free disk space, and up to 9 GB more for the local AI. Current status and what is next: `HANDOFF.md`.
+The newest work is on the branch `ai-edges`. You need about 3 GB of free disk space, and up to 9 GB more for the local AI. Current status and what is next: `HANDOFF.md`.
 
 ### Linux
 

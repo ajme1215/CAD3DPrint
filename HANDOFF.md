@@ -15,13 +15,13 @@ bonus. It is not a woodworking program: the desk drawings in the history were on
 
 ## 1. Where everything is
 - **GitHub:** `https://github.com/ajme1215/CAD3DPrint` (public). **The newest branch is `ai-edges`.** Start from it.
-- Checked on GitHub on 2026-12-26: `ai-edges` contains every commit of every other branch there, 138 more than `main`.
+- Checked on GitHub on 2026-12-26: `ai-edges` contains every commit of every other branch there.
 
 | Branch | What it is |
 |---|---|
-| `ai-edges` | **everything, newest** |
+| `ai-edges` | **everything, newest.** New work gets a branch of its own that starts here |
 | `ui-polish`, `print-tools`, `named-sizes`, `bracket-to-stl`, `claude/project-thread-rojqvr`, `wip-untested` | older stages, all contained in `ai-edges`; kept as backups. Build nothing on them |
-| `main` | far behind (2026-12-22). Do not touch without the owner's OK |
+| `main` | brought up to date with `ai-edges` on 2026-12-26 with the owner's OK (pull request 3). Do not touch without the owner's OK |
 
 - Draft pull request 1 is the old drawing studio branch. Its work is in `ai-edges` too, so it can be closed when the owner agrees.
 - **On the owner's Linux computer:** `~/Projects/CAD3DPrint` with one `.venv`, and two work folders in `.claude/worktrees/`: `overnight` (on `ai-edges`) and `test` (the copy the owner runs; never change
@@ -146,14 +146,15 @@ written by the same AI as the code, so real users will do worse. Details: `docs/
 Smaller and older ones: `docs/HISTORY.md` section 5.
 
 ## 6. What to do next, in this order
+**These are proposals. Start one only when the owner has given it to you as a task** (`GEMINI.md`, "Who does what"). agy programs, Claude reviews.
+
 1. **Set up and run all tests** on the computer you work on. On Windows this is the first run ever: fix what breaks, in small commits, and correct `README.md`. Fix known problem 1 on the way.
 2. **Review the code for edges** with fresh eyes, and fix what is found, each with a test that failed first.
 3. **The owner's click tests** in `docs/CLICK_TESTS.md`: P first (the newest things), then L (which layout to keep), M, K, N, O, and the others. The owner does these; do not wait for them with points 1 and 2.
    What the owner reports comes before anything new. The owner has a private checklist, so results arrive as a letter and a number: **A to P are the parts of `docs/CLICK_TESTS.md`**. Five letters
    are only in the private list: S (paper sketches), T (the owner's sentences), X (the basics), R (slicer and print), W (Windows). Ask the owner to paste the step when you need its text.
-4. **With the owner's OK, bring `main` up to date** with `ai-edges`, so that there is one place to start from.
-5. **A test print:** an M8 bolt and nut, to set the thread gap.
-6. **Then the big work.** The owner has approved this direction, but each point needs a short plan and the owner's OK first:
+4. **A test print:** an M8 bolt and nut, to set the thread gap.
+5. **Then the big work.** The owner has approved this direction, but each point needs a short plan and the owner's OK first:
    - More for the AI helper, one at a time: hollow out, change a size ("make the plate 15 mm thick"), pins and blocks, text, threads, copies, holes that follow the corners.
    - Several parts in one project, and opening STEP and STL files.
    - Advanced shapes: sweep (a bar around a bend) and loft. A sweep also makes the "allen wrench" sketch possible, which is refused today.

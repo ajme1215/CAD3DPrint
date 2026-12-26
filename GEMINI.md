@@ -6,7 +6,14 @@ run and test it, known problems, and what to do next. Those two files are enough
 **The owner is not a programmer.** Talk in plain words, give exact click-by-click or copy-paste steps, a few at a time, and do the git
 work yourself instead of asking the owner to. Say honestly what was not tested.
 
-Whoever works here (Gemini / Antigravity, Claude, or anyone else) may lead or work alone, under the same rules.
+**Who does what (owner's decision, 2026-12-26):**
+- **agy (Google Antigravity) is the main programmer.** It writes the code, on a branch of its own.
+- **Claude is the reviewer.** It reads the changes and reports; it does not change agy's code unless the owner asks.
+- **The owner decides.** The main programmer changes only what the owner asked for in the current task. Without such a task: read, run, report and propose, but change nothing. A list in a
+  document, such as the next steps in `HANDOFF.md`, is a proposal and not a permission.
+- Never change the rules in this file or in `CLAUDE.md`, a test that already exists, or anything outside the task, unless the owner says so. If you find something else that is wrong, report it.
+- The way of a change: the owner's task, a branch, all tests, the owner's OK to push the branch, a pull request, Claude's review, fixes, the owner's click test, and only then the owner's
+  OK to merge. The programmer never merges its own work.
 
 ## 1. Rules that must never be broken
 1. **AI only on the user's own computer, never in the cloud** (owner's decision, 2026-12-22; it replaced an older "zero AI" rule that old text and commits still mention).
@@ -37,7 +44,7 @@ Whoever works here (Gemini / Antigravity, Claude, or anyone else) may lead or wo
 - **Windows is the product; Linux is a bonus** and is where the work was done and tested so far. Write code that runs on both.
 - One logical step per commit, with its tests. Before you stop, leave a clean commit and bring `HANDOFF.md` up to date: change its text, do not add a diary to it.
   Older detail goes to `docs/HISTORY.md`.
-- For a new feature: a short plan first, the owner's OK, then build in small steps, then a review by fresh eyes, then a short click test for the owner in
+- For a new feature: a short plan first, the owner's OK, then build in small steps, then Claude's review, then a short click test for the owner in
   `docs/CLICK_TESTS.md`. Then stop until the owner has answered.
 - Put logic in modules without a window, with unit tests; the Qt files only show it.
 - Units: everything inside is millimeters. Inches are exactly 25.4 mm (`cad_core/units.py`).
