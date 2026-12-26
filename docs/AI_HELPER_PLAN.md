@@ -1,9 +1,8 @@
 # AI helper: type what should change, and see it before it happens
 
-**State (2026-12-24): the first version (holes only) is built, steps 1 to 6, on the branch `ui-polish`. Now it is the owner's turn: click test N in `docs/CLICK_TESTS.md`.** Still open: the owner's
-ten sentences on both models (waiting for the corrected reading). Nothing new is built until the owner has answered.
-
-**Update (2026-12-25, night): the second version is built** (rows, named edges, US screws, room for the screw head): see "Second version" below. Not reviewed by fresh eyes yet.
+**State (2026-12-25, branch `ai-edges`): three versions are built.** Holes; then rows, named edges, US screws and room for the screw head; then round and slanted edges.
+The first two were reviewed by fresh eyes, the third (edges) was not. Open: the owner's click tests N, O and P in `docs/CLICK_TESTS.md`, and the owner's ten sentences, which wait
+for the owner to correct what the local model misread. The sections below are in the order they were written, so older ones speak of later parts as not built.
 
 ## What the owner gets
 A line to type in, for example "add a 5 mm hole in each corner". Then:

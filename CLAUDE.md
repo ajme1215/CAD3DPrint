@@ -19,11 +19,17 @@ how to run, known issues, roadmap / next task). They are the source of truth; th
 - **Use the venv Python** for everything: `.\.venv\Scripts\python.exe` (app: `.\.venv\Scripts\python.exe -m ui_desktop.app`).
 - **`.\.venv\Scripts\python.exe -m pytest -v` must pass** after every change and before any commit. Never disable or
   weaken a failing assertion; keep existing comments and docstrings.
-  Docs-only commits (only `*.md` files changed) may skip the full pytest run.
+  Docs-only commits (only `*.md` files changed) may skip the full pytest run. `scripts/run_tests.py` runs the same tests
+  in several processes and is much faster (`HANDOFF.md` section 2).
+- **Private photos:** a hosted AI (Claude, Gemini, any other) never opens the owner's sketch photos or screenshots, and
+  neither they nor sizes read from them go into git. Details: `GEMINI.md` section 1. Give this rule to every subagent.
 - **No commit or push without the owner's approval.** Never rewrite history or force-push without explicit OK.
 - Keep files LF; strip EXIF/GPS from any image before adding it (the repo is public).
 
 ## Team workflow
+**`main` is far behind the newest work.** Where the steps below say `main`, ask the owner which branch to start from and
+merge into (`HANDOFF.md` section 1 names the newest one).
+
 Use this whenever the owner says **"team mode: <task>"**. That phrase is the explicit request to use subagents, and it
 approves the local commits on slice branches plus the local merge to `main` that steps 2-5 need. Pushing still needs
 the owner's approval (step 6). All the hard rules above apply to every agent.
