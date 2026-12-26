@@ -1,6 +1,12 @@
 """sketch_ingest — Phase 2 deterministic OpenCV + Tesseract paper-sketch ingestion."""
 
 from sketch_ingest.blueprint import (
+    MissingSize,
+    measured_from_drawing,
+    missing_sizes,
+    not_understood_reason,
+    primary_view,
+    reasons_not_to_build,
     BLUEPRINT_SCHEMA_VERSION,
     DIM_KINDS,
     DIM_PROVENANCE,
@@ -16,7 +22,9 @@ from sketch_ingest.blueprint import (
     DrawingBlueprint,
     blueprint_view_to_ingest_result,
     reconcile_multiview_dimensions,
+    recheck_blueprint_after_edit,
     rect_vertices_mm,
+    set_view_overall_size,
     verify_blueprint_geometry,
 )
 from sketch_ingest.contracts import (
@@ -65,6 +73,7 @@ from sketch_ingest.pipeline import (
     PrimitiveVectorizer,
     SketchIngestPipeline,
     SketchToCadBinder,
+    directions_without_a_size,
     ingest_to_part_document,
 )
 from sketch_ingest.preprocess import (
@@ -87,14 +96,13 @@ from sketch_ingest.vectorizer import (
 )
 from sketch_ingest.vlm_harness import (
     CROP_VERIFY_JSON_SCHEMA,
-    DRAWING_EXTRACTION_JSON_SCHEMA,
     AnchorItem,
     DrawingIngestHarness,
+    IngestCancelledError,
     LocalAiSetupRequiredError,
     PreparedHarnessImage,
     assemble_blueprint_from_vlm,
     build_anchor_overlay_image,
-    build_extraction_user_prompt,
     extract_raw_with_vlm,
     ingest_to_blueprint_non_ai,
     prepare_harness_image,
@@ -115,11 +123,17 @@ from sketch_ingest.editing import (
 )
 
 __all__ = [
+    "directions_without_a_size",
+    "MissingSize",
+    "measured_from_drawing",
+    "missing_sizes",
+    "not_understood_reason",
+    "primary_view",
+    "reasons_not_to_build",
     "BLUEPRINT_SCHEMA_VERSION",
     "CROP_VERIFY_JSON_SCHEMA",
     "DIM_KINDS",
     "DIM_PROVENANCE",
-    "DRAWING_EXTRACTION_JSON_SCHEMA",
     "DRAWING_MODES",
     "DRAW_TOOLS",
     "FASTENER_CLEARANCE_TABLE",
@@ -147,6 +161,7 @@ __all__ = [
     "PxMmMapper",
     "ImagePreprocessor",
     "IngestResult",
+    "IngestCancelledError",
     "LocalAiSetupRequiredError",
     "OpenCvGeometryVectorizer",
     "OpenCvPreprocessor",
@@ -175,7 +190,6 @@ __all__ = [
     "bind_labels",
     "blueprint_view_to_ingest_result",
     "build_anchor_overlay_image",
-    "build_extraction_user_prompt",
     "calibrate_scale_from_bindings",
     "capture_snapshot",
     "compute_variant_metrics",
@@ -196,7 +210,9 @@ __all__ = [
     "match_fastener_clearance",
     "parse_dimension_text",
     "prepare_harness_image",
+    "recheck_blueprint_after_edit",
     "reconcile_multiview_dimensions",
+    "set_view_overall_size",
     "rect_vertices_mm",
     "render_blueprint_sheet_svg",
     "render_view_svg",

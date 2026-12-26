@@ -601,7 +601,7 @@ def test_through_all_add_is_flush_with_body():
 
 
 def test_through_all_cut_across_cylinder_axis_leaves_no_skin():
-    from cad_core.modeling.solid_ops import _count_solids
+    from cad_core.modeling.copy_ops import solid_count
 
     yz = SketchPlane.YZ()
     cyl = extrude_faces(_faces(_circle_sketch(0.0, 10.0, 10.0), yz), yz, 40.0)  # axis X, z in [0, 20]
@@ -613,7 +613,7 @@ def test_through_all_cut_across_cylinder_axis_leaves_no_skin():
     cut = boolean_cut(cyl, tool)
     m = _check(cut)
     assert m.volume_mm3 == pytest.approx(math.pi * 100.0 * 30.0, rel=REL)
-    assert _count_solids(cut) == 2
+    assert solid_count(cut) == 2
 
 
 def test_through_all_cut_with_inclined_far_face():

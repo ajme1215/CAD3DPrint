@@ -38,6 +38,15 @@ def _cross(a: tuple[float, float, float], b: tuple[float, float, float]) -> tupl
     )
 
 
+def outward_normal(face: TopoDS_Face) -> tuple[float, float, float]:
+    """The unit normal of a flat face, away from the material. The kernel also makes planes whose axes are left-handed (a
+    chamfer, the bottom of a turned part, a mirrored copy): there the plane's own direction points the other way."""
+    pos = BRepAdaptor_Surface(face, True).Plane().Position()
+    d = pos.Direction()
+    sign = 1.0 if pos.Direct() != (face.Orientation() == TopAbs_REVERSED) else -1.0
+    return _normalize((sign * d.X(), sign * d.Y(), sign * d.Z()))
+
+
 @dataclass(frozen=True, slots=True)
 class SketchPlane:
     """Right-handed 3D plane defined by origin (mm), unit normal, and unit X-axis."""
@@ -101,7 +110,7 @@ class SketchPlane:
     def from_planar_face(cls, face: TopoDS_Face, name: str = "FacePlane") -> SketchPlane:
         """Sketch plane on a planar B-Rep face, with a deterministic, readable local frame.
 
-        * Normal: the face's outward normal (the surface normal, flipped for REVERSED faces), so an
+        * Normal: the face's outward normal (``outward_normal``), so an
           Extrude in the NORMAL direction grows away from the solid.
         * Origin: the world origin projected onto the plane, so a sketch on a top face at Z=h uses the
           same X/Y coordinates as the XY datum plane.
@@ -115,13 +124,8 @@ class SketchPlane:
         if adaptor.GetType() != GeomAbs_Plane:
             raise ValueError("Selected face is not planar")
         pln = adaptor.Plane()
-        ax3 = pln.Position()
-        loc = ax3.Location()
-        nd = ax3.Direction()
-        n = (nd.X(), nd.Y(), nd.Z())
-        if face.Orientation() == TopAbs_REVERSED:
-            n = (-n[0], -n[1], -n[2])
-        n = _normalize(n)
+        loc = pln.Location()
+        n = outward_normal(face)
         d = loc.X() * n[0] + loc.Y() * n[1] + loc.Z() * n[2]
         origin = (d * n[0], d * n[1], d * n[2])
         if abs(n[2]) > math.sqrt(0.5):

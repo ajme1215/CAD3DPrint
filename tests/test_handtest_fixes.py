@@ -247,7 +247,7 @@ def test_right_drag_pans_and_right_click_asks_for_the_context_menu_in_sketch_mod
 
     ev("RightButtonPressEvent", 50, 50)
     ev("RightButtonReleaseEvent", 50, 50)
-    assert calls == ["rotate"] and menus == []  # outside sketch mode: orbit, no sketch menu
+    assert calls == ["pan"] and menus == []  # outside sketch mode: what the mouse preset says, no sketch menu
     vp.sketch_input_enabled = True
     calls.clear()
     ev("RightButtonPressEvent", 50, 50)
@@ -403,18 +403,21 @@ def test_app_starts_with_an_empty_part_and_samples_stay_in_the_file_menu():
 def test_view_menu_lists_every_panel_and_reset_layout_restores_them():
     win = _window(show=True)
     acts = win.panel_actions
-    assert set(acts) == {"Feature History", "Inspector", "Sketch"}
+    assert set(acts) == {"Feature History", "Inspector", "Sizes", "Printing", "Sketch"}
     view_menu = next(a.menu() for a in win.menuBar().actions() if a.text() == "&View")
     texts = [a.text() for a in view_menu.actions()]
-    for t in ("Feature History", "Inspector", "Sketch", "Reset Layout", "Show Bodies While Sketching"):
+    for t in ("Feature History", "Inspector", "Sizes", "Printing", "Sketch", "Reset Layout", "Show Bodies While Sketching"):
         assert t in texts
-    assert acts["Feature History"].isChecked() and acts["Inspector"].isChecked() and not acts["Sketch"].isChecked()
+    # only the history is open until another panel is needed (the owner's layout B, 2026-12-24)
+    assert acts["Feature History"].isChecked() and not any(acts[t].isChecked() for t in ("Inspector", "Sizes", "Printing", "Sketch"))
+    acts["Inspector"].trigger()
+    assert win.inspector_dock.isVisible()
     acts["Feature History"].trigger()
     acts["Inspector"].trigger()
     assert not win.history_dock.isVisible() and not win.inspector_dock.isVisible()
     win.act_reset_layout.trigger()
     QApplication.processEvents()
-    assert win.history_dock.isVisible() and win.inspector_dock.isVisible() and not win.sketch_dock.isVisible()
+    assert win.history_dock.isVisible() and not win.inspector_dock.isVisible() and not win.sketch_dock.isVisible()
     # sketching shows the Sketch panel; it can be closed and brought back from View
     win._act_new_sketch["XY"].trigger()
     QApplication.processEvents()
@@ -425,7 +428,7 @@ def test_view_menu_lists_every_panel_and_reset_layout_restores_them():
     QApplication.processEvents()
     assert win.sketch_dock.isVisible()
     win.cancel_sketch(confirm=False)
-    assert not win.sketch_dock.isVisible() and win.inspector_dock.isVisible()
+    assert not win.sketch_dock.isVisible() and win.history_dock.isVisible()
     win.close()
 
 

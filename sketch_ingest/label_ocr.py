@@ -14,7 +14,7 @@ Pipeline (``read_label_blobs``):
    3-4x, very large print is reduced to a size Tesseract reads well) and binarize three ways (clean ink mask, Otsu,
    adaptive).
 4. ``TesseractBatchRunner`` -- every crop of every blob goes to **one** Tesseract launch per configuration (a list
-   file of PNGs, TSV output with ``page_num`` per crop); the configurations run in parallel. A photo costs ~3
+   file of PNGs, TSV output with ``page_num`` per crop); the configurations run in parallel. A photo costs ~8
    process launches instead of ~80 (process creation is slow on machines with real-time antivirus scanning).
 """
 
@@ -34,6 +34,8 @@ from typing import NamedTuple
 import cv2
 import numpy as np
 
+from sketch_ingest.image_files import write_png
+
 # Characters a dimension label is made of (the whitelist of the restricted configurations).
 DIMENSION_WHITELIST = "0123456789.,mMcinDIARx"
 
@@ -44,6 +46,15 @@ TESSERACT_CONFIGS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("psm6_wl", ("--psm", "6", "-c", f"tessedit_char_whitelist={DIMENSION_WHITELIST}")),
     ("psm7_open", ("--psm", "7")),
 )
+# The number of a label read apart from its unit (``split_label_crops``): a wavy "mm" spoils the read of the digits
+# beside it, so each part is read alone with only the characters it can hold.
+NUMBER_CONFIGS: tuple[tuple[str, tuple[str, ...]], ...] = tuple(
+    (f"num_psm{m}", ("--psm", str(m), "-c", "tessedit_char_whitelist=0123456789.")) for m in (7, 8)
+)
+UNIT_CONFIGS: tuple[tuple[str, tuple[str, ...]], ...] = tuple(
+    (f"unit_psm{m}", ("--psm", str(m), "-c", "tessedit_char_whitelist=mMcinDIA")) for m in (7, 8)
+)
+MAX_NUMBER_GLYPHS = 4  # the number / unit split is tried after each of the first glyphs
 _NO_DICT = ("-c", "load_system_dawg=0", "-c", "load_freq_dawg=0")
 
 TARGET_TEXT_HEIGHT_PX = 56.0  # glyph height the crops are scaled to (Tesseract reads ~30-60 px caps best)
@@ -351,6 +362,7 @@ class GlyphShape(NamedTuple):
     loops: int  # enclosed loops (holes) of the glyph
     thinness: float  # short / long side of its minimum-area rectangle (~0.1-0.35 for a "1")
     stacked: bool  # two loops one after the other along the glyph's long axis (an 8, not a slashed 0)
+    loop_fills: bool = False  # a single loop as big as the glyph (a 0); the loop of a 6 / 9 leaves room for the tail
 
 
 def _loops_stacked(hole_cnts: list[np.ndarray], axis: np.ndarray) -> bool:
@@ -365,14 +377,31 @@ def _loops_stacked(hole_cnts: list[np.ndarray], axis: np.ndarray) -> bool:
     return overlap <= 0.25 * max(1.0, min(a1 - a0, b1 - b0))
 
 
-def glyph_shapes(ink: np.ndarray, stroke: float) -> list[GlyphShape]:
-    """The shape of each glyph of a label, left to right. Glyphs are components >= 2 strokes tall; loops smaller
-    than about a stroke width (pen texture) are not counted. Rotation independent."""
+LOOP_FILL_LONG, LOOP_FILL_SHORT = 0.7, 0.6  # shares of the glyph's longer / shorter side that the loop of a 0 covers
+
+
+def _loop_fills(hole: np.ndarray, w: int, h: int) -> bool:
+    """True when the only loop of a ``w`` x ``h`` glyph fills it (a 0, also one whose ends overlap a little). The loop
+    of a 6 or 9 covers about half of it in the direction of the tail, however the glyph is turned."""
+    _, _, lw, lh = cv2.boundingRect(hole)
+    along, across = (lh / h, lw / w) if h >= w else (lw / w, lh / h)
+    return along >= LOOP_FILL_LONG and across >= LOOP_FILL_SHORT
+
+
+def _label_glyphs(ink: np.ndarray, stroke: float) -> tuple[np.ndarray, np.ndarray, list[int]]:
+    """(label image, component stats, components at least 2 strokes tall from left to right) of a label's ink."""
     nb, lab, stats, _ = cv2.connectedComponentsWithStats(ink, connectivity=8)
     glyphs = sorted(
         (j for j in range(1, nb) if stats[j, cv2.CC_STAT_HEIGHT] >= 2.0 * stroke),
         key=lambda j: stats[j, cv2.CC_STAT_LEFT] + 0.5 * stats[j, cv2.CC_STAT_WIDTH],
     )
+    return lab, stats, glyphs
+
+
+def glyph_shapes(ink: np.ndarray, stroke: float) -> list[GlyphShape]:
+    """The shape of each glyph of a label, left to right. Glyphs are components >= 2 strokes tall; loops smaller
+    than about a stroke width (pen texture) are not counted. Rotation independent."""
+    lab, stats, glyphs = _label_glyphs(ink, stroke)
     min_hole = max(6.0, (0.8 * stroke) ** 2)
     shapes: list[GlyphShape] = []
     for j in glyphs:
@@ -391,11 +420,13 @@ def glyph_shapes(ink: np.ndarray, stroke: float) -> list[GlyphShape]:
         evals, evecs = np.linalg.eigh(cov)
         axis = evecs[:, int(np.argmax(evals))]
         stacked = len(holes) == 2 and _loops_stacked(holes, axis)
-        shapes.append(GlyphShape(len(holes), float(min(rw, rh) / max(rw, rh, 1e-6)), stacked))
+        fills = len(holes) == 1 and _loop_fills(holes[0], w, h)
+        shapes.append(GlyphShape(len(holes), float(min(rw, rh) / max(rw, rh, 1e-6)), stacked, fills))
     return shapes
 
 
-_LOOP_DIGIT_READS = set("0OoQDU6Gb9gqB")  # what Tesseract reads for a hand-written 8
+_LOOP_DIGIT_READS = set("0OoQDU6Gb9gqB3")  # what Tesseract reads for a hand-written 8
+_ZERO_MISREADS = set("69Gbgq")  # ... and for a hand-written 0 whose ends overlap a little
 _BAR_DIGIT_READS = set(r"47/\(){}[]|!lIjJtTf")  # ... and for a hand-written 1 (often with a hook)
 THIN_GLYPH = 0.4
 
@@ -403,7 +434,8 @@ THIN_GLYPH = 0.4
 def fix_digit_shapes(text: str, shapes: Sequence[GlyphShape]) -> str:
     """OpenCV check of Tesseract's digits in the leading number of a read, matched to the glyphs left to right:
     a glyph with two loops stacked along its long axis is an 8 ("60" -> "80"; a slashed 0 also has two loops,
-    but side by side), and a thin glyph without loops in a number of 2+ characters is a 1 ("40" -> "10"). Only
+    but side by side), a glyph that is all one loop is a 0 ("56" -> "50": the loop of a 6 or 9 leaves room for the
+    tail), and a thin glyph without loops in a number of 2+ characters is a 1 ("40" -> "10"). Only
     a run that starts with a digit or a bar-like mark ("|", "/", "(") is checked (never a "DIA" / "R" prefix),
     and nothing changes when the run has more characters than the label has glyphs."""
     m = re.match(r"\s*([0-9/\\(){}\[\]|!][0-9OoQDUSsBZzGbgqTlI|!jJtf/\\(){}\[\]]*)", text)
@@ -414,6 +446,8 @@ def fix_digit_shapes(text: str, shapes: Sequence[GlyphShape]) -> str:
         shape = shapes[i]
         if shape.loops == 2 and shape.stacked and ch in _LOOP_DIGIT_READS:
             run[i] = "8"
+        elif shape.loop_fills and ch in _ZERO_MISREADS:
+            run[i] = "0"
         elif len(run) > 1 and shape.loops == 0 and shape.thinness <= THIN_GLYPH and ch in _BAR_DIGIT_READS:
             # (not a lone stroke: a single "|" / "/" is a tick or arrow shaft far more often than a "1")
             run[i] = "1"
@@ -421,6 +455,47 @@ def fix_digit_shapes(text: str, shapes: Sequence[GlyphShape]) -> str:
     if fixed == m.group(1):
         return text
     return text[: m.start(1)] + fixed + text[m.end(1) :]
+
+
+_UNIT_ONLY_RE = re.compile(r"(?P<unit>mm|cm|in)?(?P<dia>di?a)?", re.IGNORECASE)
+MIN_UNIT_CONF = 0.10  # a unit read less surely than this does not show where the number ends
+
+
+def _clean_unit(text: str) -> str:
+    """"mm", "mm DIA", "DIA" ... when the text is nothing but a unit and / or DIA, else ""."""
+    m = _UNIT_ONLY_RE.fullmatch(text.replace(" ", ""))
+    if m is None or not m.group(0):
+        return ""
+    return " ".join(w for w in ((m.group("unit") or "").lower(), "DIA" if m.group("dia") else "") if w)
+
+
+def join_split_reads(
+    by_split: dict[int, tuple[list[tuple[str, float]], list[tuple[str, float]]]], shapes: Sequence[GlyphShape]
+) -> list[tuple[str, float]]:
+    """Whole-label reads from the numbers and units of one label that were read apart.
+
+    ``by_split``: glyphs in the number -> (number reads, unit reads), each a (text, confidence) list. The number ends
+    where the rest reads as a clean unit: the split with the fullest one ("mm DIA" before "DIA"), then the surest. The
+    number must have one digit per glyph; when most reads there say otherwise, or a glyph has more loops than any
+    digit, the split says nothing. Digits are never made up. A joined read is as sure as its weaker part."""
+    best: tuple[int, float, int, str] | None = None
+    for k, (_, units) in by_split.items():
+        for text, conf in units:
+            unit = _clean_unit(text)
+            if unit and conf >= MIN_UNIT_CONF:
+                cand = (len(unit.split()), conf, k, unit)
+                best = cand if best is None or cand > best else best
+    if best is None:
+        return []
+    _, unit_conf, k, unit = best
+    if any(s.loops > 2 for s in shapes[:k]):
+        return []
+    numbers = [(t.replace(" ", "").strip("."), c) for t, c in by_split[k][0]]
+    numbers = [(t, c) for t, c in numbers if t.isdigit()]
+    fitting = [(t, c) for t, c in numbers if len(t) == k]
+    if 2 * len(fitting) <= len(numbers):
+        return []
+    return [(f"{fix_digit_shapes(t, shapes[:k])} {unit}", min(c, unit_conf)) for t, c in fitting]
 
 # ---------------------------------------------------------------------------------------------------------------
 # Orientation
@@ -541,6 +616,36 @@ def crop_variants(blob: LabelBlob, stroke_px: float, rotation_k90: int = 0, angl
     return out
 
 
+def _part_of_label(blob: LabelBlob, mask: np.ndarray, n_glyphs: int) -> LabelBlob:
+    """The label cut down to the ink of ``mask`` (some of its glyphs)."""
+    ys, xs = np.nonzero(mask)
+    pad = int(round(max(6.0, 0.15 * blob.glyph_h)))
+    x0, y0 = max(0, int(xs.min()) - pad), max(0, int(ys.min()) - pad)
+    x1, y1 = int(xs.max()) + 1 + pad, int(ys.max()) + 1 + pad
+    ink = mask[y0:y1, x0:x1]
+    bx, by = blob.bbox_px[:2]
+    return LabelBlob(
+        blob.id, (bx + x0, by + y0, ink.shape[1], ink.shape[0]), ink, blob.gray[y0:y1, x0:x1], blob.glyph_h, n_glyphs
+    )
+
+
+def split_label_crops(blob: LabelBlob, stroke_px: float) -> list[tuple[int, np.ndarray, np.ndarray]]:
+    """(glyphs in the number, number crop, unit crop) for every place where the number of a level or
+    slanted label may end. Text turned by 90 deg and labels of one glyph are not split."""
+    lab, _, glyphs = _label_glyphs(blob.ink, stroke_px)
+    out: list[tuple[int, np.ndarray, np.ndarray]] = []
+    angles = [ang for k90, ang in orientation_candidates(blob) if k90 == 0]
+    for k in range(1, min(MAX_NUMBER_GLYPHS, len(glyphs) - 1) + 1):
+        parts = [
+            _part_of_label(blob, np.where(np.isin(lab, js), 255, 0).astype(np.uint8), len(js))
+            for js in (glyphs[:k], glyphs[k:])
+        ]
+        for ang in angles:
+            crops = [crop_variants(p, stroke_px, 0, ang) for p in parts]
+            out += [(k, num, unit) for (_, num), (_, unit) in zip(*crops)]
+    return out
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # Batched Tesseract
 # ---------------------------------------------------------------------------------------------------------------
@@ -583,9 +688,11 @@ class TesseractBatchRunner:
         self.timeout_s = timeout_s
 
     def _cmd(self, list_file: str, args: tuple[str, ...]) -> list[str]:
-        cmd = [self.executable, list_file, "stdout"]
+        # it runs in the folder of the crops, so a path from here must be a full one
+        program = os.path.abspath(self.executable) if os.path.dirname(self.executable) else self.executable
+        cmd = [program, list_file, "stdout"]
         if self.tessdata_dir:
-            cmd += ["--tessdata-dir", self.tessdata_dir]
+            cmd += ["--tessdata-dir", os.path.abspath(self.tessdata_dir)]
         cmd += ["-l", "eng", *args, *_NO_DICT, "tsv"]
         return cmd
 
@@ -601,17 +708,25 @@ class TesseractBatchRunner:
         with tempfile.TemporaryDirectory(prefix="cad3d_ocr_") as tmp:
             paths = []
             for i, img in enumerate(images):
-                p = os.path.join(tmp, f"crop_{i:04d}.png")
-                cv2.imwrite(p, img)
-                paths.append(p)
-            list_file = os.path.join(tmp, "crops.txt")
-            Path(list_file).write_text("\n".join(paths) + "\n", encoding="utf-8")
+                paths.append(f"crop_{i:04d}.png")
+                write_png(os.path.join(tmp, paths[-1]), img)
+            # short names, and the folder as the working folder: Tesseract on Windows cannot open a folder like José
+            list_file = "crops.txt"
+            Path(tmp, list_file).write_text("\n".join(paths) + "\n", encoding="utf-8")
             flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            # one thread per launch: the configs already run side by side, and Tesseract's own threads busy-wait for
+            # each other when the processor is shared (the same crops took 11 s instead of 0.1 s on a busy computer)
+            env = {**os.environ, "OMP_THREAD_LIMIT": "1"}
             procs = []
             try:
                 for name, args in configs:
                     proc = subprocess.Popen(
-                        self._cmd(list_file, args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=flags
+                        self._cmd(list_file, args),
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        creationflags=flags,
+                        env=env,
+                        cwd=tmp,
                     )
                     procs.append((name, proc))
                 # the configs run in parallel, so they share one deadline (not timeout_s each, one after another)
@@ -639,7 +754,8 @@ def read_label_blobs(
     runner: TesseractBatchRunner,
 ) -> list[BlobReads]:
     """Find the label blobs of a sketch and read every crop variant (orientation x binarization) of each with
-    every Tesseract configuration, all in one batch."""
+    every Tesseract configuration, all in one batch. Then the number and the unit of each label are read apart
+    (``split_label_crops``) and joined (``join_split_reads``)."""
     text = build_text_ink(binary_ink, structural_mask)
     blobs = find_label_blobs(text, gray)
     images: list[np.ndarray] = []
@@ -658,4 +774,17 @@ def read_label_blobs(
             if txt:
                 txt = fix_digit_shapes(txt, blobs[bi].shapes)
                 out[bi].reads.append(OcrRead(text=txt, confidence=conf, variant=vname, config=cname))
+
+    splits = [(bi, *crop) for bi, blob in enumerate(blobs) for crop in split_label_crops(blob, text.stroke_px)]
+    numbers = runner.run([num for _, _, num, _ in splits], NUMBER_CONFIGS)
+    units = runner.run([unit for _, _, _, unit in splits], UNIT_CONFIGS)
+    for bi, blob in enumerate(blobs):
+        by_split: dict[int, tuple[list[tuple[str, float]], list[tuple[str, float]]]] = {}
+        for i, (owner, k, *_) in enumerate(splits):
+            if owner == bi:
+                num_reads, unit_reads = by_split.setdefault(k, ([], []))
+                num_reads += [reads[i] for reads in numbers.values()]
+                unit_reads += [reads[i] for reads in units.values()]
+        for txt, conf in join_split_reads(by_split, blob.shapes):
+            out[bi].reads.append(OcrRead(text=txt, confidence=conf, variant="split", config="number+unit"))
     return out

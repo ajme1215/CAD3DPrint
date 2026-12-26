@@ -18,6 +18,8 @@ Semantics (all deterministic, no randomness):
 * Up To Face ignores NORMAL / REVERSE: the side is the one the plane lies on. The tool is extruded past the
   plane and trimmed by it, so it reaches the plane beyond the face's edges, and an inclined plane gives a
   wedge-shaped end.
+* To Point makes a pyramid (profile of straight lines) or a cone (circle) with the tip over the centroid of the
+  profile. The sides are exact planes / a conical surface. The draft angle is not used.
 
 Known limitations of drafted walls: they are ruled lofts between each loop and its in-plane offset, so their
 surfaces may be B-splines rather than planes / cones (volumes are exact). When an offset makes an edge vanish
@@ -31,30 +33,35 @@ import math
 
 from OCP.Bnd import Bnd_Box
 from OCP.BRep import BRep_Builder, BRep_Tool
-from OCP.BRepBndLib import BRepBndLib
 from OCP.BRepAdaptor import BRepAdaptor_Curve
 from OCP.BRepBuilderAPI import (
     BRepBuilderAPI_Copy,
     BRepBuilderAPI_MakeEdge,
     BRepBuilderAPI_MakeFace,
+    BRepBuilderAPI_MakePolygon,
+    BRepBuilderAPI_MakeSolid,
     BRepBuilderAPI_MakeWire,
+    BRepBuilderAPI_Sewing,
     BRepBuilderAPI_Transform,
 )
 from OCP.BRepGProp import BRepGProp, BRepGProp_Face
 from OCP.BRepOffsetAPI import BRepOffsetAPI_MakeOffset, BRepOffsetAPI_ThruSections
-from OCP.BRepPrimAPI import BRepPrimAPI_MakeHalfSpace, BRepPrimAPI_MakePrism
-from OCP.BRepTools import BRepTools
-from OCP.GeomAbs import GeomAbs_Arc, GeomAbs_Circle, GeomAbs_Intersection
+from OCP.BRepPrimAPI import BRepPrimAPI_MakeCone, BRepPrimAPI_MakeHalfSpace, BRepPrimAPI_MakePrism
+from OCP.BRepLib import BRepLib
+from OCP.BRepTools import BRepTools, BRepTools_WireExplorer
+from OCP.GeomAbs import GeomAbs_Arc, GeomAbs_Circle, GeomAbs_Intersection, GeomAbs_Line
 from OCP.GProp import GProp_GProps
-from OCP.TopAbs import TopAbs_EDGE, TopAbs_SOLID, TopAbs_VERTEX, TopAbs_WIRE
+from OCP.TopAbs import TopAbs_EDGE, TopAbs_SHELL, TopAbs_SOLID, TopAbs_VERTEX, TopAbs_WIRE
 from OCP.TopExp import TopExp_Explorer
 from OCP.TopoDS import TopoDS, TopoDS_Compound, TopoDS_Edge, TopoDS_Face, TopoDS_Shape, TopoDS_Wire
-from OCP.gp import gp_Ax1, gp_Ax3, gp_Circ, gp_Dir, gp_Pln, gp_Pnt, gp_Trsf, gp_Vec
+from OCP.gp import gp_Ax1, gp_Ax2, gp_Ax3, gp_Circ, gp_Dir, gp_Pln, gp_Pnt, gp_Trsf, gp_Vec
 
 from cad_core.modeling.errors import FeatureError
 from cad_core.modeling.features import ExtrudeDirection, ExtrudeExtent
 from cad_core.modeling.operations import (
     _combine_shapes,
+    _parts,
+    add_exact_box,
     analyze_shape,
     boolean_common,
     boolean_cut,
@@ -103,7 +110,7 @@ def _linear_range(
     trsf.SetTransformation(frame)
     local = BRepBuilderAPI_Transform(shape, trsf, True).Shape()
     box = Bnd_Box()
-    BRepBndLib.AddOptimal_s(local, box, False, False)
+    add_exact_box(local, box, False)
     if box.IsVoid():
         raise FeatureError("the profile is empty")
     _, _, zmin, _, _, zmax = box.Get()
@@ -123,15 +130,6 @@ def _wires_of(shape: TopoDS_Shape) -> list[TopoDS_Wire]:
         wires.append(TopoDS.Wire_s(exp.Current()))
         exp.Next()
     return wires
-
-
-def _count_solids(shape: TopoDS_Shape) -> int:
-    n = 0
-    exp = TopExp_Explorer(shape, TopAbs_SOLID)
-    while exp.More():
-        n += 1
-        exp.Next()
-    return n
 
 
 def _faces_compound(faces: list[TopoDS_Face]) -> TopoDS_Shape:
@@ -441,9 +439,70 @@ def _up_to_face(
     probe = _profile_inner_point(faces)
     half = BRepPrimAPI_MakeHalfSpace(BRepBuilderAPI_MakeFace(gp_Pln(up_to_plane.to_gp_ax3())).Face(), gp_Pnt(*probe))
     trimmed = boolean_common(tool, half.Solid())
-    if trimmed.IsNull() or _count_solids(trimmed) == 0:
+    if trimmed.IsNull() or not _parts(trimmed, TopAbs_SOLID):
         raise FeatureError("the extrusion does not reach the up-to face")
     return trimmed
+
+
+def _pointed(face: TopoDS_Face, normal: tuple[float, float, float], height: float) -> TopoDS_Shape:
+    """Pyramid or cone on ``face`` with its tip ``height`` along the unit vector ``normal`` over the centroid."""
+    wires = _wires_of(face)
+    if len(wires) != 1:
+        raise FeatureError("To a Point needs an outline without a hole in it")
+    middle = _profile_inner_point([face])
+    circle = _full_circle(wires[0])
+    if circle is not None:
+        return BRepPrimAPI_MakeCone(gp_Ax2(gp_Pnt(*middle), gp_Dir(*normal)), circle[0].Radius(), 0.0, height).Shape()
+
+    corners: list[gp_Pnt] = []
+    walk = BRepTools_WireExplorer(wires[0])
+    while walk.More():
+        if BRepAdaptor_Curve(walk.Current()).GetType() != GeomAbs_Line:
+            raise FeatureError("To a Point needs an outline of straight lines, or a circle")
+        corners.append(BRep_Tool.Pnt_s(walk.CurrentVertex()))
+        walk.Next()
+    # Seen from the middle, the outline has to go round one way only. Otherwise the sides would cut each other.
+    turns = []
+    center = gp_Pnt(*middle)
+    for a, b in zip(corners, corners[1:] + corners[:1]):
+        turns.append(gp_Vec(center, a).Crossed(gp_Vec(center, b)).Dot(gp_Vec(*normal)))
+    if not (min(turns) > _TOL_MM or max(turns) < -_TOL_MM):
+        raise FeatureError("To a Point needs an outline whose sides can all be seen from its middle")
+
+    tip = gp_Pnt(*(m + height * n for m, n in zip(middle, normal)))
+    sewing = BRepBuilderAPI_Sewing(_TOL_MM)
+    base = BRepBuilderAPI_MakePolygon()
+    for corner in corners:
+        base.Add(corner)
+    base.Close()
+    sewing.Add(BRepBuilderAPI_MakeFace(base.Wire(), True).Face())
+    for a, b in zip(corners, corners[1:] + corners[:1]):
+        sewing.Add(BRepBuilderAPI_MakeFace(BRepBuilderAPI_MakePolygon(a, b, tip, True).Wire(), True).Face())
+    sewing.Perform()
+    shells = TopExp_Explorer(sewing.SewedShape(), TopAbs_SHELL)
+    if not shells.More():
+        raise FeatureError("could not close the sides of the pyramid")
+    solid = BRepBuilderAPI_MakeSolid(TopoDS.Shell_s(shells.Current())).Solid()
+    BRepLib.OrientClosedSolid_s(solid)
+    # That may only mark the solid as reversed, and then no fillet or chamfer works on it: turn its shell instead
+    outside = TopExp_Explorer(solid, TopAbs_SHELL)
+    return BRepBuilderAPI_MakeSolid(TopoDS.Shell_s(outside.Current())).Solid()
+
+
+def _to_point(
+    faces: list[TopoDS_Face], plane: SketchPlane, height_mm: float, direction: ExtrudeDirection
+) -> TopoDS_Shape:
+    if not math.isfinite(height_mm) or height_mm <= 0.0:
+        raise FeatureError(f"the height of the point must be greater than zero (got {height_mm:g} mm)")
+    if direction == ExtrudeDirection.SYMMETRIC:
+        raise FeatureError("To a Point goes one way: choose Normal or Reverse")
+    n = plane.normal if direction == ExtrudeDirection.NORMAL else tuple(-c for c in plane.normal)
+    shape = _combine_shapes([_pointed(face, n, height_mm) for face in faces])  # type: ignore[arg-type]
+    metrics = analyze_shape(shape)
+    expected = sum(_face_area(face) for face in faces) * height_mm / 3.0
+    if not metrics.is_valid or abs(metrics.volume_mm3 - expected) > 1e-6 * expected + 1e-9:
+        raise FeatureError("could not build a clean point on this outline")
+    return shape
 
 
 def _profile_inner_point(faces: list[TopoDS_Face]) -> tuple[float, float, float]:
@@ -486,6 +545,8 @@ def extrude_profile(
       ``SYMMETRIC`` is refused; a plane coincident with the sketch plane, parallel to the extrude direction,
       through the profile, or never reached raises ``FeatureError``; a parallel plane at a distance is an exact
       blind extrude to it.
+    - ``TO_POINT``: a pyramid or a cone; ``distance_mm`` is the straight height of the tip over the centroid of the
+      profile, which must be made of straight lines or be a circle. ``SYMMETRIC`` is refused, the draft is not used.
     - ``draft_deg``: taper of the side walls; positive narrows the profile away from the sketch plane, negative
       widens it (holes in the profile go the opposite way). 0 = straight walls.
       Works with every extent and direction (symmetric: each half tapers away from the sketch plane);
@@ -521,6 +582,9 @@ def extrude_profile(
         if direction == ExtrudeDirection.SYMMETRIC:
             raise FeatureError("Up To Face cannot be symmetric (it goes to one face, on one side)")
         return _up_to_face(faces, plane, up_to_plane, draft_deg)
+
+    if extent == ExtrudeExtent.TO_POINT:
+        return _to_point(faces, plane, distance_mm, direction)
 
     raise FeatureError(f"unknown extrude extent {extent!r}")
 

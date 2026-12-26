@@ -12,9 +12,10 @@
 
 from __future__ import annotations
 
+import html
 import math
 
-from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox,
@@ -26,6 +27,7 @@ from PySide6.QtWidgets import (
     QLayoutItem,
     QMenu,
     QPushButton,
+    QScrollArea,
     QSizePolicy,
     QToolButton,
     QVBoxLayout,
@@ -34,6 +36,8 @@ from PySide6.QtWidgets import (
 )
 
 from cad_core.sketch.commands import SKETCH_COMMANDS
+from ui_desktop.icons import DRAWINGS, draw
+from ui_desktop.theme import ACCENT_HOVER, BACK, DEEP, DIM, LINE, LINK, main_button
 
 _INK = QColor("#D7E3F0")
 _ACCENT = QColor("#59C7FF")
@@ -44,7 +48,14 @@ _GLYPHS = {
 
 
 def command_icon(key: str, size: int = 24) -> QIcon:
-    """A line-art icon for a command key (constraints show their glyph)."""
+    """A line-art icon for a command key (constraints show their glyph), sharp on every screen scaling."""
+    icon = QIcon()
+    for pixels in (18, size, 27, 36, 48):
+        icon.addPixmap(_command_pixmap(key, pixels))
+    return icon
+
+
+def _command_pixmap(key: str, size: int) -> QPixmap:
     pix = QPixmap(size, size)
     pix.fill(Qt.GlobalColor.transparent)
     p = QPainter(pix)
@@ -184,10 +195,37 @@ def command_icon(key: str, size: int = 24) -> QIcon:
         p.drawRect(QRectF(pt(14, 7), pt(19, 17)))
         p.drawArc(QRectF(pt(4, 14), pt(20, 22)), 180 * 16, 180 * 16)
         p.drawPolyline([pt(4, 16), pt(4, 19), pt(7, 18)])
+    elif key == "hole":  # Phase 3B run 2: a plate with a drilled (counterbored) hole, in section
+        p.drawLine(pt(2, 7), pt(7, 7))
+        p.drawLine(pt(17, 7), pt(22, 7))
+        p.drawLine(pt(2, 20), pt(22, 20))
+        p.drawLine(pt(2, 7), pt(2, 20))
+        p.drawLine(pt(22, 7), pt(22, 20))
+        p.setPen(QPen(_ACCENT, 1.7 * s))
+        p.drawPolyline([pt(7, 7), pt(7, 11), pt(9.5, 11), pt(9.5, 20)])
+        p.drawPolyline([pt(17, 7), pt(17, 11), pt(14.5, 11), pt(14.5, 20)])
+        p.setPen(QPen(_ACCENT, 1.1 * s, Qt.PenStyle.DashLine))
+        p.drawLine(pt(12, 3), pt(12, 22))
+    elif key in ("solid_fillet", "solid_chamfer"):  # Phase 3B run 2: a block with a rounded / cut edge
+        p.drawPolyline([pt(3, 21), pt(3, 9), pt(9, 3), pt(21, 3), pt(21, 15), pt(15, 21), pt(3, 21)])
+        p.drawLine(pt(15, 21), pt(15, 9))
+        p.drawLine(pt(3, 9), pt(11, 9))
+        p.drawLine(pt(21, 3), pt(18, 6))
+        p.setPen(QPen(_ACCENT, 2.0 * s))
+        if key == "solid_fillet":
+            path = QPainterPath(pt(11, 9))
+            path.quadTo(pt(15, 9), pt(15, 13))
+            p.drawPath(path)
+        else:
+            p.drawLine(pt(11, 9), pt(15, 13))
+        p.drawLine(pt(15, 13), pt(15, 21))
+        p.drawLine(pt(11, 9), pt(17, 3))
+    elif key in DRAWINGS:
+        draw(p, key, s)
     else:
         p.drawRect(QRectF(pt(5, 5), pt(19, 19)))
     p.end()
-    return QIcon(pix)
+    return pix
 
 
 class FlowLayout(QLayout):
@@ -276,32 +314,36 @@ class FlowLayout(QLayout):
         return y + row_h - rect.y() + m.bottom()
 
 
-class RibbonGroup(QFrame):
-    """One labeled section of the tool panel: a grid of icon + text buttons, title underneath."""
+def flow_row(parent: QWidget) -> tuple[QWidget, FlowLayout]:
+    """A row of buttons that goes on in the next line in a narrow window: (the row, the layout to add to)."""
+    row = QWidget(parent)
+    flow = FlowLayout(row)
+    flow.setContentsMargins(0, 0, 0, 0)
+    return row, flow
 
-    def __init__(self, title: str, parent: QWidget | None = None, rows: int = 2) -> None:
+
+class RibbonGroup(QFrame):
+    """One labeled group of tools, each with its icon and name: two beside each other down the side of the window (``SIDE``), one row with
+    the names below the icons (``STRIP``), or two rows with the names beside them (``ROWS``)."""
+
+    SIDE, STRIP, ROWS = "side", "strip", "rows"
+    #: So many tools stand beside each other at the side when they only show their icons
+    SMALL = 6
+
+    def __init__(self, title: str, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName(f"ribbon_{title.lower()}")
         self.title = title
-        self.setStyleSheet(
-            "RibbonGroup { border: 1px solid #2E3542; border-radius: 4px; background: #20252E; }"
-            "QToolButton { padding: 1px 3px; border: 1px solid transparent; border-radius: 3px; font-size: 8.5pt; }"
-            "QToolButton:hover { border-color: #3D73A8; background: #2A3442; }"
-            "QToolButton:checked { border-color: #59C7FF; background: #26415C; }"
-        )
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(4, 3, 4, 2)
-        outer.setSpacing(1)
+        self._outer = QVBoxLayout(self)
+        self._outer.setSpacing(1)
         self._grid = QGridLayout()
         self._grid.setHorizontalSpacing(2)
         self._grid.setVerticalSpacing(1)
-        outer.addLayout(self._grid)
-        lbl = QLabel(title, self)
-        lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        lbl.setStyleSheet("color:#8FB8DE; font-size:8pt; font-weight:600;")
-        outer.addWidget(lbl)
-        self._rows = max(1, rows)
+        self._outer.addLayout(self._grid)
+        self.title_label = QLabel(title, self)
+        self._outer.addWidget(self.title_label)
         self.buttons: dict[str, QToolButton] = {}
+        self._shape: tuple[str, bool, bool] | None = None
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
 
     def add_action(self, key: str, action: QAction, *, icon_only: bool = False) -> QToolButton:
@@ -312,16 +354,40 @@ class RibbonGroup(QFrame):
         )
         btn.setIconSize(QSize(18, 18))
         btn.setAutoRaise(True)
-        self._place(btn)
         self.buttons[key] = btn
+        self._shape = None
         return btn
 
-    def _place(self, btn: QToolButton) -> None:
-        n = len(self.buttons)
-        self._grid.addWidget(btn, n % self._rows, n // self._rows)  # fill the rows column by column
+    def arrange(self, kind: str, *, icons_only: bool = False, title: bool = True, tight: bool = False) -> None:
+        """Put the tools in place. With ``icons_only`` their names are in the tooltips; ``tight`` lines are lower."""
+        side = kind == self.SIDE
+        if self._shape != (kind, icons_only, tight):
+            self._shape = (kind, icons_only, tight)
+            across = (self.SMALL if icons_only else 2) if side else 0
+            deep = 1 if kind == self.STRIP else 2
+            styles = Qt.ToolButtonStyle
+            style = styles.ToolButtonIconOnly if icons_only else styles.ToolButtonTextUnderIcon if kind == self.STRIP else styles.ToolButtonTextBesideIcon
+            for n, btn in enumerate(self.buttons.values()):
+                self._grid.removeWidget(btn)
+                btn.setToolButtonStyle(style)
+                btn.setIconSize(QSize(22, 22) if kind == self.STRIP else QSize(16, 16) if tight else QSize(18, 18))
+                btn.setSizePolicy(QSizePolicy.Policy.Expanding if side else QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+                self._grid.addWidget(btn, *(divmod(n, across) if side else (n % deep, n // deep)))
+            for column in range(self._grid.columnCount()):
+                self._grid.setColumnStretch(column, 1 if side and column < across else 0)
+            self._outer.removeWidget(self.title_label)
+            self._outer.insertWidget(0 if side else 1, self.title_label)
+            self.title_label.setAlignment(Qt.AlignmentFlag.AlignLeft if side else Qt.AlignmentFlag.AlignCenter)
+            self.title_label.setStyleSheet(f"color:{LINK}; padding:{'1px 0 0 4px' if tight else '4px 0 1px 4px'};" if side else f"color:{DIM}; font-size:8.5pt;")
+            self._outer.setContentsMargins(*((2, 0, 2, 0) if side else (4, 3, 4, 2)))
+            self.setStyleSheet(("" if side else f"RibbonGroup {{ border: none; border-right: 1px solid {LINE}; }}") + f"QToolButton {{ padding: {1 if tight else 3}px 4px; }}" + "QToolButton::menu-indicator { image: none; width: 0; }")
+        self.title_label.setVisible(title)
+        self._grid.invalidate()
+        self.layout().activate()
+        self.updateGeometry()
 
     def add_menu(self, key: str, text: str, icon_key: str, actions: list[QAction], tooltip: str) -> QToolButton:
-        """A dropdown button for less common tools."""
+        """A button that opens a list: less common tools, or several of a kind."""
         btn = QToolButton(self)
         btn.setText(text)
         btn.setIcon(command_icon(icon_key))
@@ -334,13 +400,15 @@ class RibbonGroup(QFrame):
             menu.addAction(a)
         btn.setMenu(menu)
         btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self._place(btn)
+        btn.setText(f"{text} \u25be")  # (Qt's own arrow would sit in the corner of the button)
+        self._shape = None
         self.buttons[key] = btn
         return btn
 
 
 class SketchRibbon(QWidget):
-    """The sketch tool panel: labeled groups in a wrapping flow (never hides tools)."""
+    """Labeled groups of tools, down the side of the window or across its top. No tool is ever hidden: at the top the groups go on in the
+    next row, at the side they scroll. (The tools of the sketch and those of the part are one of these each.)"""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -348,8 +416,8 @@ class SketchRibbon(QWidget):
         self.groups: dict[str, RibbonGroup] = {}
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
 
-    def add_group(self, title: str, rows: int = 2) -> RibbonGroup:
-        g = RibbonGroup(title, self, rows)
+    def add_group(self, title: str) -> RibbonGroup:
+        g = RibbonGroup(title, self)
         self.flow.addWidget(g)
         self.groups[title] = g
         return g
@@ -361,14 +429,47 @@ class SketchRibbon(QWidget):
         return self.flow.heightForWidth(w)
 
     def sizeHint(self) -> QSize:  # noqa: N802 (Qt API)
-        w = max(self.width(), 400)
+        w = max(self.width(), 100)
         return QSize(w, self.flow.heightForWidth(w))
 
-    def resizeEvent(self, ev) -> None:  # noqa: N802 (Qt API)
-        super().resizeEvent(ev)
-        h = self.flow.heightForWidth(self.width())
-        if self.minimumHeight() != h:
-            self.setMinimumHeight(h)
+    #: The most of the height of the window the tools may take when they are at the top
+    MOST = 0.32
+
+    def _arrange(self, kind: str, *, small: bool = False, title: bool = True, tight: bool = False) -> None:
+        for name, group in self.groups.items():
+            group.arrange(kind, icons_only=small and name == "Constrain", title=title, tight=tight)
+        self.flow.invalidate()
+
+    def side_width(self) -> int:
+        """What the widest group needs at the side."""
+        self._arrange(RibbonGroup.SIDE)
+        m = self.flow.contentsMargins()
+        return max(g.sizeHint().width() for g in self.groups.values()) + m.left() + m.right()
+
+    def fit_side(self, width: int, height: int) -> None:
+        """Down the side. In a low window the lines get lower, then the groups lose their titles, and only when that is not enough the
+        constraints show just their signs."""
+        m = self.flow.contentsMargins()
+        for group in self.groups.values():
+            group.setFixedWidth(width - m.left() - m.right())
+        for step in range(4):
+            self._arrange(RibbonGroup.SIDE, small=step == 3, title=step < 2, tight=step > 0)
+            if self.flow.heightForWidth(width) <= height:
+                break
+        self.setFixedHeight(self.flow.heightForWidth(width))
+
+    def fit_top(self, width: int, window_height: int) -> None:
+        """Across the top: one row with the names below the icons if there is room for it, else rows of small buttons."""
+        for group in self.groups.values():
+            group.setMinimumWidth(0)
+            group.setMaximumWidth(16777215)
+        self._arrange(RibbonGroup.STRIP)
+        if self.flow.rows(width) > 1:
+            for step in range(3):
+                self._arrange(RibbonGroup.ROWS, small=step == 2, title=step == 0, tight=step > 0)
+                if self.flow.heightForWidth(width) <= self.MOST * window_height:
+                    break
+        self.setFixedHeight(self.flow.heightForWidth(width))
 
     def all_buttons(self) -> dict[str, QToolButton]:
         out: dict[str, QToolButton] = {}
@@ -377,24 +478,35 @@ class SketchRibbon(QWidget):
         return out
 
 
+#: Below this width (pixels) the bar has three lines, and no link to the shortcuts (the Help menu has it too)
+NARROW_BAR = 480
+
+
 class CommandLine(QFrame):
-    """AutoCAD-style prompt line under the viewport: what to do next, plus a Shortcuts (F1) link."""
+    """AutoCAD-style prompt line under the viewport: what to do next, plus a Shortcuts (F1) link. The keys that
+    help right now stand beside it. It is always equally high, so that the view above it does not jump."""
 
     shortcuts_requested = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setStyleSheet("CommandLine { background:#14181E; border-top:1px solid #2E3542; }")
+        self.setStyleSheet(f"CommandLine {{ background:{DEEP}; border-top:1px solid {LINE}; }}")
         row = QHBoxLayout(self)
         row.setContentsMargins(8, 3, 8, 3)
         self.prompt_label = QLabel("", self)
-        self.prompt_label.setStyleSheet("color:#E8D58A; font-size:10pt;")
+        self.prompt_label.setWordWrap(True)
         self.prompt_label.setTextFormat(Qt.TextFormat.PlainText)
-        # a long prompt must never widen the window: it is clipped (full text in the tooltip)
+        # a long prompt must never widen the window: it wraps (full text in the tooltip too)
         self.prompt_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
-        row.addWidget(QLabel("<span style='color:#59C7FF;font-weight:600'>Command:</span>", self))
+        self.next_label = QLabel("<span style='color:#59C7FF;font-weight:600'>Next:</span>", self)
+        row.addWidget(self.next_label)
         row.addWidget(self.prompt_label, 1)
-        self.link = QLabel("<a href='#shortcuts' style='color:#8FB8DE'>Shortcuts (F1)</a>", self)
+        self.keys: list[tuple[str, str]] = []  # the keys that help right now, the most useful first
+        self.keys_label = QLabel("", self)
+        self.keys_label.setTextFormat(Qt.TextFormat.RichText)
+        self.keys_label.setMinimumWidth(1)  # it must never keep the window from getting narrower
+        row.addWidget(self.keys_label)
+        self.link = QLabel("<a href='#shortcuts'>Shortcuts (F1)</a>", self)
         self.link.setToolTip("All keyboard shortcuts (Help > Keyboard Shortcuts)")
         self.link.linkActivated.connect(lambda _href: self.shortcuts_requested.emit())
         row.addWidget(self.link)
@@ -402,6 +514,53 @@ class CommandLine(QFrame):
     def set_prompt(self, text: str) -> None:
         self.prompt_label.setText(text)
         self.prompt_label.setToolTip(text)  # the whole step, should the window be too narrow for it
+        self._fit_keys()
+        self._grow()
+
+    def set_keys(self, keys: list[tuple[str, str]]) -> None:
+        """(key, what it does); in a narrow window only the first ones are shown."""
+        if keys != self.keys:
+            self.keys = list(keys)
+            self._fit_keys()
+            self._grow()
+
+    def _fit_keys(self) -> None:
+        """As many keys as there is room for beside the prompt."""
+        metrics = self.keys_label.fontMetrics()
+        words = self.prompt_label.fontMetrics().horizontalAdvance(self.prompt_label.text())
+        self.link.setVisible(self.width() >= NARROW_BAR)
+        link = self.link.sizeHint().width() if self.width() >= NARROW_BAR else 0
+        free = self.width() - self.next_label.sizeHint().width() - link - 5 * self.layout().spacing() - 16
+        needs = [metrics.horizontalAdvance(f"{key}: {what}   ") + 4 for key, what in self.keys]
+        room, shown = max(free - 1.24 * words / self._lines(), 0.3 * free, min(needs[0] if needs else 0.0, 0.6 * free)), []
+        for (key, what), need in zip(self.keys, needs, strict=True):
+            if need > room:
+                continue
+            room -= need
+            shown.append(f"<span style='color:#E8D58A'>{html.escape(key)}</span>: {html.escape(what)}")
+        text = "&nbsp;&nbsp;&nbsp;".join(shown)
+        if text != self.keys_label.text():
+            self.keys_label.setText(text)
+            self.keys_label.setVisible(bool(shown))
+            self.layout().activate()
+
+    def _lines(self) -> int:
+        return 2 if self.width() >= NARROW_BAR else 3
+
+    def _grow(self) -> None:
+        """Always the same number of lines, so that the view above does not jump."""
+        need = self.prompt_label.heightForWidth(max(self.prompt_label.width(), 100))
+        line = self.prompt_label.fontMetrics().lineSpacing()
+        self.prompt_label.setMinimumHeight(max(self.prompt_label.minimumHeight(), self._lines() * line, min(need, 3 * line)))
+        m = self.layout().contentsMargins()
+        self.setFixedHeight(self.prompt_label.minimumHeight() + m.top() + m.bottom() + 2)
+
+    def resizeEvent(self, ev) -> None:  # noqa: N802 (Qt API)
+        super().resizeEvent(ev)
+        if ev.size().width() != ev.oldSize().width():
+            self._fit_keys()
+            self.prompt_label.setMinimumHeight(0)
+            self._grow()
 
     @property
     def text(self) -> str:
@@ -437,13 +596,21 @@ class HoverTip(QLabel):
 
 
 QUICK_TIPS: tuple[str, ...] = (
-    "Pick a tool in the <b>Draw</b> group (or press its key: <b>L</b> line, <b>R</b> rectangle, <b>C</b> circle). "
-    "The <b>Command</b> line under the view always says what to click next.",
+    "Pick a tool, such as <b>Line</b>. Rest the mouse on a tool to see what it does and its key. "
+    "The <b>Next</b> line under the view always says what to click next, and which keys help right now.",
     "While drawing, <b>type numbers</b> for exact sizes: <b>Tab</b> moves to the next box, <b>Enter</b> places the point.",
     "Select geometry and <b>right-click</b>: the menu lists only the constraints and dimensions that fit it.",
     "Constraint buttons work both ways: select first and click the button, or click the button and then pick.",
-    "<b>Green</b> = fully defined, <b>blue</b> = still free. Drag blue geometry with the Select tool.",
-    "<b>Esc</b> cancels, <b>Ctrl+Z</b> undoes, <b>N</b> looks straight at the sketch, <b>F1</b> lists every shortcut.",
+    "<b>Green</b> lines are fixed, <b>blue</b> ones can still move: drag them with the Select tool.",
+    "<b>Esc</b> cancels, and <b>Help &gt; Keyboard Shortcuts</b> lists every key.",
+)
+
+
+#: For a small window, where all of them would cover the sketch
+SHORT_TIPS: tuple[str, ...] = (
+    "Pick a tool, such as Line. The <b>Next</b> line below says what to click.",
+    "While drawing, <b>type numbers</b> for exact sizes.",
+    "<b>Esc</b> cancels. Rest the mouse on a tool to see its key.",
 )
 
 
@@ -455,39 +622,57 @@ class QuickTipsPanel(QFrame):
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
         self.setStyleSheet(
-            "QuickTipsPanel { background: rgba(24,29,37,240); border:1px solid #3D73A8; border-radius:6px; }"
-            "QLabel { color:#E4E8EE; }"
+            f"QuickTipsPanel {{ background: {BACK}; border:1px solid {ACCENT_HOVER}; }}"
         )
         lay = QVBoxLayout(self)
         lay.setContentsMargins(10, 8, 10, 8)
-        title = QLabel("<b style='color:#8FB8DE'>Quick tips for sketching</b>", self)
+        title = QLabel("<b>Quick tips for sketching</b>", self)
         lay.addWidget(title)
-        self.tips_label = QLabel(
-            "<ul style='margin-left:-20px'>" + "".join(f"<li style='margin-bottom:4px'>{t}</li>" for t in QUICK_TIPS) + "</ul>",
-            self,
-        )
+        self._title = title
+        self.tips_label = QLabel(self._list(QUICK_TIPS), self)
         self.tips_label.setWordWrap(True)
         self.tips_label.setTextFormat(Qt.TextFormat.RichText)
-        lay.addWidget(self.tips_label)
+        self._scroll = QScrollArea(self)
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll.setWidget(self.tips_label)
+        lay.addWidget(self._scroll)
         row = QHBoxLayout()
         self.chk_dont_show = QCheckBox("Don't show again", self)
-        self.btn_close = QPushButton("Got it", self)
+        self.btn_close = main_button(QPushButton("Got it", self))
         self.btn_close.clicked.connect(self._close)
         row.addWidget(self.chk_dont_show)
         row.addStretch(1)
         row.addWidget(self.btn_close)
         lay.addLayout(row)
-        self.setFixedWidth(380)
+        parent.installEventFilter(self)
         self.hide()
 
-    def show_panel(self) -> None:
-        m = self.layout().contentsMargins()
-        inner = self.width() - m.left() - m.right()
-        self.tips_label.setMinimumHeight(self.tips_label.heightForWidth(inner))  # wrapped rich text: no clipping
-        self.adjustSize()
+    @staticmethod
+    def _list(tips: tuple[str, ...]) -> str:
+        return "<ul style='margin-left:-20px'>" + "".join(f"<li style='margin-bottom:4px'>{t}</li>" for t in tips) + "</ul>"
+
+    def _place(self) -> None:
+        """At the top right of the view and no bigger than it: the tips scroll when it is low."""
         parent = self.parentWidget()
-        if parent is not None:
-            self.move(max(0, parent.width() - self.width() - 12), 12)
+        room = parent.size() if parent is not None else QSize(400, 500)
+        self.tips_label.setText(self._list(QUICK_TIPS if room.height() > 420 and room.width() > 560 else SHORT_TIPS))
+        self.setFixedWidth(max(220, min(380, room.width() - 24)))
+        m = self.layout().contentsMargins()
+        need = self.tips_label.heightForWidth(self.width() - m.left() - m.right())  # wrapped rich text: no clipping
+        rest = self._title.sizeHint().height() + self.btn_close.sizeHint().height() + m.top() + m.bottom() + 2 * self.layout().spacing()
+        self._scroll.setFixedHeight(max(60, min(need, room.height() - 24 - rest)))
+        self.adjustSize()
+        self.move(max(0, room.width() - self.width() - 12), 12)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802 (Qt API)
+        if event.type() == QEvent.Type.Resize and self.isVisible():
+            self._place()
+        return super().eventFilter(obj, event)
+
+    def show_panel(self) -> None:
+        self._place()
         self.show()
         self.raise_()
 
@@ -505,5 +690,5 @@ def tooltip_for(key: str) -> str:
 
 __all__ = [
     "SKETCH_COMMANDS", "CommandLine", "FlowLayout", "HoverTip", "QUICK_TIPS", "QuickTipsPanel", "RibbonGroup",
-    "SketchRibbon", "command_icon", "tooltip_for",
+    "SketchRibbon", "command_icon", "flow_row", "tooltip_for",
 ]

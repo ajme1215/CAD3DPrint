@@ -449,7 +449,7 @@ def test_new_extrude_modes_set_fields_and_report_cleanly():
     assert win.viewport.preview_operation == "cut"
     assert _volume(win) == pytest.approx(8000 - 400, rel=1e-6)
     assert win.commit_solid_feature() == "ext_2"
-    assert win.feature_tree.item_for_feature("ext_2").text(0).startswith("[Cut]")
+    assert win.feature_tree.step_text("ext_2")[0] == "Cut"
     win.close()
 
 
@@ -697,6 +697,6 @@ def test_preview_respects_a_hidden_body_and_error_tooltips_carry_the_warning():
     # readable extents; Up to Face needs a face picked in the panel
     cmb = next(w for w in win.inspector._form_widget.findChildren(type(win.feature_panel.cmb_extent))
                if w.findData("through_all") >= 0)
-    assert [cmb.itemText(i) for i in range(cmb.count())] == ["Blind", "Through All", "Up to Face"]
+    assert [cmb.itemText(i) for i in range(cmb.count())] == ["Blind", "Through All", "Up to Face", "To a Point"]
     assert not cmb.model().item(cmb.findData("up_to_face")).isEnabled()
     win.close()

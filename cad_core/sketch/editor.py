@@ -858,6 +858,9 @@ class SketchEditSession:
                 best, best_d = (pid, q), d
         return best
 
+    def distance_to(self, entity_id: str, p: Point2) -> float:
+        return distance_to_entity(self.sketch, entity_id, p)
+
     def nearest_entity(self, p: Point2, tol_mm: float) -> str | None:
         best: str | None = None
         best_d = float("inf")

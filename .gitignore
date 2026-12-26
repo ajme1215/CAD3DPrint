@@ -42,3 +42,10 @@ logs/
 # Local AI model weights & runtime caches (never commit)
 *.gguf
 local_ai_cache/
+
+# Private sketches: this repo is public
+Sketch Pics/
+ScreenshotsExcludeFromGithub/
+
+# Private: the owner's handwritten note
+10Holes*

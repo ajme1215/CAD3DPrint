@@ -9,7 +9,7 @@ from abc import ABC, abstractmethod
 from pathlib import Path
 
 from cad_core.modeling.document import PartDocument
-from cad_core.modeling.features import ExtrudeFeature, OperationType, SketchFeature
+from cad_core.modeling.features import ExtrudeDirection, ExtrudeFeature, OperationType, SketchFeature
 from cad_core.modeling.planes import SketchPlane
 from cad_core.sketch.constraints import (
     DiameterConstraint,
@@ -26,6 +26,7 @@ from cad_core.sketch.editor import entity_polyline
 from cad_core.sketch.entities import SketchCircle, SketchLine, SketchPoint
 from cad_core.sketch.solver import Sketch, SolveStatus
 from cad_core.units import Length
+from sketch_ingest.blueprint import BlueprintView
 from sketch_ingest.contracts import (
     DimensionBinding,
     DimensionCallout,
@@ -740,6 +741,26 @@ class SketchToCadBinder:
             c.x, c.y = cx, cy
 
 
+def directions_without_a_size(result: IngestResult) -> list[str]:
+    """``"width"`` / ``"height"`` when no size is assigned that way: the scale would come from the photo's resolution."""
+    usable = {c.id for c in result.callouts if not c.check_value and c.value > 0.0}
+    lines = {ln.id: ln for ln in result.lines}
+    circles = {c.id for c in result.circles}
+    found: set[str] = set()
+    for binding in result.bindings:
+        if binding.callout_id not in usable:
+            continue
+        line = lines.get(binding.target_primitive_id)
+        if line is None:
+            if lines and binding.target_primitive_id in circles:
+                continue  # the size of a hole says nothing about the outline
+            found |= {"width", "height"}
+            continue
+        dx, dy = (abs(line.end_mm[i] - line.start_mm[i]) for i in (0, 1))
+        found |= {word for word, along, across in (("width", dx, dy), ("height", dy, dx)) if along > 0.3 * across}
+    return [word for word in ("width", "height") if word not in found]
+
+
 def ingest_to_part_document(
     result: IngestResult,
     *,
@@ -754,6 +775,8 @@ def ingest_to_part_document(
     binder = SketchToCadBinder()
     sketch = binder.bind(result, sketch_id="sk_imported", name="Imported Paper Sketch", mode=mode)
     depth = extrude_depth or Length.from_mm(result.config.extrude_depth_mm)
+    if depth.mm <= 0.0:
+        raise ValueError("The thickness of the part is not known.")
 
     doc = PartDocument(name=part_name)
     doc.units.display_unit = result.config.default_unit
@@ -768,3 +791,30 @@ def ingest_to_part_document(
         )
     )
     return doc
+
+
+def add_notches(doc: PartDocument, view: BlueprintView, thickness_mm: float) -> None:
+    """Cut the notches of a long part into its front face, each as its own editable sketch and cut.
+
+    Without a notch depth nothing is cut: the depth is never guessed.
+    """
+    if view.notch_depth_mm is None or not view.notches:
+        return
+    if view.notch_depth_mm >= thickness_mm:
+        raise ValueError("The notch depth must be less than the part thickness. Type both under Dimensions & Thickness.")
+    for i, notch in enumerate(view.notches, start=1):
+        sketch = Sketch(id=f"sk_notch_{i}", name=f"Notch {i} Sketch")
+        sketch.add_rectangle(
+            notch.start_mm, 0.0, notch.size_mm, view.profile.height_mm, width_name=f"notch_{i}_width", height_name=f"notch_{i}_height"
+        )
+        doc.add_feature(SketchFeature(id=sketch.id, name=sketch.name, plane=SketchPlane.XY(offset_z=thickness_mm), sketch=sketch))
+        doc.add_feature(
+            ExtrudeFeature(
+                id=f"cut_notch_{i}",
+                name=f"Notch {i}",
+                sketch_id=sketch.id,
+                distance=Length.from_mm(view.notch_depth_mm),
+                operation=OperationType.CUT,
+                direction=ExtrudeDirection.REVERSE,
+            )
+        )

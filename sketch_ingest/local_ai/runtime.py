@@ -14,12 +14,15 @@ import urllib.error
 import urllib.request
 import weakref
 from collections.abc import Sequence
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
 import cv2
 import numpy as np
+
+from sketch_ingest.image_files import read_image
 
 LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -95,14 +98,18 @@ class LlamaServerConfig:
 class LlamaServerManager:
     """Manages a single loopback-bound llama-server subprocess with clean shutdown guarantees."""
 
-    def __init__(self, config: LlamaServerConfig) -> None:
+    def __init__(self, config: LlamaServerConfig, *, gives_way: bool = False) -> None:
+        """``gives_way``: this one is stopped when another one starts (only one model fits on most graphics cards)."""
         self.config = config
+        self.gives_way = gives_way
+        self.gave_way = False  # it was stopped for another one
         assert_loopback_host(config.host)
         self._proc: subprocess.Popen[bytes] | None = None
         self._log_file = None
         self._port: int = 0
         self._base_url: str = ""
         self._opener = _make_direct_opener()
+        self._watcher: subprocess.Popen[bytes] | None = None
 
     @property
     def port(self) -> int:
@@ -149,10 +156,37 @@ class LlamaServerManager:
         except OSError:
             return ""
 
-    def start(self) -> str:
-        """Start llama-server on loopback, wait until ``/health`` reports OK, and return base URL."""
+    def _watch(self) -> None:
+        """Should this program crash or be killed, its end of the pipe closes, and a tiny shell process ends the model. (Not on Windows.)"""
+        if os.name == "nt" or self._proc is None:
+            return
+        try:
+            self._watcher = subprocess.Popen(
+                ["/bin/sh", "-c", f"cat >/dev/null; kill -9 {self._proc.pid}"],
+                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True,
+            )
+        except OSError:
+            self._watcher = None  # the model works without it
+
+    def _end_watch(self) -> None:
+        watcher, self._watcher = self._watcher, None
+        if watcher is not None:
+            watcher.kill()  # before its pipe is closed: the number of the process may belong to another one by now
+            watcher.wait()
+            if watcher.stdin is not None:
+                watcher.stdin.close()
+
+    def start(self, cancelled: Callable[[], bool] = lambda: False) -> str:
+        """Start llama-server on loopback, wait until ``/health`` reports OK, and return base URL. ``cancelled``: asked when the process is
+        there, for a stop that came before there was anything to stop."""
         if self.is_running() and self._base_url:
             return self._base_url
+
+        _LIVE_MANAGERS.add(self)  # from now on another one can see it, and stop it if it gives way
+        for other in list(_LIVE_MANAGERS):
+            if other is not self and other.gives_way:
+                other.gave_way = True
+                other.stop()
 
         host = assert_loopback_host(self.config.host)
         for label, path in (
@@ -190,13 +224,19 @@ class LlamaServerManager:
 
         self._port = port
         self._base_url = base_url
-        _LIVE_MANAGERS.add(self)
+        self._watch()
+        if self.gave_way or cancelled():
+            self.stop()
+            raise LocalAiRuntimeError("llama-server was stopped while it was starting.")
 
         health_url = assert_loopback_url(f"{base_url}/health")
         deadline = time.monotonic() + float(self.config.startup_timeout_s)
+        proc = self._proc
         while time.monotonic() < deadline:
-            if self._proc.poll() is not None:
-                code = self._proc.returncode
+            if self._proc is not proc:
+                raise LocalAiRuntimeError("llama-server was stopped while it was starting.")
+            if proc.poll() is not None:
+                code = proc.returncode
                 tail = self._read_log_tail()
                 self.stop()
                 detail = f"\n{tail}" if tail else ""
@@ -243,6 +283,7 @@ class LlamaServerManager:
                     pass
             except OSError:
                 pass
+        self._end_watch()
         self._close_log()
         self._port = 0
         self._base_url = ""
@@ -256,6 +297,11 @@ class LlamaServerManager:
         self.stop()
 
 
+def another_model_runs(than: LlamaServerManager | None = None) -> bool:
+    """Is a model running that does not give way, such as the one that reads a drawing?"""
+    return any(m is not than and not m.gives_way and m.is_running() for m in list(_LIVE_MANAGERS))
+
+
 def _cleanup_live_managers() -> None:
     for manager in list(_LIVE_MANAGERS):
         manager.stop(timeout_s=2.0)
@@ -267,7 +313,7 @@ atexit.register(_cleanup_live_managers)
 def encode_image_data_url(image: Path | bytes | np.ndarray, *, max_side_px: int = 1600) -> str:
     """Decode, optionally downscale, and re-encode an image as a clean EXIF-free PNG data URL."""
     if isinstance(image, Path):
-        arr = cv2.imread(str(image), cv2.IMREAD_COLOR)
+        arr = read_image(image)
         if arr is None:
             raise LocalAiRuntimeError(f"Failed to decode image for local VLM: {image}")
     elif isinstance(image, (bytes, bytearray)):
@@ -333,7 +379,9 @@ class LocalVlmClient:
     ) -> dict[str, object]:
         """Send a multimodal chat completion constrained by ``json_schema`` and validate top-level keys."""
         url = assert_loopback_url(f"{self.base_url}/v1/chat/completions")
-        user_content: list[dict[str, object]] = [{"type": "text", "text": user_prompt}]
+        # Images go first: a follow-up question about the same picture then reuses the server's cached reading of
+        # it, which is most of the time on a CPU.
+        user_content: list[dict[str, object]] = []
         for img in images:
             user_content.append(
                 {
@@ -341,6 +389,7 @@ class LocalVlmClient:
                     "image_url": {"url": encode_image_data_url(img, max_side_px=max_side_px)},
                 }
             )
+        user_content.append({"type": "text", "text": user_prompt})
 
         body = {
             "messages": [

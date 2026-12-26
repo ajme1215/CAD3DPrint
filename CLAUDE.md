@@ -3,15 +3,37 @@
 Start by reading **`GEMINI.md`** (standing rules, stack, architecture) and **`HANDOFF.md`** (current status, code map,
 how to run, known issues, roadmap / next task). They are the source of truth; this file only repeats the hard rules.
 
+## Claude's role: reviewer
+Since 2026-12-26 (owner's decision) **agy (Google Antigravity) is the main programmer and Claude reviews.** Read agy's changes, run the tests, and report bugs, broken rules and missing tests in plain
+words, the worst first. Do not change agy's code unless the owner asks. Check that nothing outside the task was changed, above all rules and tests that already existed.
+
 ## Hard rules
-- **Zero AI/ML in core CAD; managed local-only AI for drawing ingest.** Never add AI, ML, neural-network or LLM packages to `cad_core/`, `pyproject.toml`, or `.venv` (no torch, tensorflow, onnx, sklearn, openai, anthropic, transformers, llama, ...); enforced by `test_zero_ai_dependencies_installed` and `test_cad_core_has_zero_ui_or_ai_imports`. Drawing ingest supports a managed local-only `llama-server` + quantized `Qwen3-VL` GGUF engine (`sketch_ingest/local_ai/`, stored under `%LOCALAPPDATA%\CAD3DPrint\local_ai\`, strictly `127.0.0.1` loopback). It starts **off** by default, shows an AI Disclosure & Accuracy Warning before enabling, persists via `QSettings` until toggled off in Settings, falls back to OpenCV + Tesseract when off, and validates all reads deterministically. **Never upload user photos, drawings, or CAD files online.**
+- **Local AI is allowed across the whole program, cloud AI never** (owner's decision, 2026-12-22; replaces the old
+  "zero AI" rule). Drawing ingest uses it today and assistance in the CAD section may use it too.
+  - AI runs **only on the user's own computer** (`llama-server` on `127.0.0.1`, files under
+    `%LOCALAPPDATA%\CAD3DPrint\local_ai\`). **Never send user photos, drawings, parts or CAD files online.** The
+    internet is only for runtime and model downloads the user starts. No cloud AI packages
+    (`test_no_cloud_ai_packages_or_imports`).
+  - The geometry kernel (`cad_core/`, `print_export/`) stays deterministic: AI sits on top of it and proposes edits
+    through the normal feature operations; it is never imported by the kernel
+    (`test_cad_core_has_zero_ui_or_ai_imports`).
+  - Drawing-ingest AI is a toggle: **off** by default, a warning about AI use before it is first enabled, then on until
+    the user turns it off in Settings. The non-AI OpenCV + Tesseract reader stays available, and every AI read goes
+    through the deterministic checks.
 - **Use the venv Python** for everything: `.\.venv\Scripts\python.exe` (app: `.\.venv\Scripts\python.exe -m ui_desktop.app`).
 - **`.\.venv\Scripts\python.exe -m pytest -v` must pass** after every change and before any commit. Never disable or
   weaken a failing assertion; keep existing comments and docstrings.
+  Docs-only commits (only `*.md` files changed) may skip the full pytest run. `scripts/run_tests.py` runs the same tests
+  in several processes and is much faster (`HANDOFF.md` section 2).
+- **Private photos:** a hosted AI (Claude, Gemini, any other) never opens the owner's sketch photos or screenshots, and
+  neither they nor sizes read from them go into git. Details: `GEMINI.md` section 1. Give this rule to every subagent.
 - **No commit or push without the owner's approval.** Never rewrite history or force-push without explicit OK.
 - Keep files LF; strip EXIF/GPS from any image before adding it (the repo is public).
 
 ## Team workflow
+Only when the owner asks for it by name, since agy is the main programmer now. Where the steps below say `main`, ask the owner
+which branch to start from and merge into (`HANDOFF.md` section 1 names the newest one).
+
 Use this whenever the owner says **"team mode: <task>"**. That phrase is the explicit request to use subagents, and it
 approves the local commits on slice branches plus the local merge to `main` that steps 2-5 need. Pushing still needs
 the owner's approval (step 6). All the hard rules above apply to every agent.

@@ -1,0 +1,326 @@
+{
+ "model": "Qwen3-VL 4B Instruct (Q4, UD-Q4_K_XL), llama.cpp b13598, CPU, 2026-12-22",
+ "photos": {
+  "IMG_5988.jpeg": [
+   {
+    "labels": [
+     {
+      "handwriting": "80 mm",
+      "value": 80,
+      "unit": "mm",
+      "measures": "overall_width"
+     },
+     {
+      "handwriting": "50 mm",
+      "value": 50,
+      "unit": "mm",
+      "measures": "overall_height"
+     },
+     {
+      "handwriting": "20 mm",
+      "value": 20,
+      "unit": "mm",
+      "measures": "part_thickness"
+     },
+     {
+      "handwriting": "10 mm DIA",
+      "value": 10,
+      "unit": "mm",
+      "measures": "hole_diameter"
+     }
+    ]
+   },
+   {
+    "objects": [
+     {
+      "bbox_2d": [
+       122,
+       140,
+       700,
+       700
+      ],
+      "label": "plate outline"
+     },
+     {
+      "bbox_2d": [
+       140,
+       170,
+       170,
+       230
+      ],
+      "label": "hole"
+     },
+     {
+      "bbox_2d": [
+       600,
+       170,
+       630,
+       230
+      ],
+      "label": "hole"
+     }
+    ]
+   }
+  ],
+  "IMG_5991.jpg": [
+   {
+    "labels": [
+     {
+      "handwriting": "20 MM",
+      "value": 20,
+      "unit": "mm",
+      "measures": "part_thickness"
+     },
+     {
+      "handwriting": "50 mm",
+      "value": 50,
+      "unit": "mm",
+      "measures": "overall_height"
+     },
+     {
+      "handwriting": "80 mm",
+      "value": 80,
+      "unit": "mm",
+      "measures": "overall_width"
+     },
+     {
+      "handwriting": "10 MM DIA",
+      "value": 10,
+      "unit": "mm",
+      "measures": "hole_diameter"
+     },
+     {
+      "handwriting": "10 MM DIA",
+      "value": 10,
+      "unit": "mm",
+      "measures": "hole_diameter"
+     },
+     {
+      "handwriting": "10 MM DIA",
+      "value": 10,
+      "unit": "mm",
+      "measures": "hole_diameter"
+     },
+     {
+      "handwriting": "10 MM DIA",
+      "value": 10,
+      "unit": "mm",
+      "measures": "hole_diameter"
+     }
+    ]
+   },
+   {
+    "objects": [
+     {
+      "bbox_2d": [
+       0,
+       0,
+       999,
+       999
+      ],
+      "label": "plate outline"
+     },
+     {
+      "bbox_2d": [
+       20,
+       220,
+       50,
+       280
+      ],
+      "label": "hole"
+     },
+     {
+      "bbox_2d": [
+       600,
+       220,
+       630,
+       280
+      ],
+      "label": "hole"
+     },
+     {
+      "bbox_2d": [
+       600,
+       600,
+       630,
+       660
+      ],
+      "label": "hole"
+     },
+     {
+      "bbox_2d": [
+       50,
+       600,
+       80,
+       660
+      ],
+      "label": "hole"
+     }
+    ]
+   }
+  ],
+  "IMG_5992.jpg": [
+   {
+    "labels": [
+     {
+      "handwriting": "80mm",
+      "value": 80,
+      "unit": "mm",
+      "measures": "overall_width"
+     },
+     {
+      "handwriting": "50mm",
+      "value": 50,
+      "unit": "mm",
+      "measures": "overall_height"
+     }
+    ]
+   },
+   {
+    "objects": [
+     {
+      "bbox_2d": [
+       97,
+       165,
+       705,
+       725
+      ],
+      "label": "plate outline"
+     },
+     {
+      "bbox_2d": [
+       148,
+       208,
+       194,
+       285
+      ],
+      "label": "hole"
+     },
+     {
+      "bbox_2d": [
+       144,
+       595,
+       194,
+       675
+      ],
+      "label": "hole"
+     },
+     {
+      "bbox_2d": [
+       608,
+       235,
+       660,
+       325
+      ],
+      "label": "hole"
+     },
+     {
+      "bbox_2d": [
+       595,
+       585,
+       648,
+       675
+      ],
+      "label": "hole"
+     }
+    ]
+   }
+  ]
+ },
+ "two_view_sheet": [
+  {
+   "labels": [
+    {
+     "handwriting": "8 mm DIA",
+     "value": 8,
+     "unit": "mm",
+     "measures": "hole_diameter"
+    },
+    {
+     "handwriting": "12 mm DIA",
+     "value": 12,
+     "unit": "mm",
+     "measures": "hole_diameter"
+    },
+    {
+     "handwriting": "60 mm",
+     "value": 60,
+     "unit": "mm",
+     "measures": "overall_height"
+    },
+    {
+     "handwriting": "100 mm",
+     "value": 100,
+     "unit": "mm",
+     "measures": "overall_width"
+    }
+   ]
+  },
+  {
+   "objects": [
+    {
+     "bbox_2d": [
+      67,
+      127,
+      777,
+      847
+     ],
+     "label": "plate outline",
+     "size": ""
+    },
+    {
+     "bbox_2d": [
+      177,
+      437,
+      257,
+      547
+     ],
+     "label": "hole",
+     "size": "8 mm DIA"
+    },
+    {
+     "bbox_2d": [
+      557,
+      437,
+      657,
+      547
+     ],
+     "label": "hole",
+     "size": "12 mm DIA"
+    }
+   ]
+  },
+  {
+   "labels": [
+    {
+     "handwriting": "25 mm",
+     "value": 25,
+     "unit": "mm",
+     "measures": "overall_width"
+    }
+   ]
+  },
+  {
+   "objects": [
+    {
+     "bbox_2d": [
+      68,
+      275,
+      773,
+      790
+     ],
+     "label": "plate outline"
+    },
+    {
+     "bbox_2d": [
+      773,
+      275,
+      783,
+      325
+     ],
+     "label": "hole"
+    }
+   ]
+  }
+ ]
+}

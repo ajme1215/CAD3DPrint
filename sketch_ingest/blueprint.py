@@ -9,9 +9,12 @@ from __future__ import annotations
 import copy
 import json
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field
+from itertools import combinations
 from pathlib import Path
 
+from cad_core.files import replacing
 from cad_core.units import Length, Unit
 from sketch_ingest.contracts import (
     DimensionBinding,
@@ -22,6 +25,7 @@ from sketch_ingest.contracts import (
     VectorLine,
     VectorizationConfig,
 )
+from sketch_ingest.solid_parts import SolidReading
 
 BLUEPRINT_SCHEMA_VERSION = "1.0"
 DRAWING_MODES: tuple[str, ...] = ("single_2_5d", "multi_view")
@@ -54,6 +58,7 @@ DIM_KINDS: tuple[str, ...] = (
     "center_distance",
     "length",
     "angle",
+    "section",
 )
 DIM_PROVENANCE: tuple[str, ...] = (
     "written",
@@ -68,10 +73,23 @@ PROFILE_SHAPES: tuple[str, ...] = (
     "rounded_rectangle",
     "circle",
     "polygon",
+    "mitered_board",
     "custom",
 )
 
+SHORT_EDGE = "short edge"  # what the third size of a mitered board measures
+
+_MISSING_THICKNESS_NOTE = "Part thickness / extrusion depth was not found on the drawing."
+
+_MISSING_NOTCH_NOTE = "Notch depth was not found on the drawing: the notches are marked, but not cut, until it is typed in."
+_MISSING_HEIGHT_NOTE = "The height of the long face is not written on the drawing and was estimated from its proportions."
+
+_MISSING_OVERALL_NOTE = "Not written on the drawing, only estimated. Type the real size of: overall "
+
 _AUTHORITATIVE_PROVENANCE = frozenset({"written", "user_edited"})
+
+ESTIMATED_NOTE = "Not written on the sketch: estimated from the drawn "
+STEPS_FROM_DRAWING_NOTE = "The outline is not a plain rectangle. Check its step sizes: they come from the drawing."
 
 # Global orthographic axis mapping per view role: (x_global_axis, y_global_axis)
 _ORTHO_AXIS_MAP: dict[str, tuple[str, str]] = {
@@ -89,6 +107,12 @@ def rect_vertices_mm(width_mm: float, height_mm: float) -> list[tuple[float, flo
     w = float(width_mm)
     h = float(height_mm)
     return [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)]
+
+
+def mitered_board_vertices_mm(length_mm: float, width_mm: float) -> list[tuple[float, float]]:
+    """A board with its long edge at the bottom, a square end at x = 0 and the other end cut at 45 degrees."""
+    length, width = float(length_mm), float(width_mm)
+    return [(0.0, 0.0), (length, 0.0), (length - width, width), (0.0, width)]
 
 
 def _pt_tuple(raw: object) -> tuple[float, float]:
@@ -261,6 +285,26 @@ class BlueprintDimension:
 
 
 @dataclass(slots=True)
+class BlueprintSection:
+    """One stretch along a long part, between two cross lines; ``notched`` ones are cut to the notch depth."""
+
+    start_mm: float
+    end_mm: float
+    notched: bool = False
+
+    @property
+    def size_mm(self) -> float:
+        return self.end_mm - self.start_mm
+
+    def to_dict(self) -> dict[str, object]:
+        return {"start_mm": float(self.start_mm), "end_mm": float(self.end_mm), "notched": bool(self.notched)}
+
+    @classmethod
+    def from_dict(cls, data: dict[str, object]) -> BlueprintSection:
+        return cls(float(data["start_mm"]), float(data["end_mm"]), bool(data.get("notched", False)))  # type: ignore[arg-type]
+
+
+@dataclass(slots=True)
 class BlueprintView:
     """One 2D orthographic view (or a single 2.5D view with thickness notes)."""
 
@@ -274,6 +318,26 @@ class BlueprintView:
     rotation_applied_deg: int = 0
     implied_symmetry: list[str] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
+    sections: list[BlueprintSection] = field(default_factory=list)  # left to right, without gaps
+    notch_depth_mm: float | None = None
+    not_understood: str = ""  # why the drawn shape could not be read; then the profile is only a placeholder
+
+    @property
+    def is_long_part(self) -> bool:
+        """A rail or a board, which is only a few pixels high when all of its length is shown."""
+        return bool(self.sections) or self.profile.shape == "mitered_board"
+
+    @property
+    def title(self) -> str:
+        if self.role != "single_2_5d":
+            return self.role.replace("_", " ").upper()
+        if self.profile.shape == "mitered_board":
+            return "BOARD, ONE END CUT AT 45°"
+        return "LONG FACE" if self.sections else "TOP / 2.5D VIEW"
+
+    @property
+    def notches(self) -> list[BlueprintSection]:
+        return [s for s in self.sections if s.notched]
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -287,10 +351,14 @@ class BlueprintView:
             "rotation_applied_deg": int(self.rotation_applied_deg),
             "implied_symmetry": list(self.implied_symmetry),
             "notes": list(self.notes),
+            "sections": [s.to_dict() for s in self.sections],
+            "notch_depth_mm": float(self.notch_depth_mm) if self.notch_depth_mm is not None else None,
+            "not_understood": self.not_understood,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, object]) -> BlueprintView:
+        notch_depth = data.get("notch_depth_mm")
         return cls(
             id=str(data["id"]),
             role=str(data.get("role", "single_2_5d")),
@@ -302,6 +370,9 @@ class BlueprintView:
             rotation_applied_deg=int(data.get("rotation_applied_deg", 0)),
             implied_symmetry=[str(s) for s in list(data.get("implied_symmetry", []))],
             notes=[str(n) for n in list(data.get("notes", []))],
+            sections=[BlueprintSection.from_dict(dict(s)) for s in list(data.get("sections", []))],  # type: ignore[arg-type]
+            notch_depth_mm=float(notch_depth) if notch_depth is not None else None,  # type: ignore[arg-type]
+            not_understood=str(data.get("not_understood", "")),
         )
 
 
@@ -353,6 +424,9 @@ class DrawingBlueprint:
     missing_dimensions: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     schema_version: str = BLUEPRINT_SCHEMA_VERSION
+    quantity: int = 1  # how many of this part to make ("x4" on the sheet)
+    other_parts: list[DrawingBlueprint] = field(default_factory=list)  # separate parts drawn on the same sheet
+    solid: SolidReading | None = None  # what the local AI took the object for; ``None`` if it was not asked
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -367,6 +441,9 @@ class DrawingBlueprint:
             "conflicts": [c.to_dict() for c in self.conflicts],
             "missing_dimensions": list(self.missing_dimensions),
             "warnings": list(self.warnings),
+            "quantity": int(self.quantity),
+            "other_parts": [p.to_dict() for p in self.other_parts],
+            "solid": self.solid.to_dict() if self.solid is not None else None,
         }
 
     @classmethod
@@ -384,6 +461,9 @@ class DrawingBlueprint:
             missing_dimensions=[str(m) for m in list(data.get("missing_dimensions", []))],
             warnings=[str(w) for w in list(data.get("warnings", []))],
             schema_version=str(data.get("schema_version", BLUEPRINT_SCHEMA_VERSION)),
+            quantity=max(1, int(data.get("quantity", 1))),  # type: ignore[call-overload]
+            other_parts=[cls.from_dict(dict(p)) for p in list(data.get("other_parts", []))],  # type: ignore[arg-type]
+            solid=SolidReading.from_dict(dict(data["solid"])) if data.get("solid") else None,  # type: ignore[call-overload]
         )
 
     def to_json(self, indent: int = 2) -> str:
@@ -399,7 +479,9 @@ class DrawingBlueprint:
     def save(self, path: str | Path) -> Path:
         dest = Path(path)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        dest.write_text(self.to_json(indent=2), encoding="utf-8")
+        text = self.to_json(indent=2)
+        with replacing(dest) as part:
+            part.write_text(text, encoding="utf-8")
         return dest
 
     @classmethod
@@ -432,13 +514,58 @@ def _dim_matches_local_axis(view_role: str, local_axis: str, dim: BlueprintDimen
     return dim.kind == "height"
 
 
+def _resize_mitered_board(view: BlueprintView, local_axis: str, target_mm: float) -> None:
+    """A board stays cut at 45 degrees whatever its size, so its short edge follows from length and width."""
+    profile = view.profile
+    if local_axis == "x":
+        profile.width_mm = float(target_mm)
+    else:
+        profile.height_mm = float(target_mm)
+    profile.vertices_mm = mitered_board_vertices_mm(profile.width_mm, profile.height_mm)
+    short_mm = profile.width_mm - profile.height_mm
+    for dim in view.dimensions:
+        if SHORT_EDGE in dim.target_ids and abs(dim.value_mm - short_mm) > 1e-3:
+            dim.value = round(Length.from_mm(short_mm).to(dim.unit), 4)
+            dim.raw_text = f"{dim.value:g} {dim.unit.value}"
+            dim.provenance = "inferred"
+            dim.check_value = dim.needs_review = False
+            dim.note = "Follows from the long edge and the width"
+
+
+def _resize_circle(view: BlueprintView, diameter_mm: float) -> None:
+    """A round part has one size: width, height and radius change together, whichever of them was given."""
+    profile = view.profile
+    scale = diameter_mm / profile.width_mm if profile.width_mm > 1e-6 else 1.0
+    profile.width_mm = profile.height_mm = float(diameter_mm)
+    profile.radius_mm = 0.5 * float(diameter_mm)
+    profile.vertices_mm = [(x * scale, y * scale) for x, y in profile.vertices_mm]
+    if profile.center_mm is not None:
+        profile.center_mm = (profile.center_mm[0] * scale, profile.center_mm[1] * scale)
+    for feat in view.features:
+        feat.center_mm = (feat.center_mm[0] * scale, feat.center_mm[1] * scale)
+    for dim in view.dimensions:
+        if dim.kind in ("width", "height", "depth") and _is_profile_dimension(dim) and abs(dim.value_mm - diameter_mm) > 1e-3:
+            dim.value = round(Length.from_mm(diameter_mm).to(dim.unit), 6)
+            dim.raw_text = f"{dim.value:g} {dim.unit.value}"
+            dim.provenance = "propagated"
+            dim.check_value = dim.needs_review = False
+            dim.note = "A round part has one size"
+
+
 def _scale_view_axis(view: BlueprintView, local_axis: str, target_mm: float) -> None:
     """Proportionally scale a view's profile and feature centers along ``'x'`` or ``'y'``."""
     if target_mm <= 1e-6:
         return
+    if view.profile.shape == "mitered_board":
+        _resize_mitered_board(view, local_axis, target_mm)
+        return
+    if view.profile.shape == "circle":
+        _resize_circle(view, target_mm)
+        return
     if local_axis == "x":
         cur = float(view.profile.width_mm)
         scale = (target_mm / cur) if cur > 1e-6 else 1.0
+        _resize_sections(view, target_mm)
         view.profile.width_mm = float(target_mm)
         if view.profile.vertices_mm:
             view.profile.vertices_mm = [(x * scale, y) for x, y in view.profile.vertices_mm]
@@ -448,6 +575,7 @@ def _scale_view_axis(view: BlueprintView, local_axis: str, target_mm: float) -> 
             view.profile.center_mm = (view.profile.center_mm[0] * scale, view.profile.center_mm[1])
         for feat in view.features:
             feat.center_mm = (feat.center_mm[0] * scale, feat.center_mm[1])
+        _scale_openings(view, "x", scale)
     else:
         cur = float(view.profile.height_mm)
         scale = (target_mm / cur) if cur > 1e-6 else 1.0
@@ -460,6 +588,81 @@ def _scale_view_axis(view: BlueprintView, local_axis: str, target_mm: float) -> 
             view.profile.center_mm = (view.profile.center_mm[0], view.profile.center_mm[1] * scale)
         for feat in view.features:
             feat.center_mm = (feat.center_mm[0], feat.center_mm[1] * scale)
+        _scale_openings(view, "y", scale)
+
+
+def _scale_openings(view: BlueprintView, local_axis: str, scale: float) -> None:
+    """The openings of a frame grow with it: their sizes were taken from the same drawing."""
+    word = "width" if local_axis == "x" else "height"
+    for dim in view.dimensions:
+        if dim.kind != "length" or not any(t.endswith(f", {word}") for t in dim.target_ids):
+            continue
+        for feat in view.features:
+            if feat.kind == "rect_cutout" and f"{feat.id.replace('_', ' ')}, {word}" in dim.target_ids:
+                setattr(feat, f"{word}_mm", float(getattr(feat, f"{word}_mm") or 0.0) * scale)
+        if abs(scale - 1.0) > 1e-6:
+            dim.value = round(dim.value * scale, 4)
+            dim.raw_text = f"{dim.value:g} {dim.unit.value}"
+            if dim.provenance == "written":
+                dim.check_value = dim.needs_review = True
+                dim.note = "Was written on the sketch, but changed with the overall size: check it"
+            dim.provenance = "inferred"
+
+
+def _place_sections(view: BlueprintView, sizes: Sequence[float]) -> None:
+    """Give the sections new sizes, left to right, and bring their dimensions in line."""
+    at = 0.0
+    for section, size in zip(view.sections, sizes):
+        section.start_mm, section.end_mm = at, at + size
+        at += size
+    for dim, section in zip((d for d in view.dimensions if d.kind == "section"), view.sections):
+        if abs(dim.value_mm - section.size_mm) > 1e-3:
+            dim.value = round(Length.from_mm(section.size_mm).to(dim.unit), 4)
+            dim.raw_text = f"{dim.value:g} {dim.unit.value}"
+            dim.provenance = "inferred"
+            dim.note = "Changed to keep the overall length"
+
+
+def _give_section(view: BlueprintView, keep: int | None) -> int | None:
+    """The section that takes up a change in length: the longest plain one that the user did not type."""
+    dims = [d for d in view.dimensions if d.kind == "section"]
+    typed = {i for i, d in enumerate(dims) if d.provenance == "user_edited"}
+    others = [i for i in range(len(view.sections)) if i != keep]
+    return max(
+        others,
+        key=lambda i: (i not in typed, not view.sections[i].notched, view.sections[i].size_mm),
+        default=None,
+    )
+
+
+def _resize_sections(view: BlueprintView, length_mm: float) -> None:
+    if not view.sections:
+        return
+    sizes = [s.size_mm for s in view.sections]
+    change = length_mm - sum(sizes)
+    give = _give_section(view, None)
+    if give is not None and sizes[give] + change > 0.0:
+        sizes[give] += change
+    else:
+        sizes = [s * length_mm / sum(sizes) for s in sizes]
+    _place_sections(view, sizes)
+
+
+def set_section_size(view: BlueprintView, index: int, size_mm: float) -> bool:
+    """Set one section's size; the overall length stays, so the longest other plain section gives or takes the rest.
+
+    Returns False, changing nothing, when there is no room for that size.
+    """
+    if not 0 <= index < len(view.sections) or size_mm <= 0.0:
+        return False
+    sizes = [s.size_mm for s in view.sections]
+    give = _give_section(view, index)
+    if give is None or sizes[give] - (size_mm - sizes[index]) <= 0.0:
+        return False
+    sizes[give] -= size_mm - sizes[index]
+    sizes[index] = size_mm
+    _place_sections(view, sizes)
+    return True
 
 
 def _next_dim_id(view: BlueprintView, prefix: str) -> str:
@@ -575,7 +778,7 @@ def reconcile_multiview_dimensions(
                 )
 
         if global_axis == "overall_height" and (
-            bp.part_thickness_mm is None or bp.thickness_provenance == "inferred"
+            bp.part_thickness_mm is None or bp.thickness_provenance in ("inferred", "propagated")
         ):
             bp.part_thickness_mm = consensus_mm
             bp.thickness_provenance = "propagated"
@@ -633,6 +836,16 @@ def verify_blueprint_geometry(
                 )
             )
             continue
+
+        if view.profile.shape == "mitered_board" and w <= h:
+            findings.append(
+                BlueprintConflict(
+                    code="board_too_short",
+                    severity="error",
+                    message="The board is not longer than it is wide, so nothing is left of its short edge. Check both sizes.",
+                    view_ids=[view.id],
+                )
+            )
 
         if view.id in ratios and ratios[view.id] > 1e-6:
             drawn_ar = float(ratios[view.id])
@@ -694,7 +907,8 @@ def verify_blueprint_geometry(
                     )
                 )
             else:
-                safe_min = max(1.5, 0.25 * min(2.0 * rx, 2.0 * ry))
+                # The boards around an opening are narrow on purpose
+                safe_min = 1.5 if feat.kind == "rect_cutout" else max(1.5, 0.25 * min(2.0 * rx, 2.0 * ry))
                 if min_margin < safe_min:
                     findings.append(
                         BlueprintConflict(
@@ -756,13 +970,249 @@ def verify_blueprint_geometry(
                 )
                 _append_unique(blueprint.missing_dimensions, msg)
 
-    if blueprint.part_thickness_mm is None:
+    for view in blueprint.views:
+        words = [
+            word
+            for word, axis in (("width", "x"), ("height", "y"))
+            if not view.sections
+            and any(d.provenance == "inferred" and d.needs_review and _dim_matches_local_axis(view.role, axis, d) for d in view.dimensions)
+        ]
+        if words:
+            where = f" ({view.role} view)" if len(blueprint.views) > 1 else ""
+            _append_unique(blueprint.missing_dimensions, _MISSING_OVERALL_NOTE + " and ".join(words) + where + ".")
+        if view.sections and any(d.kind == "height" and d.provenance == "inferred" for d in view.dimensions):
+            _append_unique(blueprint.missing_dimensions, _MISSING_HEIGHT_NOTE)
+        if not view.notches:
+            continue
+        if view.notch_depth_mm is None:
+            _append_unique(blueprint.missing_dimensions, _MISSING_NOTCH_NOTE)
+        elif blueprint.part_thickness_mm is not None and view.notch_depth_mm >= blueprint.part_thickness_mm:
+            findings.append(
+                BlueprintConflict(
+                    code="notch_too_deep",
+                    severity="error",
+                    message="The notch depth must be less than the part thickness, or the part falls into pieces.",
+                    view_ids=[view.id],
+                )
+            )
+
+    thickness = blueprint.part_thickness_mm
+    if thickness is None:
         _append_unique(
             blueprint.missing_dimensions,
-            "Part thickness / extrusion depth was not found on the drawing.",
+            _MISSING_THICKNESS_NOTE,
         )
+    elif len(blueprint.views) > 1:
+        # The 3D build extrudes by the part thickness, so say so when a side view states another height.
+        for view in blueprint.views:
+            mapping = _ORTHO_AXIS_MAP.get(view.role)
+            if mapping is None or mapping[1] != "overall_height":
+                continue
+            stated = next(
+                (
+                    d
+                    for d in view.dimensions
+                    if d.provenance in _AUTHORITATIVE_PROVENANCE and _dim_matches_local_axis(view.role, "y", d)
+                ),
+                None,
+            )
+            if stated is None or abs(stated.value_mm - thickness) <= max(0.5, 0.02 * max(stated.value_mm, thickness)):
+                continue
+            findings.append(
+                BlueprintConflict(
+                    code="thickness_height_mismatch",
+                    severity="warning",
+                    message=(
+                        f"Part thickness ({thickness:g} mm) differs from the height written in view "
+                        f"'{view.id}' ({stated.value_mm:g} mm). The 3D build uses the part thickness."
+                    ),
+                    view_ids=[view.id],
+                    dimension_ids=[stated.id],
+                )
+            )
 
     return findings
+
+
+# Conflict codes that flag their dimensions with ``check_value`` when they are raised.
+_DIMENSION_FLAGGING_CODES = frozenset({"cross_view_mismatch", "aspect_ratio_mismatch"})
+
+
+def recheck_blueprint_after_edit(
+    blueprint: DrawingBlueprint,
+    edited_dimension_ids: Sequence[str] = (),
+) -> DrawingBlueprint:
+    """Return a copy of ``blueprint`` with every check re-run after the user edited a value.
+
+    A cross-view mismatch flags its dimensions ``check_value=True``, and ``reconcile_multiview_dimensions``
+    ignores flagged dimensions. Those flags are therefore lifted first, so that a disagreement which is
+    still there is found again (instead of being hidden or overwritten) and a repaired one goes away.
+    An ``aspect_ratio_mismatch`` needs the photo to be re-measured, so it is kept until the user edits one
+    of the dimensions it names.
+    """
+    bp = copy.deepcopy(blueprint)
+    edited = set(edited_dimension_ids)
+    kept_aspect = [
+        c for c in bp.conflicts if c.code == "aspect_ratio_mismatch" and edited.isdisjoint(c.dimension_ids)
+    ]
+    flagged_ids = {did for c in bp.conflicts if c.code in _DIMENSION_FLAGGING_CODES for did in c.dimension_ids}
+    for view in bp.views:
+        for dim in view.dimensions:
+            if dim.id in flagged_ids:
+                dim.check_value = False
+                dim.needs_review = dim.provenance != "user_edited" and dim.confidence < 0.80
+
+    if len(bp.views) > 1:
+        bp = reconcile_multiview_dimensions(bp)
+    cross = [c for c in bp.conflicts if c.code == "cross_view_mismatch"]
+
+    aspect_ids = {did for c in kept_aspect for did in c.dimension_ids}
+    for view in bp.views:
+        for dim in view.dimensions:
+            if dim.id in aspect_ids:
+                dim.check_value = True
+                dim.needs_review = True
+
+    if bp.part_thickness_mm is not None:
+        bp.missing_dimensions = [m for m in bp.missing_dimensions if m != _MISSING_THICKNESS_NOTE]
+    # Added again by the check below while they still hold
+    bp.missing_dimensions = [
+        m
+        for m in bp.missing_dimensions
+        if m not in (_MISSING_NOTCH_NOTE, _MISSING_HEIGHT_NOTE) and not m.startswith(_MISSING_OVERALL_NOTE)
+    ]
+    bp.conflicts = cross + kept_aspect + verify_blueprint_geometry(bp)
+    return bp
+
+
+# ---------------------------------------------------------------------------
+# May this be built? Never from a shape that was not understood, never from a size nobody gave
+# ---------------------------------------------------------------------------
+
+_SAME_FACE = {"top": "bottom", "bottom": "top", "front": "back", "back": "front", "left": "right", "right": "left"}
+
+
+@dataclass(frozen=True, slots=True)
+class MissingSize:
+    """A size that is neither written on the sketch nor typed by the user."""
+
+    what: str
+    dimension_id: str = ""  # the dimension that holds the estimate; empty for the thickness
+
+
+def primary_view(blueprint: DrawingBlueprint) -> BlueprintView:
+    """The view whose outline is extruded to the part."""
+    for role in ("single_2_5d", "top", "front"):
+        found = next((v for v in blueprint.views if v.role == role), None)
+        if found is not None:
+            return found
+    return blueprint.views[0]
+
+
+def not_understood_reason(blueprint: DrawingBlueprint) -> str:
+    """Why no part can be made of this drawing, whatever sizes are typed; empty if it was understood."""
+    if not blueprint.views:
+        return "Nothing was found on it."
+    reason = next((v.not_understood for v in blueprint.views if v.not_understood), "")
+    if reason:
+        return reason
+    main = primary_view(blueprint)
+    if min(main.profile.width_mm, main.profile.height_mm) <= 0.0:
+        return "No closed outline was found."
+    for view in blueprint.views:
+        if view is main or view.role == _SAME_FACE.get(main.role):
+            continue
+        if view.features or view.profile.shape not in ("rectangle", "rounded_rectangle"):
+            return f"Its {view.role} view shows that the part is not flat."  # a plate is a plain strip from the side
+    return "" if _views_line_up(blueprint) else "Its views do not fit together as the views of one flat part."
+
+
+def _views_line_up(blueprint: DrawingBlueprint) -> bool:
+    """Views on one sheet share a scale, so a side they have in common is drawn about equally long in each of them."""
+    drawn: dict[tuple[str, str], list[int]] = {}
+    for view in blueprint.views:
+        for axis, px in zip(_ORTHO_AXIS_MAP.get(view.role, ()), view.source_bbox_px[2:]):
+            if px > 0:
+                drawn.setdefault((view.source_image_path, axis), []).append(px)
+    return all(max(sizes) <= 1.6 * min(sizes) for sizes in drawn.values())
+
+
+def missing_sizes(blueprint: DrawingBlueprint) -> list[MissingSize]:
+    """The sizes that have to be typed before the part can be built.
+
+    Ask this of the drawing as it was read and edited, not of a drawing version: versions round estimates, which then
+    look like chosen sizes. Hole positions and the steps of an outline are measured from the drawing and only reported.
+    """
+    if not blueprint.views:
+        return []
+    view = primary_view(blueprint)
+    # Both sizes are written, but the drawing is out of proportion: that is a warning, the numbers stand
+    out_of_proportion = {i for c in blueprint.conflicts if c.code == "aspect_ratio_mismatch" for i in c.dimension_ids}
+
+    def given(dim: BlueprintDimension, used_mm: float) -> bool:
+        if dim.provenance == "inferred" and dim.needs_review:
+            return False
+        if abs(dim.value_mm - used_mm) > max(0.05, 0.01 * used_mm):
+            return False  # doubtful, so the drawing was made with another size
+        return not dim.check_value or dim.id in out_of_proportion
+
+    missing: list[MissingSize] = []
+    for what, axis, used_mm in (
+        ("overall width", "x", view.profile.width_mm),
+        ("overall height", "y", view.profile.height_mm),
+    ):
+        dims = [d for d in view.dimensions if _dim_matches_local_axis(view.role, axis, d)]
+        if not any(given(d, used_mm) for d in dims):
+            missing.append(MissingSize(what, dims[0].id if dims else ""))
+    for feat in view.features:
+        if feat.kind not in ("hole", "circle_boss"):
+            continue
+        dims = [d for d in view.dimensions if d.kind == "diameter" and feat.id in d.target_ids]
+        if not any(given(d, float(feat.diameter_mm or 0.0)) for d in dims):
+            missing.append(MissingSize("hole diameter", dims[0].id if dims else ""))
+    for dim in view.dimensions:
+        if dim.kind == "section" and dim.provenance == "inferred" and dim.needs_review:
+            missing.append(MissingSize("section size", dim.id))
+    height_only = view.role in ("front", "back", "left", "right") and blueprint.thickness_provenance == "propagated"
+    if not blueprint.part_thickness_mm or blueprint.part_thickness_mm <= 0.0 or height_only:
+        missing.append(MissingSize("thickness"))
+    return missing
+
+
+def reasons_not_to_build(blueprint: DrawingBlueprint) -> list[str]:
+    """Empty if a part may be built from ``blueprint``."""
+    reason = not_understood_reason(blueprint)
+    if reason:
+        return [reason]
+    if overlapping_holes(blueprint):
+        return ["Two holes overlap."]
+    return [f"The {what} is not known." for what in dict.fromkeys(m.what for m in missing_sizes(blueprint))]
+
+
+def overlapping_holes(blueprint: DrawingBlueprint) -> bool:
+    """Two holes of the outline that is built cross each other: one outline cannot have both."""
+    holes = [f for f in primary_view(blueprint).features if f.kind == "hole" and f.diameter_mm]
+    return any(
+        abs(a.diameter_mm - b.diameter_mm) / 2 < math.dist(a.center_mm, b.center_mm) < (a.diameter_mm + b.diameter_mm) / 2 - 1e-6  # type: ignore[operator]
+        for a, b in combinations(holes, 2)
+    )
+
+
+def measured_from_drawing(blueprint: DrawingBlueprint) -> list[str]:
+    """What is not written and cannot be typed yet, so it is taken from the drawing at the scale of the given sizes."""
+    found = []
+    if any(c.code == "unwritten_dimension" for c in blueprint.conflicts):
+        found.append("hole positions")
+    if STEPS_FROM_DRAWING_NOTE in blueprint.warnings:
+        found.append("step sizes")
+    return found
+
+
+def set_view_overall_size(view: BlueprintView, local_axis: str, target_mm: float) -> None:
+    """Resize a view along ``"x"`` or ``"y"``; the outline and the feature centers scale together."""
+    if local_axis not in ("x", "y"):
+        raise ValueError(f"local_axis must be 'x' or 'y', got {local_axis!r}")
+    _scale_view_axis(view, local_axis, target_mm)
 
 
 # ---------------------------------------------------------------------------
@@ -1058,7 +1508,8 @@ def blueprint_view_to_ingest_result(
                 if prim_id is not None and prim_id.startswith("circle_"):
                     bindings.append(DimensionBinding(dim.id, prim_id, "diameter", name=f"dia_{tid}"))
 
-    depth_mm = float(part_thickness_mm) if (part_thickness_mm is not None and part_thickness_mm > 0.0) else 10.0
+    # 0 = not known: enough to show the drawing, and refused by ``ingest_to_part_document``
+    depth_mm = float(part_thickness_mm) if (part_thickness_mm is not None and part_thickness_mm > 0.0) else 0.0
     cfg = VectorizationConfig(extrude_depth_mm=depth_mm)
     return IngestResult(
         lines=lines,

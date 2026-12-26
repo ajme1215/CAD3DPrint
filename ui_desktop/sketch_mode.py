@@ -12,21 +12,19 @@ undo) and ``cad_core.sketch.tool_state`` (tools, snapping). This module only dra
   dimension table, and Finish / Cancel buttons.
 * ``HudWidget``: the floating typed-value box next to the cursor (never takes focus; the window forwards
   keys to ``SketchToolState``). ``InlineValueEditor``: the in-place dimension value editor.
-* ``SKETCH_SHORTCUTS`` / ``ShortcutsDialog``: the keyboard cheat sheet (Help menu).
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import math
 
 import numpy as np
 import vtkmodules.vtkRenderingFreeType  # noqa: F401  (text rendering for dimension labels)
-from PySide6.QtCore import QPoint, Qt, Signal
+from PySide6.QtCore import QEvent, QObject, QPoint, Qt, Signal
 from PySide6.QtGui import QKeyEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
-    QDialog,
-    QDialogButtonBox,
     QFrame,
     QGridLayout,
     QHBoxLayout,
@@ -56,8 +54,11 @@ from cad_core.sketch.constraints import (
 )
 from cad_core.sketch.editor import SketchEditSession, constraint_references, dimension_value, entity_polyline
 from cad_core.sketch.tool_state import HudView, PreviewState
+from cad_core.modeling.sizes import plain_dimension_name
 from cad_core.units import DocumentUnits, Length, MM_PER_INCH, Unit
-from ui_desktop.viewport import fill_polyline_polydata
+from ui_desktop.viewport import fill_polyline_polydata, fill_triangles_polydata
+from ui_desktop.theme import main_button
+from ui_desktop.window_layout import scrolling
 
 COLOR_CONSTRAINED = (0.40, 0.80, 0.45)
 COLOR_FREE = (0.35, 0.78, 1.00)
@@ -163,6 +164,19 @@ class _LineLayer:
         self._renderer.RemoveActor(self.actor)
 
 
+class _FillLayer(_LineLayer):
+    """Closed areas, filled see-through."""
+
+    def __init__(self, renderer: vtkRenderer, color: tuple[float, float, float], opacity: float) -> None:
+        super().__init__(renderer, color, 1.0, offset=-2)
+        self.actor.GetProperty().SetOpacity(opacity)
+
+    def fill(self, triangles: np.ndarray | None) -> None:
+        shown = triangles is not None and len(triangles) > 0
+        fill_triangles_polydata(self.poly, triangles if shown else np.zeros((0, 3, 3)))
+        self.actor.SetVisibility(1 if shown else 0)
+
+
 class SketchOverlay:
     """VTK actors that draw a ``SketchEditSession`` on its plane in the 3D viewport."""
 
@@ -173,6 +187,8 @@ class SketchOverlay:
         self._renderer = top
         self.grid = _LineLayer(renderer, COLOR_GRID, 1.0, offset=-1)
         self.grid.actor.GetProperty().SetOpacity(0.55)
+        self.area = _FillLayer(top, COLOR_SELECTED, 0.28)
+        self.hover_area = _FillLayer(top, COLOR_HOVER, 0.30)
         self.construction = _LineLayer(top, COLOR_CONSTRUCTION, 1.2)
         self.free = _LineLayer(top, COLOR_FREE, 2.4, point_size=7.0)
         self.constrained = _LineLayer(top, COLOR_CONSTRAINED, 2.4, point_size=7.0)
@@ -378,7 +394,7 @@ class SketchOverlay:
 
     def clear(self) -> None:
         for layer in (
-            self.grid, self.construction, self.free, self.constrained, self.hover, self.selected, self.preview,
+            self.grid, self.area, self.hover_area, self.construction, self.free, self.constrained, self.hover, self.selected, self.preview,
             self.marker, self.guides, self.window, self.conflict, self.sel_points,
         ):
             layer.set([])
@@ -397,6 +413,15 @@ class SketchOverlay:
         self._plane = None
 
 
+NOTHING_YET = "Nothing drawn yet"
+FULLY_SET = "Fully set: nothing can move"
+
+
+def free_text(count: int) -> str:
+    """How many sizes and positions of the sketch are still open."""
+    return FULLY_SET if count == 0 else f"Still free: {count} size{'' if count == 1 else 's'} or position{'' if count == 1 else 's'}"
+
+
 class SketchPanel(QWidget):
     """Right-dock panel shown while sketching."""
 
@@ -407,32 +432,36 @@ class SketchPanel(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(6, 6, 6, 6)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 6)
+        inside = QWidget(self)
+        outer.addWidget(scrolling(inside), 1)  # the buttons below stay in sight
+        layout = QVBoxLayout(inside)
+        layout.setContentsMargins(6, 6, 6, 0)
         self.title_label = QLabel("<b>Sketch</b>", self)
         layout.addWidget(self.title_label)
         self.plane_label = QLabel("", self)
-        self.plane_label.setStyleSheet("color:#9AA5B1;")
+        self.plane_label.setStyleSheet("color:#A3AEBD;")
         layout.addWidget(self.plane_label)
-        self.dof_label = QLabel("DOF remaining: 0", self)
+        self.dof_label = QLabel(NOTHING_YET, self)
         self.dof_label.setStyleSheet("font-size:11pt; font-weight:600;")
         layout.addWidget(self.dof_label)
         self.status_label = QLabel("", self)
         self.status_label.setWordWrap(True)
         layout.addWidget(self.status_label)
         legend = QLabel(
-            "<span style='color:#66CC73;'>&#9632; fully constrained</span> &nbsp; "
-            "<span style='color:#59C7FF;'>&#9632; under-constrained</span> &nbsp; "
-            "<span style='color:#8C94A3;'>&#9632; construction</span>",
+            "<span style='color:#6CCB7F;'>&#9632; fixed</span> &nbsp; "
+            "<span style='color:#59C7FF;'>&#9632; can still move</span> &nbsp; "
+            "<span style='color:#8C94A3;'>&#9632; helper line</span>",
             self,
         )
         layout.addWidget(legend)
         self.prompt_label = QLabel("", self)
         self.prompt_label.setWordWrap(True)
-        self.prompt_label.setStyleSheet("color:#E8D58A;")
+        self.prompt_label.setStyleSheet("color:#A3AEBD;")
         layout.addWidget(self.prompt_label)
 
-        layout.addWidget(QLabel("Dimensions (edit a value to drive the sketch):", self))
+        layout.addWidget(QLabel("Dimensions (type a value to change the sketch):", self))
         self.table = QTableWidget(0, 3, self)
         self.table.setHorizontalHeaderLabels(["Name", "Type", "Value"])
         self.table.verticalHeader().setVisible(False)
@@ -440,14 +469,18 @@ class SketchPanel(QWidget):
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.table.itemChanged.connect(self._on_item_changed)
+        self.table.setMinimumHeight(110)
         layout.addWidget(self.table, 1)
 
+        layout = QVBoxLayout()
+        layout.setContentsMargins(6, 0, 6, 0)
+        outer.addLayout(layout)
         self.btn_delete_dim = QPushButton("Delete Dimension", self)
         self.btn_delete_dim.clicked.connect(self._on_delete_dim)
         layout.addWidget(self.btn_delete_dim)
 
         row = QHBoxLayout()
-        self.btn_finish = QPushButton("Finish Sketch", self)
+        self.btn_finish = main_button(QPushButton("Finish Sketch", self))
         self.btn_finish.clicked.connect(self.finish_requested.emit)
         self.btn_cancel = QPushButton("Cancel Sketch", self)
         self.btn_cancel.clicked.connect(self.cancel_requested.emit)
@@ -457,14 +490,17 @@ class SketchPanel(QWidget):
         self._units = DocumentUnits()
         self._loading = False
 
-    def refresh(self, session: SketchEditSession, units: DocumentUnits, *, title: str, status: str = "") -> None:
+    def refresh(
+        self, session: SketchEditSession, units: DocumentUnits, *, title: str, status: str = "", formulas: Mapping[str, str] | None = None
+    ) -> None:
         self._units = units
         dof = session.dof_analysis()
         self.title_label.setText(f"<b>{title}</b>")
-        self.plane_label.setText(f"Plane: {session.plane.name}")
-        self.dof_label.setText(f"DOF remaining: {dof.dof}")
+        self.plane_label.setText("On a face of the part" if session.plane.name.startswith("Face ") else f"Plane: {session.plane.name}")
+        empty = not session.sketch.entities
+        self.dof_label.setText(NOTHING_YET if empty else free_text(dof.dof))
         self.dof_label.setStyleSheet(
-            "font-size:11pt; font-weight:600; color:%s;" % ("#66CC73" if dof.dof == 0 else "#59C7FF")
+            "font-size:11pt; font-weight:600; color:%s;" % ("#A3AEBD" if empty else "#6CCB7F" if dof.dof == 0 else "#59C7FF")
         )
         if status:
             self.status_label.setText(status)
@@ -473,7 +509,10 @@ class SketchPanel(QWidget):
             dims = session.all_dimensions()
             self.table.setRowCount(len(dims))
             for r, c in enumerate(dims):
-                name_it = QTableWidgetItem(getattr(c, "name", None) or c.id)
+                formula = (formulas or {}).get(c.id, "")
+                name_it = QTableWidgetItem((getattr(c, "name", None) or plain_dimension_name(c, session.plane)) + (f" = {formula}" if formula else ""))
+                if formula:
+                    name_it.setToolTip(f"Follows {formula}. A number typed here ends the formula; change it in the Sizes panel")
                 name_it.setFlags(name_it.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 name_it.setData(Qt.ItemDataRole.UserRole, c.id)
                 kind_it = QTableWidgetItem(dimension_kind_label(c))
@@ -493,7 +532,7 @@ class SketchPanel(QWidget):
             self._loading = False
 
     def set_status_error(self, error: bool) -> None:
-        self.status_label.setStyleSheet("color:#EF5350; font-weight:600;" if error else "")
+        self.status_label.setStyleSheet("color:#F0706A; font-weight:600;" if error else "")
 
     def set_prompt(self, text: str) -> None:
         self.prompt_label.setText(text)
@@ -539,10 +578,18 @@ class HudWidget(QFrame):
     """Floating box near the cursor with the active draw step's fields (e.g. ``L 25`` / ``A 30``).
 
     Typed (locked) values are bright, live measurements dim; the active field is outlined. It never takes
-    focus or mouse input -- the main window forwards key presses to ``SketchToolState.hud_*``."""
+    focus or mouse input -- the main window forwards key presses to ``SketchToolState.hud_*``.
+
+    The whole box stays inside the parent and off the point it belongs to: below and to the right of it, or on the
+    other side where there is no room."""
+
+    GAP = 18  # pixels between the point and the box: clear of the mouse arrow
+    MARGIN = 4  # pixels to the border of the parent
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
+        self._point = QPoint()
+        parent.installEventFilter(self)  # a smaller window must not cut the box off
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setStyleSheet(
@@ -583,14 +630,30 @@ class HudWidget(QFrame):
         self.texts = view.texts
         self.labels = view.labels
         self.adjustSize()
-        parent = self.parentWidget()
-        x, y = pos.x() + 18, pos.y() + 18
-        if parent is not None:
-            x = min(x, max(0, parent.width() - self.width() - 4))
-            y = min(y, max(0, parent.height() - self.height() - 4))
-        self.move(x, y)
+        self._point = pos
+        self._place()
         self.show()
         self.raise_()
+
+    def _place(self) -> None:
+        parent = self.parentWidget()
+        self.move(
+            self._beside(self._point.x(), self.width(), parent.width()),
+            self._beside(self._point.y(), self.height(), parent.height()),
+        )
+
+    def _beside(self, at: int, size: int, room: int) -> int:
+        """Where the box starts along one axis: after the point, else before it, else as far as the border allows."""
+        last = room - size - self.MARGIN
+        for start in (at + self.GAP, at - self.GAP - size):
+            if self.MARGIN <= start <= last:
+                return start
+        return max(self.MARGIN, min(at + self.GAP, last))
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        if event.type() == QEvent.Type.Resize and self.isVisible():
+            self._place()
+        return super().eventFilter(watched, event)
 
 
 class InlineValueEditor(QLineEdit):
@@ -640,58 +703,3 @@ class InlineValueEditor(QLineEdit):
             ev.accept()
             return
         super().keyPressEvent(ev)
-
-
-# (key, action) rows of Help > Keyboard Shortcuts; single keys work while sketching
-SKETCH_SHORTCUTS: tuple[tuple[str, str], ...] = (
-    ("L", "Line"),
-    ("P", "Polyline (chained lines)"),
-    ("A", "3-point arc; in a polyline: toggle line / tangent arc"),
-    ("R", "Rectangle"),
-    ("C", "Circle"),
-    ("T", "Trim (click the piece to remove)"),
-    ("O", "Offset (type the distance, click the side)"),
-    ("D", "Dimension (Shift+click two lines = angle)"),
-    ("X", "Toggle construction on the selection"),
-    ("N", "Look At: view straight down onto the sketch plane"),
-    ("+ / - or wheel", "Polygon: more / fewer sides (3-64) while placing it"),
-    ("Right-drag / middle-drag", "Pan (the sketch view stays square to the plane); wheel zooms"),
-    ("Esc", "Cancel the shape in progress, then back to Select"),
-    ("Delete", "Delete the selected geometry / constraints"),
-    ("0-9 . - /", "Type a value into the HUD while drawing (e.g. 25, 1/2)"),
-    ("Tab / Shift+Tab", "Next / previous HUD field"),
-    ("Enter", "Place the point with the typed values; finish a spline / end a polyline"),
-    ("Shift", "Force horizontal / vertical from the previous point"),
-    ("Ctrl", "Hold: no snapping (raw cursor); Ctrl+click: add to selection"),
-    ("Drag (Select)", "On geometry: drag it (constraints stay solved); on empty space: window select"),
-    ("Window select", "Left-to-right: entities fully inside; right-to-left: anything crossing"),
-    ("Double-click a dimension", "Edit its value in place"),
-    ("Ctrl+Z / Ctrl+Y", "Undo / redo inside the sketch"),
-    ("Right-click", "Menu with only the constraints / dimensions that fit the selection"),
-    ("Constrain button", "With a selection: applied at once; without: pick the geometry (Enter applies, Esc ends)"),
-    ("F1", "This list (also: Shortcuts link on the command line)"),
-)
-
-
-class ShortcutsDialog(QDialog):
-    """Help > Keyboard Shortcuts: the sketching cheat sheet."""
-
-    def __init__(self, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        self.setWindowTitle("Keyboard Shortcuts")
-        layout = QVBoxLayout(self)
-        layout.addWidget(QLabel("<b>Sketch mode</b>", self))
-        self.table = QTableWidget(len(SKETCH_SHORTCUTS), 2, self)
-        self.table.setHorizontalHeaderLabels(["Key", "Action"])
-        self.table.verticalHeader().setVisible(False)
-        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        for r, (key, what) in enumerate(SKETCH_SHORTCUTS):
-            self.table.setItem(r, 0, QTableWidgetItem(key))
-            self.table.setItem(r, 1, QTableWidgetItem(what))
-        layout.addWidget(self.table)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close, self)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
-        self.resize(560, 520)

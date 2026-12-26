@@ -7,6 +7,9 @@ Handover log for the Base Drawing Studio & managed local-only VLM harness sessio
 - **Target platform:** Windows 11, Python 3.12 (`cadquery-ocp==7.9.3.1.1`, `vtk==9.6.2`, `PySide6`, `numpy`, `scipy`, `opencv-python`, local Tesseract OCR)
 - **Note on this environment:** Commands in this session ran on a remote Linux VM (Ubuntu 24.04) with a Linux `.venv` for `pytest` and headless Qt/Xvfb testing only.
 
+> **Update 2026-12-22 (later session):** §5 and §6 below are done or replaced. The AI rule now allows local AI in the whole
+> program, the drawing reader was rebuilt after a real-model test, and Phase D is tested. See `HANDOFF.md` §1.
+
 ---
 
 ## 1. Every User Request, in Order

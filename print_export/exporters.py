@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import datetime as dt
+import re
 import struct
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path
-from xml.sax.saxutils import escape
+from xml.sax.saxutils import escape, quoteattr
 
 import numpy as np
 from OCP.IFSelect import IFSelect_RetDone
@@ -15,6 +16,7 @@ from OCP.Interface import Interface_Static
 from OCP.STEPControl import STEPControl_AsIs, STEPControl_Writer
 from OCP.TopoDS import TopoDS_Shape
 
+from cad_core.files import replacing
 from cad_core.tessellation import PrintMesh, tessellate_shape
 from print_export.validator import MeshValidationReport, validate_mesh
 
@@ -67,6 +69,9 @@ _CONTENT_TYPES_XML = """<?xml version="1.0" encoding="UTF-8"?>
 </Types>
 """
 
+#: Characters an XML file must not hold, not even written another way
+_NOT_IN_XML = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]")
+
 _RELS_XML = """<?xml version="1.0" encoding="UTF-8"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>
@@ -92,6 +97,7 @@ def export_3mf(
     mesh, report = _resolve_print_mesh(shape_or_mesh, linear_deflection, angular_deflection_deg, validate)
     out_path = Path(path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    object_name = _NOT_IN_XML.sub("", object_name)
 
     meta: dict[str, str] = {
         "Application": "CAD3DPrint",
@@ -111,7 +117,7 @@ def export_3mf(
     lines.extend(
         [
             "  <resources>",
-            f'    <object id="1" name="{escape(object_name)}" type="model">',
+            f'    <object id="1" name={quoteattr(object_name)} type="model">',
             "      <mesh>",
             "        <vertices>",
         ]
@@ -140,7 +146,7 @@ def export_3mf(
     )
     model_xml = "\n".join(lines) + "\n"
 
-    with zipfile.ZipFile(out_path, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+    with replacing(out_path) as part, zipfile.ZipFile(part, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("[Content_Types].xml", _CONTENT_TYPES_XML)
         zf.writestr("_rels/.rels", _RELS_XML)
         zf.writestr("3D/3dmodel.model", model_xml.encode("utf-8"))
@@ -199,7 +205,7 @@ def export_stl(
         records["v2"] = v2
         records["attr"] = 0
 
-        with out_path.open("wb") as fp:
+        with replacing(out_path) as part, part.open("wb") as fp:
             fp.write(header)
             fp.write(struct.pack("<I", tri_count))
             fp.write(records.tobytes())
@@ -216,7 +222,8 @@ def export_stl(
                 "  endfacet\n"
             )
         chunks.append(f"endsolid {object_name}\n")
-        out_path.write_text("".join(chunks), encoding="ascii")
+        with replacing(out_path) as part:
+            part.write_text("".join(chunks), encoding="ascii")
 
     return ExportResult(
         path=out_path,
@@ -244,9 +251,10 @@ def export_step(
     status = writer.Transfer(shape, STEPControl_AsIs)
     if status != IFSelect_RetDone:
         raise RuntimeError(f"STEP transfer failed with status {status}")
-    write_status = writer.Write(str(out_path))
-    if write_status != IFSelect_RetDone:
-        raise RuntimeError(f"STEP write failed with status {write_status}")
+    with replacing(out_path) as part:
+        write_status = writer.Write(str(part))
+        if write_status != IFSelect_RetDone:
+            raise RuntimeError(f"STEP write failed with status {write_status}")
 
     return ExportResult(
         path=out_path,

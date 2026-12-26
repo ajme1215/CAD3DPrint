@@ -59,7 +59,7 @@ def test_new_sketch_on_xy_rectangle_circle_dimension_finish_and_json_round_trip(
     assert win.sketch_toolbar.isVisibleTo(win)
     assert not win.feature_tree.isEnabled() and not win._cmb_units.isEnabled()
     assert win.sketch_overlay.grid.line_count > 0
-    assert win.sketch_panel.dof_label.text() == "DOF remaining: 0"
+    assert win.sketch_panel.dof_label.text() == "Nothing drawn yet"
 
     # 2. Rectangle from the origin (snaps -> coincident) to (80.3, 50.2) (grid -> 80 x 50)
     _tool(win, "rectangle")
@@ -76,7 +76,7 @@ def test_new_sketch_on_xy_rectangle_circle_dimension_finish_and_json_round_trip(
     circles = [e for e in sk.entities.values() if isinstance(e, SketchCircle)]
     assert len(lines) == 4 and len(circles) == 1
     assert circles[0].radius == pytest.approx(5.0)
-    assert win.sketch_panel.dof_label.text() == "DOF remaining: 5"  # width, height, circle x/y/r
+    assert win.sketch_panel.dof_label.text() == "Still free: 5 sizes or positions"  # width, height, circle x/y/r
     assert win.sketch_overlay.entity_counts == (0, 5, 0)  # nothing fully constrained yet
 
     # 3. Dimension tool: bottom edge length, left edge length, circle diameter (values typed by the "user")
@@ -94,7 +94,7 @@ def test_new_sketch_on_xy_rectangle_circle_dimension_finish_and_json_round_trip(
     _click(win, 20.0, 30.0)
     assert [k for k, _ in asked] == ["line_length", "line_length", "diameter"]
     assert asked[0][1] == pytest.approx(80.0) and asked[2][1] == pytest.approx(10.0)
-    assert win.sketch_panel.dof_label.text() == "DOF remaining: 2"  # only the circle position is free
+    assert win.sketch_panel.dof_label.text() == "Still free: 2 sizes or positions"  # only the circle position is free
     assert win.sketch_overlay.entity_counts == (4, 1, 0)  # rectangle green, circle blue
     assert win.sketch_panel.table.rowCount() == 3
     assert win.sketch_overlay.label_texts[0] == "d1: 80.00 mm"

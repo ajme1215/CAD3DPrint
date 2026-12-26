@@ -111,6 +111,7 @@ def test_dialog_defaults_to_drive_and_edit_in_sketch_mode_opens_the_sketcher(img
     dlg._reset_history()
     dlg._set_generate_enabled(True)
     assert dlg._btn_edit_sketch.isEnabled()
+    dlg._spin_depth.setValue(20.0)  # the thickness is typed, it no longer starts at 10 mm
     dlg._on_edit_in_sketch_mode()
     assert dlg.wait_for_idle(timeout_ms=20000)
     doc = dlg.generated_document

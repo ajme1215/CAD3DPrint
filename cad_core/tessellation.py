@@ -61,7 +61,9 @@ def _weld_vertices(
         )
 
     inv_tol = 1.0 / weld_tol
-    quantized = np.round(vertices * inv_tol).astype(np.int64)
+    # The steps are moved by an odd amount: sizes in 1/64" lie exactly between two whole steps, and there the smallest
+    # rounding error would put two equal points on different steps and leave the seam open.
+    quantized = np.floor(vertices * inv_tol + 0.3183).astype(np.int64)
 
     key_to_new: dict[tuple[int, int, int], int] = {}
     old_to_new = np.empty(len(vertices), dtype=np.int32)

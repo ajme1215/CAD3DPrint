@@ -361,6 +361,23 @@ def test_detect_hardware_profile_mocked_nvidia_and_windows_amd():
     assert live.total_ram_mb >= 0
 
 
+def test_linux_amd_card_is_found_next_to_the_integrated_one(tmp_path: Path):
+    for card, vram_mb in (("card0", 512), ("card1", 24560)):
+        device = tmp_path / card / "device"
+        device.mkdir(parents=True)
+        (device / "mem_info_vram_total").write_text(f"{vram_mb * 1024 * 1024}\n", encoding="utf-8")
+    found = detect_hardware_profile(
+        run_cmd=lambda _cmd: None, platform_override="linux", ram_mb_override=61943, cores_override=16, drm_root=tmp_path
+    )
+    assert (found.gpu_vendor, found.gpu_vram_mb, found.has_dedicated_gpu) == ("amd", 24560, True)
+    assert recommend_model_tier(found)[1].id == "linux-vulkan-x64"
+
+    none = detect_hardware_profile(
+        run_cmd=lambda _cmd: None, platform_override="linux", ram_mb_override=16384, cores_override=8, drm_root=tmp_path / "x"
+    )
+    assert none.gpu_name is None and not none.has_dedicated_gpu
+
+
 # ---------------------------------------------------------------------------
 # 4. Resumable SHA-256 downloader & safe archive extraction
 # ---------------------------------------------------------------------------
@@ -480,6 +497,51 @@ def test_download_artifact_full_cached_resume_fallback_mismatch_and_cancel(tmp_p
     finally:
         srv2.shutdown()
         srv2.server_close()
+
+
+def test_dropped_connection_keeps_the_partial_file_and_the_next_try_resumes(tmp_path: Path):
+    data = b"MULTI-GB-MODEL-" * 4096
+    cut = 20_000
+
+    class _DropsOnce(http.server.BaseHTTPRequestHandler):
+        ranges: list[str | None] = []
+
+        def do_GET(self):
+            rng = self.headers.get("Range")
+            self.ranges.append(rng)
+            start = int(rng[6:-1]) if rng else 0
+            self.send_response(206 if rng else 200)
+            if rng:
+                self.send_header("Content-Range", f"bytes {start}-{len(data) - 1}/{len(data)}")
+            self.send_header("Content-Length", str(len(data) - start))
+            self.end_headers()
+            self.wfile.write(data[start:] if rng else data[:cut])
+
+        def log_message(self, _fmt, *_args):
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _DropsOnce)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        url = f"http://127.0.0.1:{server.server_address[1]}/model.gguf"
+        spec = ArtifactSpec("model.gguf", url, _sha256_bytes(data), len(data))
+        with pytest.raises(DownloadError, match="Click Download again"):
+            download_artifact(spec, tmp_path, allow_loopback_for_tests=True)
+        assert (tmp_path / "model.gguf.part").stat().st_size == cut
+        assert download_artifact(spec, tmp_path, allow_loopback_for_tests=True).read_bytes() == data
+        assert _DropsOnce.ranges == [None, f"bytes={cut}-"]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_hugging_face_storage_hosts_are_allowed_but_lookalikes_are_not():
+    validate = local_ai_catalog.validate_download_url
+    assert validate("https://cas-bridge.xethub.hf.co/x")
+    assert validate("https://us.aws.cdn.hf.co/x")
+    for bad in ("https://evilhf.co/x", "https://hf.co.evil.com/x", "http://us.aws.cdn.hf.co/x"):
+        with pytest.raises(ValueError):
+            validate(bad)
 
 
 def test_extract_engine_archive_zip_targz_and_zip_slip_rejection(tmp_path: Path):
@@ -627,7 +689,7 @@ def _write_mock_llama_server(path: Path) -> Path:
                 length = int(self.headers.get("Content-Length", "0"))
                 req = json.loads(self.rfile.read(length).decode("utf-8"))
                 user_content = req["messages"][1]["content"]
-                mode = user_content[0]["text"]
+                mode = next(item["text"] for item in user_content if item.get("type") == "text")
                 has_img = any(item.get("type") == "image_url" for item in user_content)
                 schema_type = req.get("response_format", {{}}).get("type")
                 if mode == "bad_json":

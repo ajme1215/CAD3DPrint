@@ -16,18 +16,18 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PySide6.QtCore import QCoreApplication, QPoint, QRectF, QSettings, QThread, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtCore import QCoreApplication, QPoint, QRectF, QSettings, QThread, Qt, QTimer, Signal
+from PySide6.QtGui import QBrush, QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QTransform
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
     QComboBox,
     QDialog,
-    QDoubleSpinBox,
     QFileDialog,
     QFormLayout,
     QFrame,
     QGraphicsPathItem,
+    QGraphicsRectItem,
     QGraphicsScene,
     QGraphicsSimpleTextItem,
     QGraphicsView,
@@ -53,11 +53,11 @@ from cad_core.modeling.document import PartDocument
 from cad_core.units import Length, Unit
 from sketch_ingest import (
     BlueprintConflict,
-    BlueprintDimension,
     BlueprintView,
     DrawingBlueprint,
     DrawingIngestHarness,
     DrawingVariant,
+    IngestCancelledError,
     LocalAiSetupRequiredError,
     VARIANT_IDS,
     VariantStudioBundle,
@@ -68,14 +68,33 @@ from sketch_ingest import (
     export_blueprint_svg,
     generate_drawing_variants,
     ingest_to_part_document,
+    measured_from_drawing,
+    missing_sizes,
+    not_understood_reason,
     prepare_harness_image,
-    reconcile_multiview_dimensions,
-    verify_blueprint_geometry,
+    primary_view,
+    reasons_not_to_build,
+    recheck_blueprint_after_edit,
+    set_view_overall_size,
 )
+from sketch_ingest.blueprint import SHORT_EDGE, overlapping_holes, set_section_size
+from sketch_ingest.image_files import read_image
 from sketch_ingest.local_ai import LocalAiSettingsManager, QtSettingsAdapter
+from sketch_ingest.pipeline import add_notches
+from sketch_ingest.size_text import typed_size_mm
+from sketch_ingest.solid_builder import build_solid_part
+from sketch_ingest.solid_parts import FLAT_PART, SolidPart
+from sketch_ingest.studio_render import _fmt_len as _fmt_len_short
+from ui_desktop.length_box import LengthBox
 from ui_desktop.local_ai_settings_dialog import LocalAiSettingsDialog
+from ui_desktop.solid_form import BUILD, CANCEL, SolidFormFn, SolidPartDialog
+from ui_desktop.worker_utils import release_worker
+from ui_desktop.theme import main_button
 
 _LOG = logging.getLogger("cad3dprint.drawing_studio")
+
+# Dimension kinds whose value can be typed in the table, with the view axis they size (None = hole diameter).
+_EDITABLE_DIM_KINDS = ("width", "height", "depth", "thickness", "diameter", "section")
 
 _ROLE_HINTS: tuple[tuple[str, str], ...] = (
     ("Auto", ""),
@@ -89,11 +108,28 @@ _ROLE_HINTS: tuple[tuple[str, str], ...] = (
 )
 
 
-def _fmt_len_short(value_mm: float, unit: Unit) -> str:
-    val = Length.from_mm(value_mm).to(unit)
-    if unit == Unit.INCH:
-        return f"{val:.3f}".rstrip("0").rstrip(".") + '"'
-    return f"{val:.2f}".rstrip("0").rstrip(".") + " mm"
+_VARIANT_TITLES = {
+    "v1_literal": "V1 — Cleaned As-Drawn",
+    "v2_symmetric": "V2 — Symmetric",
+    "v3_print_practical": "V3 — 3D-Print Practical",
+    "v4_polished": "V4 — Polished",
+}
+_VARIANT_SUBTITLES = {
+    "v1_literal": "Exact written dims, snapped",
+    "v2_symmetric": "Holes and edges made even",
+    "v3_print_practical": "Room for screws, thicker walls",
+    "v4_polished": "Printable, with round corners",
+}
+
+
+def _parse_length_mm(text: str, unit: Unit) -> float | None:
+    """A typed size in mm; plain numbers are in ``unit``, and ``54 3/4``, ``3/4"`` or ``19 mm`` work too."""
+    return typed_size_mm(text, unit.value)
+
+
+def _btn_text(text: str) -> str:
+    """Escape ``&``, which Qt buttons would otherwise swallow as a keyboard-shortcut marker."""
+    return text.replace("&", "&&")
 
 
 def _bgr_to_qpixmap(bgr: np.ndarray) -> QPixmap:
@@ -110,6 +146,7 @@ class _StudioWorker(QThread):
 
     finished_ok = Signal(object)
     setup_required = Signal(str)
+    cancelled = Signal()
     failed = Signal(str)
 
     def __init__(self, fn: Callable[[], object], parent: QWidget | None = None) -> None:
@@ -122,6 +159,8 @@ class _StudioWorker(QThread):
             self.finished_ok.emit(res)
         except LocalAiSetupRequiredError as exc:
             self.setup_required.emit(str(exc))
+        except IngestCancelledError:
+            self.cancelled.emit()
         except BaseException as exc:
             _LOG.error("Drawing Studio background task failed", exc_info=True)
             self.failed.emit(str(exc) or type(exc).__name__)
@@ -141,6 +180,13 @@ class _BlueprintCanvasView(QGraphicsView):
         self.setDragMode(QGraphicsView.DragMode.NoDrag)
         self._panning = False
         self._pan_last: QPoint | None = None
+        self._user_zoomed = False
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        # The drawing is often loaded before the window has its real size: keep it fitted until the user zooms
+        if not self._user_zoomed:
+            self.fit_all()
 
     def wheelEvent(self, event) -> None:
         delta = event.angleDelta().y()
@@ -148,6 +194,7 @@ class _BlueprintCanvasView(QGraphicsView):
             super().wheelEvent(event)
             return
         factor = 1.15 if delta > 0 else (1.0 / 1.15)
+        self._user_zoomed = True
         self.scale(factor, factor)
 
     def mousePressEvent(self, event) -> None:
@@ -197,14 +244,14 @@ class _BlueprintCanvasView(QGraphicsView):
         idx = 0
         while x <= rect.right() + step:
             pen = major_pen if (idx % 5 == 0) else minor_pen
-            self._scene.addLine(x, rect.top(), x, rect.bottom(), pen)
+            self._scene.addLine(x, rect.top(), x, rect.bottom(), pen).setZValue(-5)
             x += step
             idx += 1
         y = y0
         idx = 0
         while y <= rect.bottom() + step:
             pen = major_pen if (idx % 5 == 0) else minor_pen
-            self._scene.addLine(rect.left(), y, rect.right(), y, pen)
+            self._scene.addLine(rect.left(), y, rect.right(), y, pen).setZValue(-5)
             y += step
             idx += 1
 
@@ -250,13 +297,17 @@ class _BlueprintCanvasView(QGraphicsView):
                     feat_sev[fid] = c.severity
 
         # View title
-        role_title = "TOP / 2.5D VIEW" if view.role == "single_2_5d" else view.role.replace("_", " ").upper()
-        title_item = QGraphicsSimpleTextItem(role_title)
+        title_item = QGraphicsSimpleTextItem(view.title)
         title_font = QFont("Segoe UI", 9, QFont.Weight.DemiBold)
         title_item.setFont(title_font)
         title_item.setBrush(QBrush(title_color))
         title_item.setFlag(QGraphicsSimpleTextItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
-        title_item.setPos(ox, oy - max(6.0, 0.14 * h))
+        if view.is_long_part:
+            # A long part is only a few pixels high on screen: keep the title a text line above it
+            title_item.setTransform(QTransform.fromTranslate(0.0, -title_item.boundingRect().height() - 6.0))
+            title_item.setPos(ox, oy)
+        else:
+            title_item.setPos(ox, oy - max(6.0, 0.14 * h))
         self._scene.addItem(title_item)
 
         # Light translucent plate backdrop rect (or circle)
@@ -358,9 +409,33 @@ class _BlueprintCanvasView(QGraphicsView):
                         lbl.setZValue(5)
                         self._scene.addItem(lbl)
 
+        # Sections of a long part: notches are hatched, every section has its size below
+        off = max(5.0, 0.14 * max(w, h))
+        for section in view.sections:
+            x0, x1 = ox + section.start_mm, ox + section.end_mm
+            if section.notched:
+                hatch = QGraphicsRectItem(x0, oy, x1 - x0, h)
+                hatch.setPen(prof_pen)
+                hatch.setBrush(QBrush(QColor("#7CC0F5"), Qt.BrushStyle.BDiagPattern))
+                hatch.setData(0, "notch")
+                hatch.setZValue(3)
+                self._scene.addItem(hatch)
+            if show_dimensions:
+                chain_y = oy + h + 0.4 * off
+                for x in (x0, x1):
+                    self._scene.addLine(x, oy + h + 1.2, x, chain_y + 0.05 * off, dim_pen)
+                self._scene.addLine(x0, chain_y, x1, chain_y, dim_pen)
+                s_lbl = QGraphicsSimpleTextItem(_fmt_len_short(section.size_mm, unit))
+                s_lbl.setFont(mono_font)
+                s_lbl.setBrush(QBrush(dim_color))
+                s_lbl.setFlag(QGraphicsSimpleTextItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
+                s_lbl.setTransform(QTransform.fromTranslate(-0.5 * s_lbl.boundingRect().width(), 2.0))
+                s_lbl.setPos(0.5 * (x0 + x1), chain_y)
+                s_lbl.setZValue(5)
+                self._scene.addItem(s_lbl)
+
         # Overall width & height witness lines
         if show_dimensions:
-            off = max(5.0, 0.14 * max(w, h))
             self._scene.addLine(ox, oy + h + 1.2, ox, oy + h + off + 1.8, dim_pen)
             self._scene.addLine(ox + w, oy + h + 1.2, ox + w, oy + h + off + 1.8, dim_pen)
             self._scene.addLine(ox, oy + h + off, ox + w, oy + h + off, dim_pen)
@@ -381,7 +456,18 @@ class _BlueprintCanvasView(QGraphicsView):
             h_lbl.setPos(ox + w + off + 1.8, oy + 0.45 * h)
             self._scene.addItem(h_lbl)
 
-            return QRectF(ox - 6.0, oy - off - 6.0, w + off + 24.0, h + 2.0 * off + 16.0)
+            if view.profile.shape == "mitered_board":
+                s_lbl = QGraphicsSimpleTextItem(_fmt_len_short(w - h, unit))
+                s_lbl.setFont(mono_font)
+                s_lbl.setBrush(QBrush(dim_color))
+                s_lbl.setFlag(QGraphicsSimpleTextItem.GraphicsItemFlag.ItemIgnoresTransformations, True)
+                s_lbl.setTransform(QTransform.fromTranslate(0.0, -s_lbl.boundingRect().height() - 4.0))
+                s_lbl.setPos(ox + 0.5 * (w - h), oy)
+                s_lbl.setData(0, "short_edge")
+                self._scene.addItem(s_lbl)
+
+            text_room = 0.1 * w if view.is_long_part else 0.0
+            return QRectF(ox - 6.0, oy - off - 6.0, w + off + 24.0 + text_room, h + 2.0 * off + 16.0)
         return QRectF(ox - 6.0, oy - 12.0, w + 12.0, h + 20.0)
 
     def render_blueprint(
@@ -399,6 +485,20 @@ class _BlueprintCanvasView(QGraphicsView):
             msg.setBrush(QBrush(QColor("#8B9BB0")))
             self._scene.addItem(msg)
             self.setSceneRect(-40, -30, 380, 100)
+            return
+        reason = not_understood_reason(blueprint)
+        if reason:
+            # A drawing made of placeholder sizes would look like something that was read
+            lines = ["This sketch was not understood, so there is no part to build.", reason]
+            written = dict.fromkeys(d.raw_text for v in blueprint.views for d in v.dimensions if d.provenance == "written")
+            if written:
+                lines.append("Sizes read on it: " + ", ".join(written))
+            lines.append("So far only flat parts, drawn straight from the front, can be built from a sketch.")
+            msg = QGraphicsSimpleTextItem("\n\n".join(lines))
+            msg.setBrush(QBrush(QColor("#E8B04B")))
+            self._scene.addItem(msg)
+            self._scene.setSceneRect(msg.boundingRect().adjusted(-30, -30, 30, 30))
+            self.fit_all()
             return
 
         views = blueprint.views
@@ -467,6 +567,7 @@ class _BlueprintCanvasView(QGraphicsView):
             self.fit_all()
 
     def fit_all(self) -> None:
+        self._user_zoomed = False
         sr = self._scene.sceneRect()
         if sr.width() > 0 and sr.height() > 0:
             self.fitInView(sr, Qt.AspectRatioMode.KeepAspectRatio)
@@ -487,9 +588,11 @@ class BaseDrawingStudioDialog(QDialog):
         settings_manager: LocalAiSettingsManager | None = None,
         harness: DrawingIngestHarness | None = None,
         setup_prompt_fn: Callable[[str], str] | None = None,
+        photos_prompt_fn: Callable[[int, str], str] | None = None,
+        solid_form_fn: SolidFormFn | None = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Base Drawing Studio — 2.5D & Multi-View Workbench")
+        self.setWindowTitle("Drawing Studio")
         self.resize(1380, 840)
 
         self.settings_manager = (
@@ -497,6 +600,10 @@ class BaseDrawingStudioDialog(QDialog):
         )
         self._harness = harness if harness is not None else DrawingIngestHarness(settings_manager=self.settings_manager)
         self._setup_prompt_fn = setup_prompt_fn
+        self._photos_prompt_fn = photos_prompt_fn
+        self._solid_form_fn = solid_form_fn
+        self._solid_parts: dict[object, SolidPart] = {}  # what was filled in, per drawing, for opening the form again
+        self._read_paths: list[str] | None = None  # the photos the open drawing was read from; ``None``: from no photo
 
         self.source_blueprint: DrawingBlueprint | None = None
         self.variant_bundle: VariantStudioBundle | None = None
@@ -507,16 +614,22 @@ class BaseDrawingStudioDialog(QDialog):
         self.open_in_sketch_mode: bool = False
 
         self._photo_entries: list[dict[str, object]] = []
+        self._photos_meaning = ""  # answer to _prompt_photos_meaning, kept until the photo list changes
         self._prepared_images: list[object] = []
+        self._parts: list[DrawingBlueprint] = []  # the separate parts of the sheet, edits included
+        self._part_variants: list[str] = []  # the version chosen for each part ("" = the recommended one)
+        self._part_index = 0
         self._worker: _StudioWorker | None = None
         self._suppress_ui = False
+        self._analyzing = False
 
         root = QVBoxLayout(self)
         root.setSpacing(6)
 
         # ---- Top Bar: Engine badge, Settings, Photo controls, Analyze ----
         top_frame = QFrame(self)
-        top_frame.setStyleSheet("background:#161B23; border:1px solid #2A3442; border-radius:4px;")
+        top_frame.setObjectName("studioBar")
+        top_frame.setStyleSheet("#studioBar { background:#161B23; border:1px solid #2A3442; border-radius:4px; }")
         top_layout = QHBoxLayout(top_frame)
         top_layout.setContentsMargins(8, 6, 8, 6)
 
@@ -529,8 +642,12 @@ class BaseDrawingStudioDialog(QDialog):
         self.btn_clear_photos = QPushButton("Clear", top_frame)
         self.btn_clear_photos.clicked.connect(self.clear_photos)
         self.btn_analyze = QPushButton("Analyze Drawing", top_frame)
-        self.btn_analyze.setStyleSheet("background:#2B6CA3; font-weight:600;")
         self.btn_analyze.clicked.connect(self.analyze_loaded_photos)
+
+        self.btn_cancel_analysis = QPushButton("Cancel", top_frame)
+        self.btn_cancel_analysis.setToolTip("Stop reading the drawing")
+        self.btn_cancel_analysis.clicked.connect(self.cancel_analysis)
+        self.btn_cancel_analysis.hide()
 
         top_layout.addWidget(self.lbl_engine_badge)
         top_layout.addWidget(self.btn_local_ai_settings)
@@ -538,6 +655,7 @@ class BaseDrawingStudioDialog(QDialog):
         top_layout.addWidget(self.btn_add_photos)
         top_layout.addWidget(self.btn_clear_photos)
         top_layout.addWidget(self.btn_analyze)
+        top_layout.addWidget(self.btn_cancel_analysis)
         root.addWidget(top_frame)
 
         # Compact photo strip + progress bar
@@ -555,34 +673,28 @@ class BaseDrawingStudioDialog(QDialog):
         self.progress_bar.setValue(0)
         self.progress_bar.hide()
         self.lbl_status = QLabel("Ready. Add photo(s) or load a blueprint to start.", self)
-        self.lbl_status.setStyleSheet("color:#9FB0C4;")
+        self.lbl_status.setStyleSheet("color:#A3AEBD;")
         photo_row.addWidget(self.progress_bar)
         photo_row.addWidget(self.lbl_status)
         root.addLayout(photo_row)
 
         # ---- Live Version Bar (V1 - V4) ----
         ver_frame = QFrame(self)
-        ver_frame.setStyleSheet("background:#181D26; border:1px solid #2A3442; border-radius:4px;")
+        ver_frame.setObjectName("studioVersions")
+        ver_frame.setStyleSheet("#studioVersions { background:#181D26; border:1px solid #2A3442; border-radius:4px; }")
         ver_vbox = QVBoxLayout(ver_frame)
         ver_vbox.setContentsMargins(8, 6, 8, 6)
         ver_btns_row = QHBoxLayout()
         self._variant_group = QButtonGroup(self)
         self._variant_group.setExclusive(True)
         self.variant_buttons: dict[str, QPushButton] = {}
-        default_labels = {
-            "v1_literal": ("V1 — Cleaned As-Drawn", "Exact written dims, snapped"),
-            "v2_symmetric": ("V2 — Symmetric", "Equalized bolt patterns & insets"),
-            "v3_print_practical": ("V3 — 3D-Print Practical", "DFM clearances, walls, inner fillets"),
-            "v4_polished": ("V4 — Polished", "DFM + concentric outer fillets"),
-        }
         for vid in VARIANT_IDS:
-            title, sub = default_labels[vid]
-            btn = QPushButton(f"{title}\n{sub}", ver_frame)
+            btn = QPushButton(f"{_VARIANT_TITLES[vid]}\n{_VARIANT_SUBTITLES[vid]}", ver_frame)
             btn.setCheckable(True)
             btn.setMinimumHeight(46)
             btn.setStyleSheet(
                 "QPushButton { text-align:left; padding:5px 10px; background:#202733; border:1px solid #354152; border-radius:4px; }"
-                "QPushButton:checked { background:#234A6E; border:1px solid #6FB2EB; font-weight:600; }"
+                "QPushButton:checked { background:#234A6E; border:1px solid #6FB2EB; }"
                 "QPushButton:hover { background:#283242; }"
             )
             btn.clicked.connect(lambda _chk=False, v=vid: self.select_variant(v))
@@ -607,6 +719,12 @@ class BaseDrawingStudioDialog(QDialog):
         bp_vbox.setContentsMargins(4, 4, 4, 4)
 
         canvas_tools = QHBoxLayout()
+        self.lbl_part = QLabel("Part:", bp_tab)
+        self.cmb_part = QComboBox(bp_tab)
+        self.cmb_part.setToolTip("This sheet shows several separate parts. Each one is sent to 3D on its own.")
+        self.cmb_part.currentIndexChanged.connect(self._on_part_selected)
+        canvas_tools.addWidget(self.lbl_part)
+        canvas_tools.addWidget(self.cmb_part)
         canvas_tools.addWidget(QLabel("View:", bp_tab))
         self.cmb_active_view = QComboBox(bp_tab)
         self.cmb_active_view.currentIndexChanged.connect(self._redraw_canvas)
@@ -627,12 +745,12 @@ class BaseDrawingStudioDialog(QDialog):
 
         self.blueprint_view = _BlueprintCanvasView(bp_tab)
         bp_vbox.addWidget(self.blueprint_view, 1)
-        self.left_tabs.addTab(bp_tab, "2D Blueprint Drawing")
+        self.left_tabs.addTab(bp_tab, "Drawing")
 
         src_tab = QWidget(self.left_tabs)
         src_vbox = QVBoxLayout(src_tab)
         src_tools = QHBoxLayout()
-        self.chk_show_anchors = QCheckBox("Show Set-of-Mark Anchors Overlay (V1, H1, L1...)", src_tab)
+        self.chk_show_anchors = QCheckBox("Show what was found (V = views, F = closed shapes, L = handwritten labels)", src_tab)
         self.chk_show_anchors.setChecked(True)
         self.chk_show_anchors.toggled.connect(self._refresh_source_photo_view)
         src_tools.addWidget(self.chk_show_anchors)
@@ -643,7 +761,7 @@ class BaseDrawingStudioDialog(QDialog):
         self.lbl_source_photo.setStyleSheet("background:#11161D; border:1px solid #2A3442;")
         self.lbl_source_photo.setMinimumSize(320, 240)
         src_vbox.addWidget(self.lbl_source_photo, 1)
-        self.left_tabs.addTab(src_tab, "Source Photo & Anchors")
+        self.left_tabs.addTab(src_tab, "Photo")
 
         # Right Tabs: Suggestions | Dimensions & Thickness | Checks & Conflicts
         self.right_tabs = QTabWidget(splitter)
@@ -666,17 +784,15 @@ class BaseDrawingStudioDialog(QDialog):
         ch_vbox.addWidget(self.changes_list)
         sug_vbox.addWidget(changes_box, 1)
         self.suggestion_checkboxes: dict[str, QCheckBox] = {}
-        self.right_tabs.addTab(sug_tab, "Practical Suggestions")
+        self.right_tabs.addTab(sug_tab, "Suggestions")
 
         # Tab 1: Dimensions & Thickness
         dim_tab = QWidget(self.right_tabs)
         dim_vbox = QVBoxLayout(dim_tab)
         thick_form = QFormLayout()
+        thick_form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         thick_row = QHBoxLayout()
-        self.spin_thickness = QDoubleSpinBox(dim_tab)
-        self.spin_thickness.setRange(0.1, 2000.0)
-        self.spin_thickness.setDecimals(2)
-        self.spin_thickness.setSuffix(" mm")
+        self.spin_thickness = LengthBox(lambda _unit: "Not on the drawing: type it here", dim_tab)
         self.spin_thickness.valueChanged.connect(self._on_thickness_edited)
         self.cmb_unit = QComboBox(dim_tab)
         self.cmb_unit.addItem("mm", Unit.MM.value)
@@ -686,25 +802,35 @@ class BaseDrawingStudioDialog(QDialog):
         thick_row.addWidget(QLabel("Units:", dim_tab))
         thick_row.addWidget(self.cmb_unit)
         thick_form.addRow("Part Thickness:", thick_row)
+        self.lbl_notch_depth = QLabel("Notch Depth:", dim_tab)
+        self.spin_notch_depth = LengthBox(lambda _unit: "Not on the drawing: notches are marked, not cut", dim_tab)
+        self.spin_notch_depth.valueChanged.connect(self._on_notch_depth_edited)
+        thick_form.addRow(self.lbl_notch_depth, self.spin_notch_depth)
         dim_vbox.addLayout(thick_form)
 
         self.dim_table = QTableWidget(0, 7, dim_tab)
-        self.dim_table.setHorizontalHeaderLabels(["View", "Kind", "Value", "Unit", "Target", "Provenance", "Status"])
+        self.dim_table.setHorizontalHeaderLabels(["View", "Kind", "Value", "Unit", "Applies To", "Source", "Status"])
         self.dim_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.dim_table.itemChanged.connect(self._on_dim_table_edited)
+        self.dim_table.itemDelegate().commitData.connect(self._on_dim_cell_committed)
         dim_vbox.addWidget(self.dim_table, 1)
-        self.right_tabs.addTab(dim_tab, "Dimensions & Thickness")
+        self.right_tabs.addTab(dim_tab, "Sizes && Thickness")
 
         # Tab 2: Checks & Conflicts
         chk_tab = QWidget(self.right_tabs)
         chk_vbox = QVBoxLayout(chk_tab)
         self.conflicts_list = QListWidget(chk_tab)
+        self.conflicts_list.setWordWrap(True)
         chk_vbox.addWidget(self.conflicts_list, 1)
-        self.right_tabs.addTab(chk_tab, "Checks & Conflicts")
+        self.right_tabs.addTab(chk_tab, "Checks")
 
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
         splitter.setSizes([820, 520])
+
+        self.lbl_build_reason = QLabel("", self)
+        self.lbl_build_reason.setWordWrap(True)
+        root.addWidget(self.lbl_build_reason)
 
         # ---- Bottom Action Bar ----
         bottom = QHBoxLayout()
@@ -714,24 +840,29 @@ class BaseDrawingStudioDialog(QDialog):
         self.btn_load_bp.clicked.connect(self._load_blueprint_dialog)
         self.btn_export_svg = QPushButton("Export 2D SVG...", self)
         self.btn_export_svg.clicked.connect(self._export_svg_dialog)
-        self.btn_build_3d = QPushButton("Send to 3D CAD (Build Part)", self)
-        self.btn_build_3d.setStyleSheet("background:#23754C; border-color:#34A36C; font-weight:600;")
-        self.btn_build_3d.clicked.connect(lambda: self.build_3d_part(open_in_sketch_mode=False))
-        self.btn_build_edit = QPushButton("Send & Edit in Sketch Mode", self)
-        self.btn_build_edit.clicked.connect(lambda: self.build_3d_part(open_in_sketch_mode=True))
+        self.btn_build_3d = main_button(QPushButton("Build the Part", self))
+        self.btn_build_3d.clicked.connect(lambda: self.send_to_3d(open_in_sketch_mode=False))
+        self.btn_build_edit = QPushButton("Build && Edit the Sketch", self)
+        self.btn_build_edit.clicked.connect(lambda: self.send_to_3d(open_in_sketch_mode=True))
         self.btn_close = QPushButton("Close", self)
         self.btn_close.clicked.connect(self.reject)
 
         bottom.addWidget(self.btn_save_bp)
         bottom.addWidget(self.btn_load_bp)
         bottom.addWidget(self.btn_export_svg)
+        self.btn_solid = QPushButton("Choose Shape...", self)
+        self.btn_solid.setToolTip("For a part that is not flat: say what it is and type its sizes")
+        self.btn_solid.clicked.connect(lambda: self.open_solid_form())
         bottom.addStretch(1)
+        bottom.addWidget(self.btn_solid)
         bottom.addWidget(self.btn_build_3d)
         bottom.addWidget(self.btn_build_edit)
         bottom.addWidget(self.btn_close)
         root.addLayout(bottom)
 
         self.refresh_engine_badge()
+        for btn in self.findChildren(QPushButton):
+            btn.setAutoDefault(False)  # Enter in a size box must not press a button (it opened the AI settings)
         if initial_image_paths:
             self.load_image_paths(initial_image_paths)
         if initial_blueprint is not None:
@@ -751,7 +882,7 @@ class BaseDrawingStudioDialog(QDialog):
             self.lbl_engine_badge.setText("Engine: Local AI Setup Required")
             self.lbl_engine_badge.setStyleSheet("background:#382C16; border:1px solid #9B7424; color:#FFD782; padding:4px 8px; border-radius:3px; font-weight:600;")
         else:
-            self.lbl_engine_badge.setText("Engine: Non-AI Fallback (OpenCV + Tesseract)")
+            self.lbl_engine_badge.setText("Reads without AI")
             self.lbl_engine_badge.setStyleSheet("background:#1B2838; border:1px solid #35587D; color:#B4D4F4; padding:4px 8px; border-radius:3px; font-weight:600;")
 
     def open_local_ai_settings(self) -> int:
@@ -779,6 +910,7 @@ class BaseDrawingStudioDialog(QDialog):
         paths: Sequence[str | Path],
         role_hints: Sequence[str] | None = None,
     ) -> None:
+        self._photos_meaning = ""
         for idx, raw in enumerate(paths):
             p = Path(raw)
             hint = role_hints[idx] if (role_hints and idx < len(role_hints)) else ""
@@ -807,6 +939,8 @@ class BaseDrawingStudioDialog(QDialog):
 
     def clear_photos(self) -> None:
         self._photo_entries.clear()
+        self._photos_meaning = ""
+        self._solid_parts.clear()
         self._prepared_images.clear()
         self.photo_list.clear()
         self.lbl_source_photo.setPixmap(QPixmap())
@@ -830,7 +964,7 @@ class BaseDrawingStudioDialog(QDialog):
         if bgr is None:
             path = Path(self._photo_entries[row]["path"])  # type: ignore[arg-type]
             if path.is_file():
-                bgr = cv2.imread(str(path), cv2.IMREAD_COLOR)
+                bgr = read_image(path)
         if bgr is None:
             self.lbl_source_photo.setText(f"Could not display {self._photo_entries[row]['path']}")
             return
@@ -851,7 +985,7 @@ class BaseDrawingStudioDialog(QDialog):
         box.setIcon(QMessageBox.Icon.Information)
         box.setText(reason)
         btn_setup = box.addButton("Open Local AI Settings", QMessageBox.ButtonRole.AcceptRole)
-        btn_fb = box.addButton("Use Non-AI Fallback Once", QMessageBox.ButtonRole.ActionRole)
+        btn_fb = box.addButton("Read without AI This Once", QMessageBox.ButtonRole.ActionRole)
         box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
         box.exec()
         clicked = box.clickedButton()
@@ -861,25 +995,60 @@ class BaseDrawingStudioDialog(QDialog):
             return "fallback"
         return "cancel"
 
+    def _prompt_photos_meaning(self, count: int, selected_name: str) -> str:
+        """``"one_part"``, ``"separate"`` or ``"cancel"``: unrelated drawings read as one part give nonsense."""
+        if self._photos_prompt_fn is not None:
+            return self._photos_prompt_fn(count, selected_name)
+        box = QMessageBox(self)
+        box.setWindowTitle("What are these photos?")
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText(f"You added {count} photos. Do they all show the same part?")
+        box.setInformativeText(
+            "Same part: they are combined, for example a top view and a front view.\n"
+            f"Separate drawings: only the selected photo is read now ({selected_name}). "
+            "To read another one, click it in the photo list and click Analyze Drawing again."
+        )
+        btn_sep = box.addButton("Separate drawings", QMessageBox.ButtonRole.AcceptRole)
+        btn_one = box.addButton("Same part, different sides", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(btn_sep)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is btn_sep:
+            return "separate"
+        return "one_part" if clicked is btn_one else "cancel"
+
     def analyze_loaded_photos(self, *, force_mode: str | None = None) -> bool:
         if self.is_busy() or not self._photo_entries:
             return False
-        paths = [Path(e["path"]) for e in self._photo_entries]  # type: ignore[arg-type]
-        hints = [str(e.get("role_hint") or "") for e in self._photo_entries]
+        count = len(self._photo_entries)
+        rows = list(range(count))
+        if count > 1:
+            row = max(0, self.photo_list.currentRow())
+            if not self._photos_meaning and not all(e.get("role_hint") for e in self._photo_entries):
+                answer = self._prompt_photos_meaning(count, Path(self._photo_entries[row]["path"]).name)  # type: ignore[arg-type]
+                if answer == "cancel":
+                    return False
+                self._photos_meaning = answer
+            if self._photos_meaning == "separate":
+                rows = [row]
+        paths = [Path(self._photo_entries[r]["path"]) for r in rows]  # type: ignore[arg-type]
+        hints = [str(self._photo_entries[r].get("role_hint") or "") for r in rows]
         role_hints = [h if h else None for h in hints]
         has_any_hint = any(role_hints)
 
         self.progress_bar.setRange(0, 0)
         self.progress_bar.show()
-        self.lbl_status.setText("Analyzing drawing(s)...")
+        self.lbl_status.setText("Reading the drawing... This can take a few minutes with Local AI.")
+        self._harness.reset_cancel()
 
         def _job() -> tuple[DrawingBlueprint, list[object]]:
-            preps: list[object] = []
-            for p in paths:
+            preps: list[object] = [None] * count  # one place per photo in the list, read now or not
+            for r, p in zip(rows, paths):
                 try:
-                    preps.append(prepare_harness_image(p, auto_orient=True))
+                    preps[r] = prepare_harness_image(p, auto_orient=True)
                 except Exception:
-                    preps.append(None)
+                    pass
             bp = self._harness.ingest(
                 paths,
                 view_role_hints=[h or "single_2_5d" for h in hints] if has_any_hint else None,
@@ -887,33 +1056,123 @@ class BaseDrawingStudioDialog(QDialog):
             )
             return bp, preps
 
+        self._paths_in_work = [str(p) for p in paths]
         worker = _StudioWorker(_job, self)
         worker.finished_ok.connect(self._on_analysis_ok)
         worker.setup_required.connect(self._on_analysis_setup_required)
+        worker.cancelled.connect(self._on_analysis_cancelled)
         worker.failed.connect(self._on_analysis_failed)
         self._worker = worker
-        self._update_action_states()
+        self._analyzing = True
         worker.start()
+        self._update_action_states()
         return True
 
-    def _on_analysis_ok(self, payload: object) -> None:
-        if self._worker is not None:
-            self._worker.wait(2000)
+    def cancel_analysis(self) -> None:
+        """Ask a running analysis to stop; the status line changes once it has."""
+        if self._analyzing and self.is_busy():
+            self.lbl_status.setText("Cancelling...")
+            self.btn_cancel_analysis.setEnabled(False)
+            self._harness.request_cancel()
+
+    def _finish_worker(self) -> bool:
+        """False when the window was closed before this result arrived: it was already waiting in the queue then."""
+        if self._worker is None:
+            return False
+        self._worker.wait(2000)
         self._worker = None
+        self._analyzing = False
         self.progress_bar.hide()
+        return True
+
+    def _on_analysis_cancelled(self) -> None:
+        if not self._finish_worker():
+            return
+        self.lbl_status.setText("Analysis cancelled.")
+        self._update_action_states()
+        self.analysis_finished.emit(False)
+
+    def _on_analysis_ok(self, payload: object) -> None:
+        if not self._finish_worker():
+            return
         bp, preps = payload  # type: ignore[misc]
         self._prepared_images = list(preps)
         self.load_blueprint(bp)
+        self._read_paths = self._paths_in_work
         self._refresh_source_photo_view()
         self.lbl_status.setText(f"Loaded '{bp.name}' ({len(bp.views)} view(s)).")
         self._update_action_states()
+        if self.source_blueprint is not None and not_understood_reason(self.source_blueprint):
+            self.lbl_status.setText("The sketch was not understood, so there is no part to build.")
+        elif self.source_blueprint is not None and missing_sizes(self.source_blueprint):
+            self._go_to_missing_size(self.source_blueprint)
         self.analysis_finished.emit(True)
+        if self._is_perhaps_solid():
+            self.open_solid_form()
+
+    # ------------------------------------------------------------------
+    # Parts that are not flat
+    # ------------------------------------------------------------------
+
+    def _is_perhaps_solid(self) -> bool:
+        """The local AI named a part that is not flat, or called a sketch flat that cannot be read as a flat part.
+
+        A sheet with several boards on it was read as such, so it is not asked about.
+        """
+        bp = self.source_blueprint
+        if bp is None or bp.solid is None or len(self._parts) > 1:
+            return False
+        return bp.solid.kind != FLAT_PART or bool(not_understood_reason(bp))
+
+    def open_solid_form(self) -> str:
+        """Ask what the part is and which sizes it has; returns how the form was left."""
+        if self.is_busy():
+            return CANCEL
+        photo = self._photo_not_read()
+        bp = self.source_blueprint if photo is None else None  # the open drawing is about another photo
+        reading = bp.solid if bp is not None else None
+        about = photo or self._part_index
+        if self._solid_form_fn is not None:
+            outcome, part = self._solid_form_fn(reading, self._solid_parts.get(about))
+        else:
+            dlg = SolidPartDialog(
+                self,
+                reading=reading,
+                part=self._solid_parts.get(about),
+                photo=self._photo_for_the_form(),
+                refused_as_flat=bp is not None and bool(not_understood_reason(bp)),
+                unit=str(self.cmb_unit.currentData()),
+            )
+            dlg.exec()
+            outcome, part = dlg.outcome, dlg.part
+        self._solid_parts.pop(about, None)
+        if part.kind:
+            self._solid_parts[about] = part
+        if outcome == BUILD:
+            self._build_solid(part, bp.name if bp is not None else "")
+        return outcome
+
+    def _photo_not_read(self) -> str | None:
+        """The selected photo, if the open drawing was read from other ones."""
+        row = self.photo_list.currentRow()
+        if not 0 <= row < len(self._photo_entries) or (self._read_paths is None and self.source_blueprint is not None):
+            return None
+        path = str(self._photo_entries[row]["path"])
+        return None if path in (self._read_paths or ()) else path
+
+    def _build_solid(self, part: SolidPart, name: str) -> None:
+        self.open_in_sketch_mode = False
+        self._start_build(lambda: build_solid_part(part, name))
+
+    def _photo_for_the_form(self) -> QPixmap | None:
+        row = self.photo_list.currentRow()
+        prep = self._prepared_images[row] if 0 <= row < len(self._prepared_images) else None
+        bgr = getattr(prep, "oriented_bgr", None)
+        return _bgr_to_qpixmap(bgr) if bgr is not None else None
 
     def _on_analysis_setup_required(self, reason: str) -> None:
-        if self._worker is not None:
-            self._worker.wait(2000)
-        self._worker = None
-        self.progress_bar.hide()
+        if not self._finish_worker():
+            return
         self.lbl_status.setText(reason)
         self._update_action_states()
         choice = self._prompt_setup_required(reason)
@@ -926,10 +1185,8 @@ class BaseDrawingStudioDialog(QDialog):
             self.analysis_finished.emit(False)
 
     def _on_analysis_failed(self, message: str) -> None:
-        if self._worker is not None:
-            self._worker.wait(2000)
-        self._worker = None
-        self.progress_bar.hide()
+        if not self._finish_worker():
+            return
         self.lbl_status.setText(f"Analysis failed: {message}")
         self._update_action_states()
         self.analysis_finished.emit(False)
@@ -939,8 +1196,51 @@ class BaseDrawingStudioDialog(QDialog):
     # ------------------------------------------------------------------
 
     def load_blueprint(self, blueprint: DrawingBlueprint) -> None:
-        self.source_blueprint = copy.deepcopy(blueprint)
+        first = copy.deepcopy(blueprint)
+        others, first.other_parts = first.other_parts, []
+        # A blueprint saved while part 2 was open lists part 2 first: put the parts back in their order
+        self._parts = sorted([first, *others], key=lambda p: p.name) if others else [first]
+        self._part_variants = [""] * len(self._parts)
+        self._part_index = next(i for i, p in enumerate(self._parts) if p is first)
+        self._suppress_ui = True
+        try:
+            self.cmb_part.clear()
+            for i, part in enumerate(self._parts, start=1):
+                self.cmb_part.addItem(f"Part {i} (make {part.quantity})")
+            self.cmb_part.setCurrentIndex(self._part_index)
+        finally:
+            self._suppress_ui = False
+        self.lbl_part.setVisible(len(self._parts) > 1)
+        self.cmb_part.setVisible(len(self._parts) > 1)
+        self.source_blueprint = first
+        self._solid_parts.clear()  # they were about another sketch
+        self._read_paths = None
         self._regenerate_bundle(keep_variant=False)
+
+    def _on_part_selected(self, index: int) -> None:
+        if self._suppress_ui or self.source_blueprint is None or not 0 <= index < len(self._parts):
+            return
+        self._keep_current_part()
+        self._part_index = index
+        self.source_blueprint = self._parts[index]
+        if self._part_variants[index]:
+            self.active_variant_id = self._part_variants[index]
+        self._regenerate_bundle(keep_variant=bool(self._part_variants[index]))
+
+    def _keep_current_part(self) -> None:
+        """Editing replaces ``source_blueprint``, so put it back in the list before it is needed from there."""
+        if self._parts and self.source_blueprint is not None:
+            self._parts[self._part_index] = self.source_blueprint
+            self._part_variants[self._part_index] = self.active_variant_id
+
+    def sheet_blueprint(self) -> DrawingBlueprint | None:
+        """The whole sheet with every edit so far: the open part, with the others attached."""
+        if self.source_blueprint is None:
+            return None
+        self._keep_current_part()
+        sheet = copy.deepcopy(self.source_blueprint)
+        sheet.other_parts = [copy.deepcopy(p) for i, p in enumerate(self._parts) if i != self._part_index]
+        return sheet
 
     def _regenerate_bundle(self, *, keep_variant: bool = True) -> None:
         if self.source_blueprint is None:
@@ -953,8 +1253,6 @@ class BaseDrawingStudioDialog(QDialog):
             u_idx = self.cmb_unit.findData(self.source_blueprint.default_unit.value)
             if u_idx >= 0:
                 self.cmb_unit.setCurrentIndex(u_idx)
-            if self.source_blueprint.part_thickness_mm is not None:
-                self.spin_thickness.setValue(float(self.source_blueprint.part_thickness_mm))
         finally:
             self._suppress_ui = False
 
@@ -964,7 +1262,8 @@ class BaseDrawingStudioDialog(QDialog):
             if btn is None:
                 continue
             rec = "  ★ Recommended" if variant.id == bundle.recommended_variant_id else ""
-            btn.setText(f"{variant.label}{rec}\n{variant.tagline}")
+            btn.setText(f"{_btn_text(variant.label + rec)}\n{_VARIANT_SUBTITLES[variant.id]}")
+            btn.setToolTip(variant.tagline)  # four whole sentences side by side made the window wider than the screen
 
         self._rebuild_suggestion_cards()
         target_vid = self.active_variant_id if (keep_variant and self.active_variant_id in VARIANT_IDS) else bundle.recommended_variant_id
@@ -985,16 +1284,17 @@ class BaseDrawingStudioDialog(QDialog):
 
         for sug in self.variant_bundle.suggestions:
             card = QFrame(self._sug_container)
+            card.setObjectName("suggestionCard")
             card.setStyleSheet(
-                "QFrame { background:#1D2430; border:1px solid #303B4D; border-radius:4px; }"
+                "#suggestionCard { background:#1D2430; border:1px solid #303B4D; border-radius:4px; }"
                 if sug.applicable
-                else "QFrame { background:#181D25; border:1px solid #262E3A; border-radius:4px; }"
+                else "#suggestionCard { background:#181D25; border:1px solid #262E3A; border-radius:4px; }"
             )
             cv = QVBoxLayout(card)
             cv.setContentsMargins(8, 6, 8, 6)
             cv.setSpacing(2)
             cat_tag = sug.category.upper()
-            chk = QCheckBox(f"[{cat_tag}] {sug.title}", card)
+            chk = QCheckBox(_btn_text(f"[{cat_tag}] {sug.title}"), card)
             chk.setEnabled(sug.applicable)
             chk.setStyleSheet("font-weight:600; color:#E4ECF5;" if sug.applicable else "color:#6F7C8C;")
             chk.toggled.connect(lambda checked, sid=sug.id: self._on_suggestion_toggled(sid, checked))
@@ -1040,7 +1340,8 @@ class BaseDrawingStudioDialog(QDialog):
             self._suppress_ui = False
 
         self._refresh_view_combo()
-        self._refresh_changes_list(variant.changes_summary)
+        self._refresh_thickness_box()
+        self._refresh_changes_list([] if not_understood_reason(self.active_blueprint) else variant.changes_summary)
         self._refresh_metrics_bar()
         self._refresh_dim_table()
         self._refresh_conflicts_list()
@@ -1084,6 +1385,7 @@ class BaseDrawingStudioDialog(QDialog):
 
         bp_out, changes = apply_design_suggestions(self.source_blueprint, self.active_suggestion_ids)
         self.active_blueprint = bp_out
+        self._refresh_thickness_box()
         self._refresh_changes_list(changes)
         self._refresh_metrics_bar()
         self._refresh_dim_table()
@@ -1109,8 +1411,36 @@ class BaseDrawingStudioDialog(QDialog):
         finally:
             self._suppress_ui = False
 
+    def _refresh_thickness_box(self) -> None:
+        """Show the thickness of the version on screen, which is the one the 3D build uses."""
+        self._suppress_ui = True
+        try:
+            val = self.active_blueprint.part_thickness_mm if self.active_blueprint is not None else None
+            unit = self.active_blueprint.default_unit if self.active_blueprint is not None else Unit.MM
+            self.spin_thickness.set_unit(unit)
+            self.spin_thickness.setValue(float(val) if val is not None else 0.0)
+            notched = [v for v in self.active_blueprint.views if v.notches] if self.active_blueprint is not None else []
+            self.spin_notch_depth.set_unit(unit)
+            self.spin_notch_depth.setValue(float(notched[0].notch_depth_mm or 0.0) if notched else 0.0)
+            self.lbl_notch_depth.setVisible(bool(notched))
+            self.spin_notch_depth.setVisible(bool(notched))
+        finally:
+            self._suppress_ui = False
+
+    def _source_dimension(self, view_id: str, dim_id: str) -> tuple[BlueprintView, object] | None:
+        """The dimension of the drawing itself behind a table row (``None`` for one a version added)."""
+        if self.source_blueprint is None:
+            return None
+        for view in self.source_blueprint.views:
+            if view.id == view_id:
+                for dim in view.dimensions:
+                    if dim.id == dim_id:
+                        return view, dim
+        return None
+
     def _refresh_changes_list(self, changes: Sequence[str]) -> None:
         self.changes_list.clear()
+        self.changes_list.setWordWrap(True)
         if not changes:
             self.changes_list.addItem("No automatic adjustments applied.")
             return
@@ -1118,7 +1448,7 @@ class BaseDrawingStudioDialog(QDialog):
             self.changes_list.addItem(line)
 
     def _refresh_metrics_bar(self) -> None:
-        if self.active_blueprint is None:
+        if self.active_blueprint is None or not_understood_reason(self.active_blueprint):
             self.lbl_metrics_bar.setText("Min Wall: —  |  Holes: —  |  Fillets/Chamfers: —  |  Conflicts: —")
             return
         m = compute_variant_metrics(self.active_blueprint)
@@ -1134,8 +1464,8 @@ class BaseDrawingStudioDialog(QDialog):
         self._suppress_ui = True
         try:
             self.dim_table.setRowCount(0)
-            if self.active_blueprint is None:
-                return
+            if self.active_blueprint is None or not_understood_reason(self.active_blueprint):
+                return  # sizes of a shape nobody knows
             for view in self.active_blueprint.views:
                 for dim in view.dimensions:
                     row = self.dim_table.rowCount()
@@ -1148,7 +1478,21 @@ class BaseDrawingStudioDialog(QDialog):
                     it_kind = QTableWidgetItem(dim.kind)
                     it_kind.setFlags(it_kind.flags() & ~Qt.ItemFlag.ItemIsEditable)
 
-                    it_val = QTableWidgetItem(f"{dim.value:.3f}".rstrip("0").rstrip("."))
+                    shown = f"{dim.value:.3f}".rstrip("0").rstrip(".")
+                    if dim.unit == Unit.INCH:
+                        shown = _fmt_len_short(dim.value_mm, dim.unit).rstrip('"')
+                    it_val = QTableWidgetItem(shown)
+                    if dim.kind in _EDITABLE_DIM_KINDS and self._source_dimension(view.id, dim.id) is not None:
+                        it_val.setToolTip("Double-click to type the correct value")
+                    elif SHORT_EDGE in dim.target_ids:
+                        it_val.setFlags(it_val.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                        it_val.setToolTip("Follows from the long edge (width) and the width of the board (height)")
+                    elif dim.kind == "length":
+                        it_val.setFlags(it_val.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                        it_val.setToolTip("Goes along with the overall width and height. Change it alone in the sketch, after the import")
+                    else:
+                        it_val.setFlags(it_val.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                        it_val.setToolTip("Added by this drawing version; untick its suggestion to remove it")
 
                     it_unit = QTableWidgetItem(dim.unit.value)
                     it_unit.setFlags(it_unit.flags() & ~Qt.ItemFlag.ItemIsEditable)
@@ -1158,6 +1502,9 @@ class BaseDrawingStudioDialog(QDialog):
 
                     it_prov = QTableWidgetItem(dim.provenance)
                     it_prov.setFlags(it_prov.flags() & ~Qt.ItemFlag.ItemIsEditable)
+
+                    if dim.note:
+                        it_prov.setToolTip(dim.note)
 
                     status = "Check Value" if dim.check_value else ("Review" if dim.needs_review else "OK")
                     it_stat = QTableWidgetItem(status)
@@ -1180,7 +1527,8 @@ class BaseDrawingStudioDialog(QDialog):
             return
         bp = self.active_blueprint
         for c in bp.conflicts:
-            item = QListWidgetItem(f"[{c.severity.upper()}] {c.code}: {c.message}")
+            item = QListWidgetItem(f"[{c.severity.upper()}] {c.message}")
+            item.setData(Qt.ItemDataRole.UserRole, c.code)
             if c.severity == "error":
                 item.setForeground(QBrush(QColor("#F06464")))
             elif c.severity == "warning":
@@ -1214,11 +1562,24 @@ class BaseDrawingStudioDialog(QDialog):
     def _on_thickness_edited(self, val_mm: float) -> None:
         if self._suppress_ui or self.source_blueprint is None:
             return
-        self.source_blueprint.part_thickness_mm = float(val_mm)
-        self.source_blueprint.thickness_provenance = "user_edited"
-        if len(self.source_blueprint.views) > 1:
-            self.source_blueprint = reconcile_multiview_dimensions(self.source_blueprint)
-        self.source_blueprint.conflicts = verify_blueprint_geometry(self.source_blueprint)
+        if val_mm > 0.0:
+            self.source_blueprint.part_thickness_mm = float(val_mm)
+            self.source_blueprint.thickness_provenance = "user_edited"
+        else:
+            self.source_blueprint.part_thickness_mm = None
+            self.source_blueprint.thickness_provenance = "inferred"
+        self.source_blueprint = recheck_blueprint_after_edit(self.source_blueprint)
+        self._regenerate_bundle(keep_variant=True)
+        if val_mm > 0.0:
+            self.lbl_status.setText(f"Part thickness: {_fmt_len_short(val_mm, self.source_blueprint.default_unit)}.")
+
+    def _on_notch_depth_edited(self, val_mm: float) -> None:
+        if self._suppress_ui or self.source_blueprint is None:
+            return
+        for view in self.source_blueprint.views:
+            if view.notches:
+                view.notch_depth_mm = float(val_mm) if val_mm > 0.0 else None
+        self.source_blueprint = recheck_blueprint_after_edit(self.source_blueprint)
         self._regenerate_bundle(keep_variant=True)
 
     def _on_unit_changed(self) -> None:
@@ -1227,6 +1588,17 @@ class BaseDrawingStudioDialog(QDialog):
         u = Unit(str(self.cmb_unit.currentData() or Unit.MM.value))
         self.source_blueprint.default_unit = u
         self._regenerate_bundle(keep_variant=True)
+
+    def _on_dim_cell_committed(self, _editor: QWidget) -> None:
+        """Typing the number that is already there says that it is right, but Qt reports no change for it."""
+        item = self.dim_table.currentItem()
+        if item is None or item.column() != 2 or self._suppress_ui:
+            return
+        found = self._source_dimension(
+            self.dim_table.item(item.row(), 0).text(), str(self.dim_table.item(item.row(), 0).data(Qt.ItemDataRole.UserRole) or "")
+        )
+        if found is not None and found[1].provenance != "user_edited" and (found[1].needs_review or found[1].check_value):
+            self._on_dim_table_edited(item)
 
     def _on_dim_table_edited(self, item: QTableWidgetItem) -> None:
         if self._suppress_ui or self.source_blueprint is None or item.column() != 2:
@@ -1237,73 +1609,74 @@ class BaseDrawingStudioDialog(QDialog):
             return
         view_id = view_id_item.text()
         dim_id = str(view_id_item.data(Qt.ItemDataRole.UserRole) or "")
-        try:
-            new_val = float(item.text().strip())
-        except ValueError:
-            self._refresh_dim_table()
-            return
-        if new_val <= 0.0:
-            self._refresh_dim_table()
-            return
+        typed_text = item.text().strip()
 
-        updated = False
-        for view in self.source_blueprint.views:
-            if view.id != view_id:
-                continue
-            for dim in view.dimensions:
-                if dim.id == dim_id:
-                    new_mm = Length.from_value(new_val, dim.unit).mm
-                    dim.value = new_val
-                    dim.raw_text = f"{new_val:g} {dim.unit.value}"
-                    dim.provenance = "user_edited"
-                    dim.check_value = False
-                    dim.needs_review = False
-                    if dim.kind == "width" and (not dim.target_ids or "profile" in dim.target_ids):
-                        old_w = max(view.profile.width_mm, 1e-6)
-                        view.profile.width_mm = new_mm
-                        sx = new_mm / old_w
-                        view.profile.vertices_mm = [(x * sx, y) for x, y in view.profile.vertices_mm]
-                    elif dim.kind in ("height", "depth") and (not dim.target_ids or "profile" in dim.target_ids):
-                        old_h = max(view.profile.height_mm, 1e-6)
-                        view.profile.height_mm = new_mm
-                        sy = new_mm / old_h
-                        view.profile.vertices_mm = [(x, y * sy) for x, y in view.profile.vertices_mm]
-                    elif dim.kind == "diameter":
-                        for feat in view.features:
-                            if feat.id in dim.target_ids:
-                                feat.diameter_mm = new_mm
-                    updated = True
-                    break
-        if updated:
-            if len(self.source_blueprint.views) > 1:
-                self.source_blueprint = reconcile_multiview_dimensions(self.source_blueprint)
-            self.source_blueprint.conflicts = verify_blueprint_geometry(self.source_blueprint)
-            self._regenerate_bundle(keep_variant=True)
-        else:
+        found = self._source_dimension(view_id, dim_id)
+        if found is None:
             self._refresh_dim_table()
+            return
+        view, dim = found
+        typed_mm = _parse_length_mm(typed_text, dim.unit)
+        if typed_mm is None or typed_mm <= 0.0:
+            self._refresh_dim_table()
+            return
+        new_mm = typed_mm
+        if dim.kind == "section":
+            index = [d.id for d in view.dimensions if d.kind == "section"].index(dim.id)
+            if not set_section_size(view, index, new_mm):
+                self.lbl_status.setText("That size does not fit: the sections must stay within the overall length.")
+                self._refresh_dim_table()
+                return
+        new_val = round(Length.from_mm(new_mm).to(dim.unit), 6)
+        dim.value = new_val
+        dim.raw_text = f"{new_val:g} {dim.unit.value}"
+        dim.provenance = "user_edited"
+        dim.check_value = False
+        dim.needs_review = False
+        if dim.kind == "diameter":
+            for feat in view.features:
+                if feat.id in dim.target_ids:
+                    feat.diameter_mm = new_mm
+        elif not dim.target_ids or "profile" in dim.target_ids:
+            sideways = dim.kind == "width" or (dim.kind == "depth" and view.role in ("right", "left"))
+            set_view_overall_size(view, "x" if sideways else "y", new_mm)
+        self.source_blueprint = recheck_blueprint_after_edit(self.source_blueprint, [dim_id])
+        # The edited cell is still in use by Qt here: rebuild the table once the edit has ended
+        QTimer.singleShot(0, self, lambda: self._regenerate_bundle(keep_variant=True))
 
     # ------------------------------------------------------------------
     # Save / Load / Export / Send to 3D CAD
     # ------------------------------------------------------------------
 
     def save_blueprint_to(self, path: str | Path) -> Path:
-        bp = self.active_blueprint or self.source_blueprint
-        if bp is None:
+        """Save the drawing itself. A version (V1 to V4) is worked out again after loading: it rounds guesses, which then look like sizes."""
+        sheet = self.sheet_blueprint()
+        if sheet is None:
             raise ValueError("No blueprint loaded to save.")
-        return bp.save(path)
+        return sheet.save(path)
 
     def _save_blueprint_dialog(self) -> None:
         if self.active_blueprint is None:
             return
         dest, _ = QFileDialog.getSaveFileName(self, "Save Blueprint JSON", f"{self.active_blueprint.name}.blueprint.json", "Blueprint JSON (*.blueprint.json *.json)")
         if dest:
-            self.save_blueprint_to(dest)
+            try:
+                self.save_blueprint_to(dest)
+            except OSError as exc:
+                self.lbl_status.setText(f"Could not save the blueprint: {exc}")
+                return
             self.lbl_status.setText(f"Saved blueprint to {Path(dest).name}")
 
     def _load_blueprint_dialog(self) -> None:
         src, _ = QFileDialog.getOpenFileName(self, "Load Blueprint JSON", "", "Blueprint JSON (*.blueprint.json *.json)")
         if src:
-            self.load_blueprint(DrawingBlueprint.load(src))
+            try:
+                blueprint = DrawingBlueprint.load(src)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+                _LOG.warning("Could not load blueprint %s: %s", src, exc)
+                self.lbl_status.setText(f"{Path(src).name} is not a blueprint file saved by this app.")
+                return
+            self.load_blueprint(blueprint)
             self.lbl_status.setText(f"Loaded blueprint from {Path(src).name}")
 
     def export_svg_to(self, path: str | Path, *, theme: str = "light") -> Path:
@@ -1317,28 +1690,51 @@ class BaseDrawingStudioDialog(QDialog):
             return
         dest, _ = QFileDialog.getSaveFileName(self, "Export 2D Blueprint SVG", f"{self.active_blueprint.name}.svg", "SVG Drawing (*.svg)")
         if dest:
-            self.export_svg_to(dest)
+            try:
+                self.export_svg_to(dest)
+            except OSError as exc:
+                self.lbl_status.setText(f"Could not export the drawing: {exc}")
+                return
             self.lbl_status.setText(f"Exported SVG to {Path(dest).name}")
 
-    def _primary_cad_view(self, bp: DrawingBlueprint) -> BlueprintView:
-        for role in ("single_2_5d", "top", "front"):
-            found = next((v for v in bp.views if v.role == role), None)
-            if found is not None:
-                return found
-        return bp.views[0]
+    def _go_to_thickness_box(self, message: str) -> None:
+        self.right_tabs.setCurrentIndex(1)
+        self.spin_thickness.setFocus()
+        self.lbl_status.setText(message)
+
+    def _go_to_missing_size(self, bp: DrawingBlueprint) -> None:
+        """Open the place where the first missing size is typed, and say which sizes are missing."""
+        missing = missing_sizes(bp)
+        asked = ", ".join(dict.fromkeys(m.what for m in missing))
+        if missing[0].what == "thickness":
+            self._go_to_thickness_box("The thickness is not on the drawing. Type it under Part Thickness.")
+            return
+        self.right_tabs.setCurrentIndex(1)
+        for row in range(self.dim_table.rowCount()):
+            if self.dim_table.item(row, 0).data(Qt.ItemDataRole.UserRole) == missing[0].dimension_id:
+                self.dim_table.setCurrentCell(row, 2)
+        self.dim_table.setFocus()
+        self.lbl_status.setText(f"Not on the drawing: {asked}. Type the real size, then send the part again.")
+
+    def send_to_3d(self, *, open_in_sketch_mode: bool = False) -> bool:
+        """The two send buttons: a size nobody gave is asked for, never assumed."""
+        bp = self.source_blueprint
+        if bp is not None and not self.is_busy() and not not_understood_reason(bp) and missing_sizes(bp):
+            self._go_to_missing_size(bp)
+            return False
+        return self.build_3d_part(open_in_sketch_mode=open_in_sketch_mode)
 
     def build_3d_part(self, *, open_in_sketch_mode: bool = False) -> bool:
         bp = self.active_blueprint or self.source_blueprint
         if bp is None or not bp.views or self.is_busy():
             return False
+        # The versions round estimates, so the drawing as read and edited is what has to be complete
+        if reasons_not_to_build(self.source_blueprint or bp) or not bp.part_thickness_mm:
+            return False
         self.open_in_sketch_mode = open_in_sketch_mode
         bp_copy = copy.deepcopy(bp)
-        view = self._primary_cad_view(bp_copy)
-        depth_mm = float(bp_copy.part_thickness_mm) if (bp_copy.part_thickness_mm and bp_copy.part_thickness_mm > 0) else 10.0
-
-        self.progress_bar.setRange(0, 0)
-        self.progress_bar.show()
-        self.lbl_status.setText("Building 3D CAD part...")
+        view = primary_view(bp_copy)
+        depth_mm = float(bp.part_thickness_mm)
 
         def _build() -> PartDocument:
             res = blueprint_view_to_ingest_result(view, part_thickness_mm=depth_mm)
@@ -1352,22 +1748,29 @@ class BaseDrawingStudioDialog(QDialog):
                 extrude_depth=Length.from_mm(depth_mm),
                 mode="drive",
             )
-            doc.rebuild()
+            add_notches(doc, view, depth_mm)
+            failed = next((s for s in doc.rebuild().feature_statuses if not s.success), None)
+            if doc.last_build.shape is None:
+                raise ValueError(failed.message if failed is not None else "the part is empty")
             return doc
 
-        worker = _StudioWorker(_build, self)
+        self._start_build(_build)
+        return True
+
+    def _start_build(self, build: Callable[[], PartDocument]) -> None:
+        self.progress_bar.setRange(0, 0)
+        self.progress_bar.show()
+        self.lbl_status.setText("Building 3D CAD part...")
+        worker = _StudioWorker(build, self)
         worker.finished_ok.connect(self._on_build_ok)
         worker.failed.connect(self._on_build_failed)
         self._worker = worker
-        self._update_action_states()
         worker.start()
-        return True
+        self._update_action_states()
 
     def _on_build_ok(self, doc: object) -> None:
-        if self._worker is not None:
-            self._worker.wait(2000)
-        self._worker = None
-        self.progress_bar.hide()
+        if not self._finish_worker():
+            return
         self.generated_document = doc  # type: ignore[assignment]
         self.lbl_status.setText("3D CAD part built successfully.")
         self._update_action_states()
@@ -1375,10 +1778,8 @@ class BaseDrawingStudioDialog(QDialog):
         self.accept()
 
     def _on_build_failed(self, message: str) -> None:
-        if self._worker is not None:
-            self._worker.wait(2000)
-        self._worker = None
-        self.progress_bar.hide()
+        if not self._finish_worker():
+            return
         self.lbl_status.setText(f"3D build failed: {message}")
         self._update_action_states()
         self.generation_finished.emit(False)
@@ -1397,11 +1798,43 @@ class BaseDrawingStudioDialog(QDialog):
         self.btn_add_photos.setEnabled(not busy)
         self.btn_clear_photos.setEnabled(not busy and has_photos)
         self.btn_analyze.setEnabled(not busy and has_photos)
+        self.btn_cancel_analysis.setVisible(busy and self._analyzing)
+        self.btn_cancel_analysis.setEnabled(busy and self._analyzing)
         self.btn_save_bp.setEnabled(not busy and has_bp)
         self.btn_load_bp.setEnabled(not busy)
-        self.btn_export_svg.setEnabled(not busy and has_bp)
-        self.btn_build_3d.setEnabled(not busy and has_bp)
-        self.btn_build_edit.setEnabled(not busy and has_bp)
+        self.btn_solid.setEnabled(not busy)
+        source = self.source_blueprint or self.active_blueprint
+        understood = has_bp and source is not None and not not_understood_reason(source)
+        self.btn_export_svg.setEnabled(not busy and understood)
+        self.btn_build_3d.setEnabled(not busy and understood)
+        self.btn_build_edit.setEnabled(not busy and understood)
+        self.spin_thickness.setEnabled(understood or not has_bp)
+        for btn in self.variant_buttons.values():
+            btn.setEnabled(understood or not has_bp)
+        for chk in self.suggestion_checkboxes.values():
+            chk.setEnabled(understood or not has_bp)
+        self._refresh_build_reason(source if has_bp else None)
+
+    def _refresh_build_reason(self, bp: DrawingBlueprint | None) -> None:
+        """Next to the send buttons: why there is no part, what has to be typed, or what was only measured."""
+        text, color = "", "#9FB0C4"
+        if bp is not None and not_understood_reason(bp):
+            text = f"This sketch was not understood, so there is no part to build. {not_understood_reason(bp)}"
+            text, color = f"{text} If you know what it is, click Choose Shape.", "#F06464"
+        elif bp is not None and overlapping_holes(bp):
+            text, color = "Two holes overlap, so there is no part to build. Check their diameters and the overall size.", "#F06464"
+        elif bp is not None and missing_sizes(bp):
+            asked = ", ".join(dict.fromkeys(m.what for m in missing_sizes(bp)))
+            text, color = f"Not on the drawing: {asked}. Type it under Sizes & Thickness before the part can be built.", "#E8B04B"
+        elif bp is not None:
+            measured = measured_from_drawing(bp)
+            if measured:
+                text = f"Not written, so measured from the drawing: {', '.join(measured)}."
+            if any(c.code == "aspect_ratio_mismatch" for c in bp.conflicts):
+                text = f"{text} The written width and height do not fit the drawn shape: check them.".strip()
+        self.lbl_build_reason.setText(text)
+        self.lbl_build_reason.setStyleSheet(f"color: {color};")
+        self.lbl_build_reason.setVisible(bool(text))
 
     def wait_for_idle(self, timeout_ms: int = 10000) -> bool:
         deadline = time.monotonic() + (timeout_ms / 1000.0)
@@ -1412,9 +1845,11 @@ class BaseDrawingStudioDialog(QDialog):
         return not self.is_busy()
 
     def _shutdown_worker(self) -> None:
-        if self._worker is not None and self._worker.isRunning():
-            self._worker.wait(5000)
+        if self._analyzing and self.is_busy():
+            self._harness.request_cancel()
+        release_worker(self._worker, 5000)
         self._worker = None
+        self._analyzing = False
 
     def reject(self) -> None:
         self._shutdown_worker()

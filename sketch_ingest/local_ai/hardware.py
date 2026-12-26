@@ -196,12 +196,33 @@ _WIN_GPU_PS_SCRIPT = (
 )
 
 
+def _read_linux_amd_gpu(drm_root: Path) -> tuple[str | None, int]:
+    """Largest AMD card known to the Linux ``amdgpu`` driver, which has no counterpart to ``nvidia-smi``."""
+    best_name: str | None = None
+    best_vram = 0
+    for vram_file in sorted(drm_root.glob("card*/device/mem_info_vram_total")):
+        try:
+            vram_mb = int(vram_file.read_text(encoding="utf-8").strip()) // (1024 * 1024)
+        except (OSError, ValueError):
+            continue
+        if vram_mb <= best_vram:
+            continue
+        try:
+            name = (vram_file.parent / "product_name").read_text(encoding="utf-8").strip()
+        except OSError:
+            name = ""
+        best_vram = vram_mb
+        best_name = (name if "amd" in name.lower() or "radeon" in name.lower() else f"AMD {name}") if name else "AMD Radeon"
+    return best_name, best_vram
+
+
 def detect_hardware_profile(
     *,
     run_cmd: CommandRunner | None = None,
     platform_override: str | None = None,
     ram_mb_override: int | None = None,
     cores_override: int | None = None,
+    drm_root: Path = Path("/sys/class/drm"),
 ) -> HardwareProfile:
     """Detect OS, CPU logical cores, RAM MiB, and primary GPU without raising on missing tools."""
     plat = (platform_override or sys.platform).lower()
@@ -225,6 +246,9 @@ def detect_hardware_profile(
             gpu_name, gpu_vram_mb = _parse_windows_video_controllers(ps_out)
         except Exception:
             gpu_name, gpu_vram_mb = None, 0
+
+    if not gpu_name and plat.startswith("linux"):
+        gpu_name, gpu_vram_mb = _read_linux_amd_gpu(drm_root)
 
     vendor = _infer_vendor(gpu_name)
     dedicated = _is_dedicated_gpu(gpu_name, vendor, gpu_vram_mb)

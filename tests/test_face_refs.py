@@ -579,3 +579,21 @@ def test_through_all_has_only_a_start_cap(direction, expected_normal):
     assert cap.matches((0.0, 0.0, 1.0), pts)
     assert not cap.matches((0.0, 0.0, 1.0), pts + np.array([20.0, 0.0, 0.0]))
     assert not cap.matches((0.0, 0.0, 1.0), pts + np.array([0.0, 0.0, 1.0]))
+
+
+def test_profile_center_is_the_area_centroid_of_all_loops():
+    """Regression: a profile of several separate loops gives the area-weighted centroid of all of them (not only the
+    last loop's, which ``BRepGProp.SurfaceProperties_s`` overwriting its accumulator used to give)."""
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeFace
+    from OCP.gp import gp_Dir, gp_Pln, gp_Pnt
+
+    from cad_core.modeling.references import _profile_center
+
+    pln = gp_Pln(gp_Pnt(0, 0, 0), gp_Dir(0, 0, 1))
+    a = BRepBuilderAPI_MakeFace(pln, 0, 10, 0, 10).Face()  # area 100, centroid (5, 5)
+    b = BRepBuilderAPI_MakeFace(pln, 30, 40, 0, 10).Face()  # area 100, centroid (35, 5)
+    c = BRepBuilderAPI_MakeFace(pln, 0, 10, 20, 50).Face()  # area 300, centroid (5, 35)
+    assert _profile_center([a]) == pytest.approx((5.0, 5.0, 0.0))
+    assert _profile_center([a, b]) == pytest.approx((20.0, 5.0, 0.0))
+    assert _profile_center([a, b, c]) == pytest.approx((11.0, 23.0, 0.0))
+    assert _profile_center([]) is None

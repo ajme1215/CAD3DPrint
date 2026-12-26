@@ -1,5 +1,6 @@
-"""Offscreen Qt6 UI smoke tests and zero-AI dependency audit."""
+"""Offscreen Qt6 UI smoke tests and the no-cloud-AI audit."""
 
+import ast
 import dataclasses
 import math
 import os
@@ -24,32 +25,48 @@ from ui_desktop.main_window import CadMainWindow
 from ui_desktop.sketch_import_dialog import SketchImportDialog
 
 
-def test_zero_ai_dependencies_installed():
-    banned_substrings = (
-        "torch",
-        "tensorflow",
-        "keras",
-        "onnx",
-        "openai",
-        "anthropic",
-        "transformers",
-        "langchain",
-        "llama",
-        "scikit-learn",
-        "sklearn",
-        "xgboost",
-        "lightgbm",
-        "jax",
-        "diffusers",
-    )
-    installed = {d.metadata["Name"].lower() for d in distributions() if d.metadata["Name"]}
-    for pkg in installed:
-        for banned in banned_substrings:
-            assert banned not in pkg, f"Forbidden AI/ML package detected in environment: {pkg}"
+# AI may run on the user's computer only: these packages exist to call a hosted AI service.
+CLOUD_AI_PACKAGES = (
+    "openai",
+    "anthropic",
+    "google-generativeai",
+    "google-genai",
+    "google-cloud-vision",
+    "google-cloud-aiplatform",
+    "azure-ai",
+    "azure-cognitiveservices",
+    "cohere",
+    "mistralai",
+    "groq",
+    "replicate",
+    "together",
+    "litellm",
+    "langchain",
+    "boto3",
+)
 
-    pyproject_text = (Path(__file__).resolve().parent.parent / "pyproject.toml").read_text(encoding="utf-8").lower()
-    for banned in banned_substrings:
-        assert banned not in pyproject_text, f"Forbidden AI/ML dependency in pyproject.toml: {banned}"
+
+def test_no_cloud_ai_packages_or_imports():
+    """Local AI is allowed program-wide; nothing may be able to send drawings or parts to a cloud AI."""
+    root = Path(__file__).resolve().parent.parent
+    installed = {d.metadata["Name"].lower().replace("_", "-") for d in distributions() if d.metadata["Name"]}
+    for pkg in installed:
+        for banned in CLOUD_AI_PACKAGES:
+            assert not (pkg == banned or pkg.startswith(banned + "-")), f"Cloud AI package installed: {pkg}"
+
+    pyproject_text = (root / "pyproject.toml").read_text(encoding="utf-8").lower()
+    for banned in CLOUD_AI_PACKAGES:
+        assert f'"{banned}' not in pyproject_text, f"Cloud AI dependency in pyproject.toml: {banned}"
+
+    modules = tuple(name.replace("-", ".") for name in CLOUD_AI_PACKAGES) + ("google.generativeai", "google.genai")
+    for folder in ("cad_core", "print_export", "sketch_ingest", "assistant", "ui_desktop", "scripts"):
+        for py_file in (root / folder).rglob("*.py"):
+            for node in ast.walk(ast.parse(py_file.read_text(encoding="utf-8"))):
+                names = [a.name for a in node.names] if isinstance(node, ast.Import) else []
+                if isinstance(node, ast.ImportFrom) and node.module:
+                    names = [node.module]
+                for name in names:
+                    assert not any(name == m or name.startswith(m + ".") for m in modules), f"{py_file} imports {name}"
 
 
 def test_ui_widgets_and_main_window_smoke():
@@ -93,6 +110,14 @@ def test_ui_widgets_and_main_window_smoke():
     win.close()
 
 
+def _give_size(dlg, axis: int, size_mm: float) -> None:
+    """Assign a size to the longest line across (0) or down (1): nothing is built from sizes nobody gave."""
+    line = max(dlg.ingest_result.lines, key=lambda ln: abs(ln.end_mm[axis] - ln.start_mm[axis]))
+    dlg.select_primitive(line.id)
+    dlg._spin_sel_dim.setValue(size_mm)
+    dlg._assign_dimension_to_selected()
+
+
 def test_sketch_import_dialog_smoke(tmp_path):
     app = create_application([])
     assert isinstance(app, QApplication)
@@ -124,6 +149,8 @@ def test_sketch_import_dialog_smoke(tmp_path):
 
     # Edit first dimension value in the review table and generate 3D PartDocument off-thread
     dlg._dim_table.item(0, 2).setText("90.0")
+    _give_size(dlg, 0, 90.0)
+    _give_size(dlg, 1, 60.0)
     dlg._spin_depth.setValue(12.0)
     dlg._on_generate_3d()
     assert dlg.wait_for_idle(timeout_ms=10000)
@@ -203,6 +230,9 @@ def test_sketch_import_dialog_forgiving_canvas_picking_and_assignment(tmp_path):
     dlg._assign_dimension_to_selected()
     assert dlg._dim_table.rowCount() == 2
 
+    _give_size(dlg, 0, 85.0)
+    _give_size(dlg, 1, 60.0)
+    dlg._spin_depth.setValue(10.0)
     dlg._on_generate_3d()
     assert dlg.wait_for_idle(timeout_ms=10000)
     assert dlg.generated_document is not None
@@ -328,6 +358,9 @@ def test_sketch_import_dialog_drag_box_select_and_shape_conversions(tmp_path):
         assert dlg._btn_select_holes.isEnabled()
 
     # Generate valid 3D model from the converted plate + slot + circle
+    _give_size(dlg, 0, 128.0)
+    _give_size(dlg, 1, 76.0)
+    dlg._spin_depth.setValue(10.0)
     dlg._on_generate_3d()
     assert dlg.wait_for_idle(timeout_ms=10000)
     assert dlg.generated_document is not None

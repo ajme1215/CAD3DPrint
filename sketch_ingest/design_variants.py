@@ -979,11 +979,14 @@ def _would_overlap_other_features(
 
 
 def _already_clearance_adjusted(feat_id: str, dims: Sequence[BlueprintDimension]) -> bool:
+    """True when the hole already has its clearance, or when the user typed its exact diameter."""
     return any(
         d.kind == "diameter"
         and feat_id in d.target_ids
-        and d.provenance == "variant_adjusted"
-        and "clearance fit" in d.note.lower()
+        and (
+            d.provenance == "user_edited"
+            or (d.provenance == "variant_adjusted" and "clearance fit" in d.note.lower())
+        )
         for d in dims
     )
 
@@ -1214,7 +1217,7 @@ def _apply_edge_margin(bp: DrawingBlueprint, summary: list[str], *, min_wall_ove
 
 
 def _apply_min_thickness(bp: DrawingBlueprint, summary: list[str], *, min_thickness_mm: float | None) -> None:
-    if bp.part_thickness_mm is None:
+    if bp.part_thickness_mm is None or bp.thickness_provenance == "user_edited":
         return
     if bp.part_thickness_mm >= _MIN_PLATE_THICKNESS_MM:
         return
@@ -1425,7 +1428,13 @@ def apply_design_suggestions(
     preserved_cross = [
         c for c in prior_cross if not c.dimension_ids or not set(c.dimension_ids).issubset(covered_dims)
     ]
-    bp.conflicts = new_cross + preserved_cross + verify_blueprint_geometry(bp)
+    # The drawn proportions are only known at ingest, so this warning can't be recomputed here: keep it.
+    preserved_aspect = [
+        c
+        for c in bp.conflicts
+        if c.code == "aspect_ratio_mismatch" and any(did in flagged_dim_ids for did in c.dimension_ids)
+    ]
+    bp.conflicts = new_cross + preserved_cross + preserved_aspect + verify_blueprint_geometry(bp)
     return bp, summary
 
 
@@ -1548,6 +1557,8 @@ def generate_drawing_variants(
         recommended = "v3_print_practical"
     else:
         recommended = "v2_symmetric"
+    if any(v.is_long_part for v in blueprint.views):
+        recommended = "v1_literal"  # a rail or a mitered board that other boards fit against: keep its corners as drawn
 
     return VariantStudioBundle(
         source_blueprint=copy.deepcopy(blueprint),

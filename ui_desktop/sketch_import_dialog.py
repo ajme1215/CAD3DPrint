@@ -54,6 +54,7 @@ from sketch_ingest import (
     SketchIngestPipeline,
     VectorizationConfig,
     get_tesseract_status,
+    directions_without_a_size,
     ingest_to_part_document,
 )
 from sketch_ingest.editing import (
@@ -75,6 +76,10 @@ from sketch_ingest.editing import (
     step_allows_hv,
     step_snaps_to_endpoints,
 )
+from ui_desktop.length_box import LengthBox
+from ui_desktop.sketch_ui import flow_row
+from ui_desktop.theme import main_button
+from ui_desktop.window_layout import scrolling
 
 
 _ACTIVE_THREADS: set[QThread] = set()
@@ -596,6 +601,13 @@ class _ZoomableSketchView(QGraphicsView):
         self.scale(factor, factor)
 
 
+def _row_label(text: str, parent: QWidget) -> QLabel:
+    """A name in front of a row of buttons, in the middle of their height."""
+    label = QLabel(text, parent)
+    label.setMinimumHeight(label.fontMetrics().height() + 14)  # a button: its text, padding and border
+    return label
+
+
 class SketchImportDialog(QDialog):
     """GUI dialog to ingest, inspect, edit, and extrude a paper sketch into 3D CAD."""
 
@@ -604,11 +616,12 @@ class SketchImportDialog(QDialog):
 
     def __init__(self, parent: QWidget | None = None, *, initial_image_path: str | Path | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Import Paper Sketch — Deterministic OpenCV + Tesseract")
+        self.setWindowTitle("Import Paper Sketch (no AI) — OpenCV + Tesseract")
         self.resize(1240, 780)
 
         self.ingest_result: IngestResult | None = None
         self.generated_document: PartDocument | None = None
+        self.open_drawing_studio = False  # "Open Drawing Studio (AI)": the window opens the studio instead
         self.open_in_sketch_mode = False  # "Edit in Sketch Mode": the window opens the imported sketch
         self._image_path: Path | None = Path(initial_image_path) if initial_image_path else None
         self._suppress_table_signals = False
@@ -643,6 +656,17 @@ class SketchImportDialog(QDialog):
         top_row.addWidget(self._btn_analyze)
         root.addLayout(top_row)
 
+        ai_row = QHBoxLayout()
+        ai_note = QLabel("This is the basic reader. It never uses the local AI, even when the AI is turned on.", self)
+        ai_note.setStyleSheet("color:#E8C46A;")
+        self.btn_open_studio = QPushButton("Open Drawing Studio (AI)", self)
+        self.btn_open_studio.setAutoDefault(False)
+        self.btn_open_studio.clicked.connect(self._switch_to_drawing_studio)
+        ai_row.addWidget(ai_note)
+        ai_row.addWidget(self.btn_open_studio)
+        ai_row.addStretch(1)
+        root.addLayout(ai_row)
+
         self._tess_banner = QLabel(self)
         self._tess_banner.setWordWrap(True)
         self._update_tesseract_banner()
@@ -658,7 +682,7 @@ class SketchImportDialog(QDialog):
         left_vbox.setContentsMargins(0, 0, 0, 0)
 
         canvas_tools = QHBoxLayout()
-        self._chk_show_bg = QCheckBox("Show Cleaned Sketch Background", self)
+        self._chk_show_bg = QCheckBox("Show the photo behind the lines", self)
         self._chk_show_bg.setChecked(True)
         self._chk_show_bg.toggled.connect(self._redraw_preview)
         btn_fit = QPushButton("Fit View", self)
@@ -666,8 +690,8 @@ class SketchImportDialog(QDialog):
         self._lbl_summary = QLabel("No sketch loaded.", self)
         canvas_tools.addWidget(self._chk_show_bg)
         canvas_tools.addWidget(btn_fit)
-        canvas_tools.addStretch(1)
-        canvas_tools.addWidget(self._lbl_summary)
+        self._lbl_summary.setWordWrap(True)
+        canvas_tools.addWidget(self._lbl_summary, 1)
         left_vbox.addLayout(canvas_tools)
 
         self._scene = QGraphicsScene(self)
@@ -682,8 +706,8 @@ class SketchImportDialog(QDialog):
         self._view.draw_prompt_changed.connect(self._on_draw_prompt_changed)
 
         # Shape Conversion Toolbar (deterministic snap/convert over drag/click selection)
-        shape_bar = QHBoxLayout()
-        shape_bar.addWidget(QLabel("Shapes (Convert Selection):", self))
+        shape_row, shape_bar = flow_row(self)
+        shape_bar.addWidget(_row_label("Make the selected lines a:", self))
         self._shape_buttons: list[QPushButton] = []
         for label_txt, shape_key in (
             ("Line", "line"),
@@ -695,7 +719,7 @@ class SketchImportDialog(QDialog):
         ):
             btn_sh = QPushButton(label_txt, self)
             btn_sh.setEnabled(False)
-            btn_sh.setToolTip(f"Deterministically convert selected strokes into a clean CAD {label_txt}")
+            btn_sh.setToolTip(f"Replace the selected lines by one clean {label_txt.lower()}")
             btn_sh.clicked.connect(lambda _chk=False, sk=shape_key: self.convert_selection_to(sk))
             shape_bar.addWidget(btn_sh)
             self._shape_buttons.append(btn_sh)
@@ -705,12 +729,11 @@ class SketchImportDialog(QDialog):
         self._btn_clear_sel.setEnabled(False)
         self._btn_clear_sel.clicked.connect(lambda: self.select_primitives([]))
         shape_bar.addWidget(self._btn_clear_sel)
-        shape_bar.addStretch(1)
-        left_vbox.addLayout(shape_bar)
+        left_vbox.addWidget(shape_row)
 
         # Draw-on-Canvas toolbar (separate from Shapes conversion) + Undo / Redo / Delete
-        draw_bar = QHBoxLayout()
-        draw_bar.addWidget(QLabel("Draw:", self))
+        draw_row, draw_bar = flow_row(self)
+        draw_bar.addWidget(_row_label("Draw:", self))
         self._draw_tool_group = QButtonGroup(self)
         self._draw_tool_group.setExclusive(True)
         self._draw_tool_buttons: dict[str, QPushButton] = {}
@@ -731,7 +754,6 @@ class SketchImportDialog(QDialog):
             draw_bar.addWidget(btn_t)
             self._draw_tool_buttons[tool_key] = btn_t
         self._draw_tool_buttons["select"].setChecked(True)
-        draw_bar.addSpacing(14)
         self._btn_undo = QPushButton("Undo", self)
         self._btn_undo.setEnabled(False)
         self._btn_undo.setToolTip("Undo (Ctrl+Z)")
@@ -740,15 +762,14 @@ class SketchImportDialog(QDialog):
         self._btn_redo.setEnabled(False)
         self._btn_redo.setToolTip("Redo (Ctrl+Y / Ctrl+Shift+Z)")
         self._btn_redo.clicked.connect(self.redo)
-        self._btn_delete_sel = QPushButton("Delete Selected", self)
+        self._btn_delete_sel = QPushButton("Delete", self)
         self._btn_delete_sel.setEnabled(False)
         self._btn_delete_sel.setToolTip("Delete the selected primitives (Delete key on the canvas)")
         self._btn_delete_sel.clicked.connect(self.delete_selected_primitives)
         draw_bar.addWidget(self._btn_undo)
         draw_bar.addWidget(self._btn_redo)
         draw_bar.addWidget(self._btn_delete_sel)
-        draw_bar.addStretch(1)
-        left_vbox.addLayout(draw_bar)
+        left_vbox.addWidget(draw_row)
 
         self._sc_undo = QShortcut(QKeySequence("Ctrl+Z"), self)
         self._sc_undo.activated.connect(self.undo)
@@ -763,20 +784,21 @@ class SketchImportDialog(QDialog):
         left_vbox.addWidget(self._view, 1)
 
         # Right Review Panel
-        right_panel = QWidget(splitter)
+        right_panel = QWidget()
+        splitter.addWidget(scrolling(right_panel))
         right_vbox = QVBoxLayout(right_panel)
         right_vbox.setContentsMargins(4, 0, 0, 0)
 
         # Cleanup & Extrusion Settings
-        self._cfg_box = QGroupBox("Vectorization Cleanup & 3D Extrude Settings", right_panel)
+        self._cfg_box = QGroupBox("Clean up && thickness", right_panel)
         cfg_box = self._cfg_box
         cfg_form = QFormLayout(cfg_box)
 
-        self._chk_deskew = QCheckBox("Auto-Deskew Perspective Quad", cfg_box)
+        self._chk_deskew = QCheckBox("Straighten a photo taken at an angle", cfg_box)
         self._chk_deskew.setChecked(True)
         cfg_form.addRow(self._chk_deskew)
 
-        self._chk_ortho = QCheckBox("Snap H / V / 90° Corners (Lines Only)", cfg_box)
+        self._chk_ortho = QCheckBox("Make almost square corners square", cfg_box)
         self._chk_ortho.setChecked(True)
         cfg_form.addRow(self._chk_ortho)
 
@@ -785,43 +807,40 @@ class SketchImportDialog(QDialog):
         self._spin_angle_tol.setDecimals(1)
         self._spin_angle_tol.setValue(8.0)
         self._spin_angle_tol.setSuffix(" deg")
-        cfg_form.addRow("Angle Snap Tol:", self._spin_angle_tol)
+        cfg_form.addRow("Square within:", self._spin_angle_tol)
 
         self._spin_straight = QDoubleSpinBox(cfg_box)
         self._spin_straight.setRange(0.005, 0.15)
         self._spin_straight.setDecimals(3)
         self._spin_straight.setSingleStep(0.005)
         self._spin_straight.setValue(0.035)
-        cfg_form.addRow("Straightness Ratio:", self._spin_straight)
+        cfg_form.addRow("Wobble of a straight line:", self._spin_straight)
 
         self._spin_snap_mm = QDoubleSpinBox(cfg_box)
         self._spin_snap_mm.setRange(0.05, 10.0)
         self._spin_snap_mm.setDecimals(2)
         self._spin_snap_mm.setValue(0.75)
         self._spin_snap_mm.setSuffix(" mm")
-        cfg_form.addRow("Endpoint Snap:", self._spin_snap_mm)
+        cfg_form.addRow("Join ends closer than:", self._spin_snap_mm)
 
         self._cmb_unit = QComboBox(cfg_box)
         self._cmb_unit.addItem("mm", Unit.MM.value)
         self._cmb_unit.addItem("in", Unit.INCH.value)
-        cfg_form.addRow("Default Unit:", self._cmb_unit)
+        cfg_form.addRow("Numbers are in:", self._cmb_unit)
 
-        self._spin_depth = QDoubleSpinBox(cfg_box)
-        self._spin_depth.setRange(0.1, 2000.0)
-        self._spin_depth.setDecimals(2)
-        self._spin_depth.setValue(10.0)
-        self._spin_depth.setSuffix(" mm")
-        cfg_form.addRow("Extrude Depth:", self._spin_depth)
+        self._spin_depth = LengthBox(lambda _unit: "Type the thickness", cfg_box)
+        cfg_form.addRow("Thickness:", self._spin_depth)
 
         right_vbox.addWidget(cfg_box)
 
         # Editable OCR Dimensions Table
-        self._dim_box = QGroupBox("Extracted OCR Dimensions & Bindings", right_panel)
+        self._dim_box = QGroupBox("Sizes read from the sketch", right_panel)
         dim_box = self._dim_box
         dim_vbox = QVBoxLayout(dim_box)
 
         self._dim_table = QTableWidget(0, 7, dim_box)
-        self._dim_table.setHorizontalHeaderLabels(["ID", "Raw OCR", "Value", "Unit", "Kind", "Target", "Status"])
+        self._dim_table.setMinimumHeight(120)
+        self._dim_table.setHorizontalHeaderLabels(["No.", "As read", "Value", "Unit", "Kind", "Belongs to", "Status"])
         hdr = self._dim_table.horizontalHeader()
         hdr.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         hdr.setStretchLastSection(True)
@@ -829,11 +848,12 @@ class SketchImportDialog(QDialog):
         self._dim_table.itemChanged.connect(self._on_dim_item_changed)
         dim_vbox.addWidget(self._dim_table, 1)
 
-        self._selection_lbl = QLabel("Tip: Click any primitive (Ctrl/Shift+Click to multi-select) or Select All Holes.", dim_box)
+        self._selection_lbl = QLabel("Click a line or circle (Ctrl or Shift + click for several), or Select All Holes.", dim_box)
         self._selection_lbl.setStyleSheet("color: #90CAF9; font-size: 8.5pt;")
+        self._selection_lbl.setWordWrap(True)
         dim_vbox.addWidget(self._selection_lbl)
 
-        tbl_btns = QHBoxLayout()
+        tbl_row, tbl_btns = flow_row(dim_box)
         btn_add_dim = QPushButton("+ Add Dimension", dim_box)
         btn_add_dim.clicked.connect(self._add_manual_dimension)
         self._btn_select_holes = QPushButton("Select All Holes", dim_box)
@@ -866,8 +886,7 @@ class SketchImportDialog(QDialog):
         tbl_btns.addWidget(self._btn_assign_dim)
         tbl_btns.addWidget(btn_del_dim)
         tbl_btns.addWidget(self._btn_use_suggested)
-        tbl_btns.addStretch(1)
-        dim_vbox.addLayout(tbl_btns)
+        dim_vbox.addWidget(tbl_row)
 
         right_vbox.addWidget(dim_box, 1)
 
@@ -884,12 +903,12 @@ class SketchImportDialog(QDialog):
         bottom_row.addWidget(self._status_lbl, 1)
         bottom_row.addWidget(self._progress_bar)
         # How assigned dimensions are applied (hand-test item 12)
-        self.radio_drive = QRadioButton("Dimensions drive geometry", self)
+        self.radio_drive = QRadioButton("Sizes set the shape", self)
         self.radio_drive.setToolTip(
             "The solver makes the shape match the dimensions exactly (80 x 50 comes out 80 x 50 whatever the\n"
             "drawing's proportions); straight edges get H / V, corners stay joined, dimensions stay editable."
         )
-        self.radio_proportional = QRadioButton("Proportional scaling", self)
+        self.radio_proportional = QRadioButton("Stretch the drawing", self)
         self.radio_proportional.setToolTip("Stretch the drawing per axis to the width / height, then apply the dimensions.")
         self.radio_drive.setChecked(True)
         self._mode_group = QButtonGroup(self)
@@ -903,7 +922,7 @@ class SketchImportDialog(QDialog):
         self._btn_edit_sketch.setToolTip("Build the part, then open the imported sketch in the main sketcher")
         self._btn_edit_sketch.setEnabled(False)
         self._btn_edit_sketch.clicked.connect(self._on_edit_in_sketch_mode)
-        self._btn_generate = QPushButton("Generate 3D Model", self)
+        self._btn_generate = main_button(QPushButton("Build the Part", self))
         self._btn_generate.setEnabled(False)
         self._btn_generate.clicked.connect(self._on_generate_3d)
         bottom_row.addWidget(btn_cancel)
@@ -927,6 +946,15 @@ class SketchImportDialog(QDialog):
                 f"Install via: {status.install_hint} (you can still add dimensions manually below)."
             )
             self._tess_banner.setStyleSheet("color: #FFB74D; padding: 2px 4px;")
+
+    def _switch_to_drawing_studio(self) -> None:
+        """Close this dialog; the main window then opens the Drawing Studio with the same photo."""
+        self.open_drawing_studio = True
+        self.reject()
+
+    def chosen_image_path(self) -> Path | None:
+        text = self._path_edit.text().strip()
+        return Path(text) if text and Path(text).is_file() else None
 
     def _browse_image(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -2073,6 +2101,13 @@ class SketchImportDialog(QDialog):
         except Exception as exc:
             QMessageBox.critical(self, "3D Generation Failed", str(exc))
             return
+        missing = directions_without_a_size(self.ingest_result)
+        if self._spin_depth.value() <= 0.0:
+            missing.append("thickness")
+        if missing:
+            self.open_in_sketch_mode = False
+            self._status_lbl.setText(f"Not known yet: {', '.join(missing)}. Give these sizes first, then the part can be built.")
+            return
 
         ingest_res = self.ingest_result
         part_name = self._image_path.stem.replace("_", " ").title() if self._image_path else "Imported Sketch"
@@ -2106,7 +2141,7 @@ class SketchImportDialog(QDialog):
 
         self._start_worker(
             _run_build,
-            status_text="Solving sketch & building 3D B-Rep solid...",
+            status_text="Solving sketch & building the solid...",
             on_ok=_on_ok,
             on_err=_on_err,
         )
