@@ -1,7 +1,10 @@
 # CAD3DPrint: handoff (state of 2026-12-26)
 
-Read `GEMINI.md` first (the rules), then this file from top to bottom. Together they are enough to start work. Everything older is in `docs/HISTORY.md`:
-search it when you need the reason behind something, do not read it through.
+Welcome. **This round is yours to lead.** This file is written to be read once, from top to bottom, after `GEMINI.md` (the rules and who does what). When you reach the end you know what the program is,
+where everything stands, what is weak, and what the owner hopes for. Older detail is in `docs/HISTORY.md`: search it when you want the reason behind something.
+
+**This round:** you make the program sing. While you do, the owner works through the long list of click tests that is still open. When you say the round is done, Claude reviews it, tests it and
+reports. Later the owner swaps the two jobs.
 
 ## 0. The project in one minute
 A desktop CAD program for **small 3D printed parts**: draw a sketch, make it solid, check it, export it for the slicer. It can also read a hand-drawn sketch with sizes, and
@@ -21,7 +24,7 @@ bonus. It is not a woodworking program: the desk drawings in the history were on
 |---|---|
 | `ai-edges` | **everything, newest.** New work gets a branch of its own that starts here |
 | `ui-polish`, `print-tools`, `named-sizes`, `bracket-to-stl`, `claude/project-thread-rojqvr`, `wip-untested` | older stages, all contained in `ai-edges`; kept as backups. Build nothing on them |
-| `main` | brought up to date with `ai-edges` on 2026-12-26 with the owner's OK (pull request 3). Do not touch without the owner's OK |
+| `main` | same code as `ai-edges` since 2026-12-26 (pull request 3). Changes only with the owner's OK |
 
 - Draft pull request 1 is the old drawing studio branch. Its work is in `ai-edges` too, so it can be closed when the owner agrees.
 - **On the owner's Linux computer:** `~/Projects/CAD3DPrint` with one `.venv`, and two work folders in `.claude/worktrees/`: `overnight` (on `ai-edges`) and `test` (the copy the owner runs; never change
@@ -129,7 +132,7 @@ written by the same AI as the code, so real users will do worse. Details: `docs/
 - Local AI on a computer without a good graphics card, the 2B model, and other people's sketches.
 
 **Known problems**
-1. `scripts/run_tests.py` counts a **skipped** test as not passed. So it cannot end well on Windows (at least 27 tests are skipped there on purpose) or on a Linux without `xvfb` and `xdotool`. Fix: count
+1. `scripts/run_tests.py` counts a **skipped** test as not passed. So it cannot end well on Windows (at least 27 tests are skipped there on purpose) or on a Linux without `xvfb` and `xdotool`. One way: count
    skipped tests apart and name them, and still fail on failed or missing ones.
 2. Two tests of handwriting depend on the version of Tesseract (section 2, last results). Find out which versions pass. Do not loosen the tests to make them pass; if the versions really
    read differently, tell the owner the choices (name a needed version, or bring Tesseract with the program).
@@ -145,23 +148,39 @@ written by the same AI as the code, so real users will do worse. Details: `docs/
 12. `main_window.py` is large (3,800 lines) and has an older and a newer way to open tool panels.
 Smaller and older ones: `docs/HISTORY.md` section 5.
 
-## 6. What to do next, in this order
-**These are proposals. Start one only when the owner has given it to you as a task** (`GEMINI.md`, "Who does what"). agy programs, Claude reviews.
+## 6. Your round: make it sing
+**The goal in one sentence:** somebody who has never used a CAD program makes a part they are proud of, and nothing on the way feels clumsy, slow or confusing.
 
-1. **Set up and run all tests** on the computer you work on. On Windows this is the first run ever: fix what breaks, in small commits, and correct `README.md`. Fix known problem 1 on the way.
-2. **Review the code for edges** with fresh eyes, and fix what is found, each with a test that failed first.
-3. **The owner's click tests** in `docs/CLICK_TESTS.md`: P first (the newest things), then L (which layout to keep), M, K, N, O, and the others. The owner does these; do not wait for them with points 1 and 2.
-   What the owner reports comes before anything new. The owner has a private checklist, so results arrive as a letter and a number: **A to P are the parts of `docs/CLICK_TESTS.md`**. Five letters
-   are only in the private list: S (paper sketches), T (the owner's sentences), X (the basics), R (slicer and print), W (Windows). Ask the owner to paste the step when you need its text.
-4. **A test print:** an M8 bolt and nut, to set the thread gap.
-5. **Then the big work.** The owner has approved this direction, but each point needs a short plan and the owner's OK first:
-   - More for the AI helper, one at a time: hollow out, change a size ("make the plate 15 mm thick"), pins and blocks, text, threads, copies, holes that follow the corners.
-   - Several parts in one project, and opening STEP and STL files.
-   - Advanced shapes: sweep (a bar around a bend) and loft. A sweep also makes the "allen wrench" sketch possible, which is refused today.
-   - Drawings on paper: PDF and DXF.
-   - Smaller wishes: chamfer with two distances, export of all bodies, a recovery file.
+You choose what to do and in which order. This is what we know, as a start:
 
-**Waiting for the owner:** the click tests; which layout to keep (tools at the left, or on top); which words of the owner's ten test sentences the local model misread; the exact printer model.
+**How it feels.** The owner once called the program "janky". Moving the view, picking things and finding help bothered them most, and they like how Photoshop explains its tools. All three were rebuilt since, and the owner has not
+judged the result yet. Use the program yourself, as a beginner would, from an empty part to the exported file, and look for every place where it hesitates, jumps, surprises or uses a word nobody knows.
+
+**A solid base.** These make everything after them easier:
+- Set it up and run all tests on your computer. If that is Windows, it is the first run ever of the new work, and very valuable: fix what breaks and correct `README.md`.
+- `scripts/run_tests.py` and skipped tests (section 5, point 1); the two handwriting tests (point 2).
+- The code for edges, `assistant/edges.py` and `cad_core/modeling/edge_sides.py`, which nobody but its author has read.
+
+**Bigger things the owner wants.** The direction is decided; the design is yours:
+- More for the AI helper: hollow out, change a size ("make the plate 15 mm thick"), pins and blocks, text, threads, copies, holes that follow the corners.
+- Several parts in one project, and opening STEP and STL files.
+- Advanced shapes: sweep (a bar around a bend) and loft. A sweep also makes the "allen wrench" sketch possible, which is refused today.
+- Drawings on paper: PDF and DXF.
+- Smaller wishes: chamfer with two distances, export of all bodies, a recovery file.
+
+A few things done really well are worth more than many half done: the owner puts "robust" before "more".
+
+**While you work**
+- Make your own branch from `ai-edges`, for example `agy-work`, in a folder of its own. The owner tests in another folder with the version from before your round, so you do not get in each other's way.
+- The owner's test results will come in as a letter and a number, such as "K3: ...". **A to P are the parts of `docs/CLICK_TESTS.md`**; S (paper sketches), T (the owner's sentences), X (the basics), R (slicer and print) and W
+  (Windows) are only in the owner's private list, so ask for the text of the step. Check first if your version still has the problem. What the owner runs into goes before new ideas.
+- Only the owner can do these: print an M8 bolt and nut (for the thread gap), pick the layout to keep (tools at the left, or on top), say which words of their ten test sentences the local model misread, and name their exact printer model.
+
+**When the round is done**
+1. All tests have run, your branch is pushed, and a pull request into `ai-edges` is open.
+2. The pull request says in plain words what is new, what you tried yourself, what you are not sure about, and where the reviewer should look hardest.
+3. New click tests are in `docs/CLICK_TESTS.md`, and this file is up to date.
+4. Tell the owner. Then Claude reviews and reports, you fix what you agree with and answer the rest, and the owner decides about the merge.
 
 ## 7. The other documents
 | File | Use it for |
