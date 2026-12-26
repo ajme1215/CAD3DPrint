@@ -3,6 +3,10 @@
 Start by reading **`GEMINI.md`** (standing rules, stack, architecture) and **`HANDOFF.md`** (current status, code map,
 how to run, known issues, roadmap / next task). They are the source of truth; this file only repeats the hard rules.
 
+## Claude's role: reviewer
+Since 2026-12-26 (owner's decision) **agy (Google Antigravity) is the main programmer and Claude reviews.** Read agy's changes, run the tests, and report bugs, broken rules and missing tests in plain
+words, the worst first. Do not change agy's code unless the owner asks. Check that nothing outside the task was changed, above all rules and tests that already existed.
+
 ## Hard rules
 - **Local AI is allowed across the whole program, cloud AI never** (owner's decision, 2026-12-22; replaces the old
   "zero AI" rule). Drawing ingest uses it today and assistance in the CAD section may use it too.
@@ -19,11 +23,17 @@ how to run, known issues, roadmap / next task). They are the source of truth; th
 - **Use the venv Python** for everything: `.\.venv\Scripts\python.exe` (app: `.\.venv\Scripts\python.exe -m ui_desktop.app`).
 - **`.\.venv\Scripts\python.exe -m pytest -v` must pass** after every change and before any commit. Never disable or
   weaken a failing assertion; keep existing comments and docstrings.
-  Docs-only commits (only `*.md` files changed) may skip the full pytest run.
+  Docs-only commits (only `*.md` files changed) may skip the full pytest run. `scripts/run_tests.py` runs the same tests
+  in several processes and is much faster (`HANDOFF.md` section 2).
+- **Private photos:** a hosted AI (Claude, Gemini, any other) never opens the owner's sketch photos or screenshots, and
+  neither they nor sizes read from them go into git. Details: `GEMINI.md` section 1. Give this rule to every subagent.
 - **No commit or push without the owner's approval.** Never rewrite history or force-push without explicit OK.
 - Keep files LF; strip EXIF/GPS from any image before adding it (the repo is public).
 
 ## Team workflow
+Only when the owner asks for it by name, since agy is the main programmer now. Where the steps below say `main`, ask the owner
+which branch to start from and merge into (`HANDOFF.md` section 1 names the newest one).
+
 Use this whenever the owner says **"team mode: <task>"**. That phrase is the explicit request to use subagents, and it
 approves the local commits on slice branches plus the local merge to `main` that steps 2-5 need. Pushing still needs
 the owner's approval (step 6). All the hard rules above apply to every agent.

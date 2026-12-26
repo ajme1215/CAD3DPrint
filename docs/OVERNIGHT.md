@@ -44,6 +44,9 @@ cd ~/Projects/CAD3DPrint/.claude/worktrees/overnight
 5. File > Export STL. Open the file in the slicer. *Same size, no repair needed.*
 
 **E. Sketches it does not understand** (Drawing Studio (AI) > Add Photo(s) > Analyze Drawing)
+
+*Out of date since the solid parts were built: only the Allen wrench and the box with a thread still cannot be built. The others open the form "What Is This Part?" (`docs/SOLIDS_PLAN.md`).*
+
 1. The seven new sketches (bent bracket, pyramid, Allen wrench, box with thread, two bushings, hex pin), one at a time. *"This sketch was not
    understood", the reason, and both send buttons are grey. No part.*
 2. A flat plate with every size written. *It is built as before.*
@@ -77,7 +80,7 @@ See "Hand test" at the top. The overnight folder has the newest branch open. To 
   project folder. The project folder itself stays on `holes-and-edges`. How to try a branch: see "How to test" below.
 - **Tests:** 8502 tests, 8499 passed, 3 failed. The 3 are the known text-reading tests that goal 2 is about:
   `5992` and `5991` in `test_label_reading`, and `test_harness_settings_routing_and_non_ai_fallback`.
-- You have not hand-tested this part yet: use the "Phase 3B run 2" checklist in `HANDOFF.md` §4.
+- You have not hand-tested this part yet: use the "Phase 3B run 2" checklist in `docs/HISTORY.md` §4.
 
 ## Goal 2: the 3 failing text-reading tests
 **Done: 8506 tests, all pass** (8502 from before plus 4 new ones). No test was changed, weakened or skipped.

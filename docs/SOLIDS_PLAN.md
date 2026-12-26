@@ -34,7 +34,7 @@ longer builds a part from guessed sizes, and it refuses a sketch it does not und
 
 ## Checks
 - Made-up sheets for every shape, plus the owner's seven sketches read by the real local model. **Only the local model reads the photos**
-  (rule and command in `HANDOFF.md`, section 0). They stay out of git. No more sample sketches will be asked for.
+  (rule in `GEMINI.md`, command in `docs/HISTORY.md`, section 0). They stay out of git. No more sample sketches will be asked for.
 - Each part is compared with its exact size and volume, and its STL must be closed.
 - Flat parts must keep working as they do now.
 - Risk: the 8B model may name a shape wrongly. That is why the owner confirms before anything is built.
